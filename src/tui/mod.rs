@@ -1,6 +1,6 @@
 use crate::{
     daemon::Config,
-    status::{self, reporting::Reporting},
+    status::{self, reporting::Reporting, runtime::StratumSnapshot},
     Result,
 };
 use crossterm::{
@@ -16,7 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TABS: [&str; 4] = ["Pool", "Grin", "Wallet", "Events"];
+const TABS: [&str; 4] = ["Pool", "Workers", "Wallet", "Events"];
+const WORKERS_TAB: usize = 1;
+const WALLET_TAB: usize = 2;
+const EVENTS_TAB: usize = 3;
 mod render;
 mod withdrawal;
 
@@ -24,6 +27,7 @@ struct Snapshot {
     node: std::result::Result<status::runtime::Snapshot, String>,
     wallet: std::result::Result<status::wallet::Snapshot, String>,
     job: std::result::Result<serde_json::Value, String>,
+    stratum: StratumSnapshot,
     sync: SyncStatus,
 }
 
@@ -31,19 +35,67 @@ struct Screen {
     snapshot: Option<Snapshot>,
     tab: usize,
     scroll: (u16, u16),
+    events_follow: bool,
     withdrawal: withdrawal::Panel,
+}
+
+impl Screen {
+    fn select_tab(&mut self, tab: usize) {
+        self.tab = tab;
+        self.scroll = (0, 0);
+        self.events_follow = true;
+    }
+
+    fn handle_navigation(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Tab => self.select_tab((self.tab + 1) % TABS.len()),
+            KeyCode::BackTab => self.select_tab((self.tab + TABS.len() - 1) % TABS.len()),
+            KeyCode::Char(c @ '1'..='4') => self.select_tab(c as usize - '1' as usize),
+            KeyCode::Up => {
+                self.scroll.0 = self.scroll.0.saturating_sub(1);
+                if self.tab == EVENTS_TAB {
+                    self.events_follow = false;
+                }
+            }
+            KeyCode::Down => self.scroll.0 = self.scroll.0.saturating_add(1),
+            KeyCode::Left => self.scroll.1 = self.scroll.1.saturating_sub(4),
+            KeyCode::Right => self.scroll.1 = self.scroll.1.saturating_add(4),
+            KeyCode::PageUp => {
+                self.scroll.0 = self.scroll.0.saturating_sub(10);
+                if self.tab == EVENTS_TAB {
+                    self.events_follow = false;
+                }
+            }
+            KeyCode::PageDown => self.scroll.0 = self.scroll.0.saturating_add(10),
+            KeyCode::Home => {
+                self.scroll = (0, 0);
+                if self.tab == EVENTS_TAB {
+                    self.events_follow = false;
+                }
+            }
+            KeyCode::End => {
+                self.scroll.0 = u16::MAX;
+                if self.tab == EVENTS_TAB {
+                    self.events_follow = true;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(crate) fn run(
     config: &Config,
     reporting: &Reporting,
     stop: &AtomicBool,
+    shutdown: impl Fn(),
     finished: impl Fn() -> bool,
 ) -> Result<()> {
     let mut screen = Screen {
         snapshot: None,
         tab: 0,
         scroll: (0, 0),
+        events_follow: true,
         withdrawal: withdrawal::Panel::default(),
     };
     let mut next = Instant::now();
@@ -57,13 +109,13 @@ pub(crate) fn run(
         execute!(std::io::stdout(), EnableBracketedPaste)?;
         let _paste = Paste;
         std::thread::scope(|scope| {
-            struct Shutdown<'a>(&'a AtomicBool);
-            impl Drop for Shutdown<'_> {
+            struct Shutdown<F: Fn()>(F);
+            impl<F: Fn()> Drop for Shutdown<F> {
                 fn drop(&mut self) {
-                    self.0.store(true, Ordering::Release);
+                    (self.0)();
                 }
             }
-            let _shutdown = Shutdown(stop);
+            let _shutdown = Shutdown(&shutdown);
             let mut pending: Option<
                 std::thread::ScopedJoinHandle<'_, anyhow::Result<serde_json::Value>>,
             > = None;
@@ -77,11 +129,16 @@ pub(crate) fn run(
                     next = Instant::now();
                 }
                 if Instant::now() >= next {
-                    let sources = reporting.sources.read().clone();
+                    let sources = reporting
+                        .sources
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     screen.snapshot = sources.map(|sources| Snapshot {
                         node: sources.node.snapshot().map_err(|error| error.to_string()),
                         wallet: sources.wallet.snapshot().map_err(|error| error.to_string()),
                         job: sources.mining.job().map_err(|error| error.to_string()),
+                        stratum: sources.mining.telemetry().snapshot(),
                         sync: sources.node.sync_status(),
                     });
                     next = Instant::now() + Duration::from_secs(1);
@@ -96,21 +153,26 @@ pub(crate) fn run(
                     }
                     if matches!(&event, Event::Key(key) if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
                     {
-                        stop.store(true, Ordering::Release);
+                        shutdown();
                         continue;
                     }
                     if stop.load(Ordering::Acquire) {
                         continue;
                     }
-                    let editing = screen.tab == 2 && screen.withdrawal.editing();
-                    if screen.tab == 2 {
+                    let editing = screen.tab == WALLET_TAB && screen.withdrawal.editing();
+                    if screen.tab == WALLET_TAB {
                         let withdrawal = screen
                             .snapshot
                             .as_ref()
                             .and_then(|snapshot| snapshot.wallet.as_ref().ok())
                             .and_then(|wallet| wallet.withdrawal.as_ref());
                         if let Some(action) = screen.withdrawal.event(&event, withdrawal) {
-                            if let Some(sources) = reporting.sources.read().clone() {
+                            let sources = reporting
+                                .sources
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(sources) = sources {
                                 pending = Some(scope.spawn(move || sources.wallet.call(action)));
                                 screen.withdrawal.busy = true;
                             } else {
@@ -124,30 +186,10 @@ pub(crate) fn run(
                         continue;
                     }
                     if let Event::Key(key) = event {
-                        match key.code {
-                            KeyCode::Char('q') => stop.store(true, Ordering::Release),
-                            KeyCode::Tab => {
-                                screen.tab = (screen.tab + 1) % TABS.len();
-                                screen.scroll = (0, 0);
-                            }
-                            KeyCode::BackTab => {
-                                screen.tab = (screen.tab + TABS.len() - 1) % TABS.len();
-                                screen.scroll = (0, 0);
-                            }
-                            KeyCode::Char(c @ '1'..='4') => {
-                                screen.tab = c as usize - '1' as usize;
-                                screen.scroll = (0, 0);
-                            }
-                            KeyCode::Up => screen.scroll.0 = screen.scroll.0.saturating_sub(1),
-                            KeyCode::Down => screen.scroll.0 = screen.scroll.0.saturating_add(1),
-                            KeyCode::Left => screen.scroll.1 = screen.scroll.1.saturating_sub(4),
-                            KeyCode::Right => screen.scroll.1 = screen.scroll.1.saturating_add(4),
-                            KeyCode::PageUp => screen.scroll.0 = screen.scroll.0.saturating_sub(10),
-                            KeyCode::PageDown => {
-                                screen.scroll.0 = screen.scroll.0.saturating_add(10)
-                            }
-                            KeyCode::Home => screen.scroll = (0, 0),
-                            _ => {}
+                        if key.code == KeyCode::Char('q') {
+                            shutdown();
+                        } else {
+                            screen.handle_navigation(key.code);
                         }
                     }
                 }
@@ -158,4 +200,5 @@ pub(crate) fn run(
 }
 
 #[cfg(test)]
+#[path = "mod_tests.rs"]
 mod tests;

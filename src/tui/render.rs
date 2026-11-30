@@ -1,9 +1,12 @@
-use super::{Screen, Snapshot, TABS};
+use super::{Screen, Snapshot, EVENTS_TAB, TABS, WALLET_TAB, WORKERS_TAB};
 use crate::{
     daemon::Config,
-    status::{self, reporting::Reporting},
+    status::{
+        self,
+        reporting::Reporting,
+        runtime::{sync_label, WorkerSnapshot},
+    },
 };
-use grin_chain::SyncStatus;
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -13,8 +16,12 @@ use ratatui::{
 };
 
 pub(super) fn field(label: &str, value: impl std::fmt::Display) -> Line<'static> {
+    aligned_field(23, label, value)
+}
+
+fn aligned_field(width: usize, label: &str, value: impl std::fmt::Display) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{label:<23}"), Style::default().fg(Color::Cyan)),
+        Span::styled(format!("{label:<width$}"), Style::default().fg(Color::Cyan)),
         Span::raw(value.to_string()),
     ])
 }
@@ -27,144 +34,266 @@ pub(super) fn amount(value: u64) -> String {
     )
 }
 
-fn sync_label(status: SyncStatus) -> String {
-    match status {
-        SyncStatus::Initial => "Initializing".into(),
-        SyncStatus::NoSync => "Synchronized".into(),
-        SyncStatus::AwaitingPeers(_) => "Waiting for Grin peers".into(),
-        SyncStatus::HeaderSync {
-            sync_head,
-            highest_height,
-            ..
-        } => format!("Headers: {} / {highest_height}", sync_head.height),
-        SyncStatus::TxHashsetPibd {
-            completed_leaves,
-            leaves_required,
-            errored,
-            aborted,
-            ..
-        } => format!(
-            "State reconstruction: {completed_leaves} / {leaves_required}{}",
-            if errored || aborted {
-                " (restarting)"
-            } else {
-                ""
-            }
-        ),
-        SyncStatus::TxHashsetDownload(stats) => format!(
-            "State download: {} / {} bytes",
-            stats.downloaded_size, stats.total_size
-        ),
-        SyncStatus::TxHashsetSetup { .. } => "Preparing state validation".into(),
-        SyncStatus::TxHashsetKernelsValidation {
-            kernels,
-            kernels_total,
-        } => format!("Validating kernels: {kernels} / {kernels_total}"),
-        SyncStatus::TxHashsetRangeProofsValidation {
-            rproofs,
-            rproofs_total,
-        } => format!("Validating range proofs: {rproofs} / {rproofs_total}"),
-        SyncStatus::TxHashsetSave => "Saving validated state".into(),
-        SyncStatus::TxHashsetDone => "State synchronized".into(),
-        SyncStatus::BodySync {
-            current_height,
-            highest_height,
-        } => format!("Blocks: {current_height} / {highest_height}"),
-        SyncStatus::Shutdown => "Stopping Grin".into(),
+fn short_hash(hex: &str) -> String {
+    if hex.len() > 16 {
+        format!("{}…{}", &hex[..8], &hex[hex.len() - 8..])
+    } else {
+        hex.to_owned()
     }
 }
 
-fn pool_lines(config: &Config, snapshot: &Snapshot) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    if let Ok(node) = &snapshot.node {
-        lines.push(field("Pool", &node.pool_name));
+fn section(title: &str) -> Line<'static> {
+    Line::styled(
+        title.to_owned(),
+        Style::default().add_modifier(Modifier::BOLD),
+    )
+}
+
+fn pool_field(label: &str, value: impl std::fmt::Display) -> Line<'static> {
+    aligned_field(16, label, value)
+}
+
+fn format_age(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        _ => format!("{}h", secs / 3600),
     }
-    lines.extend([
-        field("Network", format!("{:?}", config.network)),
-        field("Pool P2P", config.peer),
-        field("Stratum", config.stratum),
-        Line::raw(""),
-    ]);
-    match &snapshot.job {
+}
+
+fn worker_line(worker: &WorkerSnapshot) -> Line<'static> {
+    const NAME_WIDTH: usize = 16;
+    let name = if worker.name.chars().count() > NAME_WIDTH {
+        let prefix: String = worker.name.chars().take(NAME_WIDTH - 1).collect();
+        format!("{prefix}…")
+    } else {
+        worker.name.clone()
+    };
+    let state = if worker.online {
+        let label = if worker.connections > 1 {
+            format!("on({})", worker.connections)
+        } else {
+            "on".to_owned()
+        };
+        Span::raw(format!("{label:<8}"))
+    } else {
+        let age = worker.offline_secs.map_or_else(|| "-".into(), format_age);
+        Span::styled(
+            format!("{:<8}", format!("off {age}")),
+            Style::default().fg(Color::Yellow),
+        )
+    };
+    let difficulty = worker
+        .reporting_difficulty
+        .map_or_else(|| "-".into(), |difficulty| difficulty.to_string());
+    let age = worker
+        .last_share_secs_ago
+        .map_or_else(|| "-".into(), format_age);
+    Line::from(vec![
+        Span::raw(format!("{name:<NAME_WIDTH$} ")),
+        state,
+        Span::raw(format!(
+            " {:>7.2} {:>7.2} {:>5} {:>5} {:>6} {:>5} {:>4} {:>4}",
+            worker.estimated_gps_5m,
+            worker.estimated_gps_15m,
+            difficulty,
+            worker.accepted_pool_shares,
+            worker.accepted_local_shares,
+            worker.stale_shares,
+            worker.rejected_shares,
+            age,
+        )),
+    ])
+}
+
+fn workers_lines(config: &Config, snapshot: &Snapshot) -> Vec<Line<'static>> {
+    let stratum = &snapshot.stratum;
+    if stratum.workers.is_empty() {
+        return vec![
+            Line::raw("No miners connected yet."),
+            Line::raw(""),
+            pool_field("Stratum", config.stratum),
+        ];
+    }
+    let mut lines = vec![Line::styled(
+        format!(
+            "{:<16} {:<8} {:>7} {:>7} {:>5} {:>5} {:>6} {:>5} {:>4} {:>4}",
+            "Name", "State", "5m GPS", "15m GPS", "Diff", "Pool", "Local", "Stale", "Rej", "Last"
+        ),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )];
+    lines.extend(stratum.workers.iter().map(worker_line));
+    lines
+}
+
+fn pool_lines(config: &Config, snapshot: &Snapshot) -> Vec<Line<'static>> {
+    let job = match &snapshot.job {
         Ok(job) => {
-            lines.push(field("Mining", "Work available"));
-            for (label, key) in [
-                ("Mining height", "height"),
-                ("Job", "job_id"),
-                ("Miner difficulty", "difficulty"),
-                ("Pool difficulty", "pool_difficulty"),
-            ] {
-                if let Some(value) = job.get(key) {
-                    lines.push(field(label, value));
-                }
+            let difficulty = &job["difficulty"];
+            let pool_difficulty = &job["pool_difficulty"];
+            let mut work = format!("Height {} | Diff {difficulty}", job["height"]);
+            if difficulty != pool_difficulty {
+                work.push_str(&format!(" (pool {pool_difficulty})"));
+            }
+            work
+        }
+        Err(reason) => format!("Waiting ({reason})"),
+    };
+    let stratum = &snapshot.stratum;
+    let workers = if stratum.workers.is_empty() && stratum.connections == 0 {
+        "0 connected".into()
+    } else {
+        let mut summary = format!(
+            "{} online ({:.2} / {:.2} GPS)",
+            stratum.connected_workers, stratum.estimated_gps_5m, stratum.estimated_gps_15m
+        );
+        let offline = stratum
+            .workers
+            .iter()
+            .filter(|worker| !worker.online)
+            .count();
+        if offline > 0 {
+            summary.push_str(&format!(", {offline} offline"));
+        }
+        summary
+    };
+    let mut shares = format!("{} pool", stratum.accepted_pool_shares);
+    if stratum.accepted_local_shares > 0 {
+        shares.push_str(&format!(" | {} local", stratum.accepted_local_shares));
+    }
+    shares.push_str(&format!(
+        " | {} stale | {} rejected",
+        stratum.stale_shares, stratum.rejected_shares
+    ));
+    let mut lines = vec![
+        section("Mining"),
+        pool_field("Job", job),
+        pool_field("Workers", workers),
+        pool_field("Shares", shares),
+    ];
+
+    let node = snapshot.node.as_ref().ok();
+    match node.and_then(|node| node.payout_estimate.as_ref()) {
+        Some(est) if est.forfeited == 0 => lines.push(pool_field(
+            "Next payout",
+            format!("{} (if peer wins)", amount(est.payable)),
+        )),
+        Some(est) => {
+            lines.push(pool_field(
+                "Next payout",
+                format!(
+                    "{} payable | {} forfeited",
+                    amount(est.payable),
+                    amount(est.forfeited)
+                ),
+            ));
+            for row in est.outcomes.iter().filter(|row| row.code != 0) {
+                lines.push(pool_field(
+                    &format!("Coupon row {}", row.row),
+                    format!("{} ({})", amount(row.value), row.reason),
+                ));
             }
         }
-        Err(error) => {
-            lines.push(field("Mining", "Waiting for work"));
-            lines.push(field("Reason", error));
-        }
+        None => lines.push(pool_field("Next payout", "Not yet available")),
     }
-    if let Ok(node) = &snapshot.node {
-        lines.push(Line::raw(""));
-        lines.push(field(
-            "Pool peers",
-            if node.connected_peers == 0 {
-                "0 (isolated)".into()
-            } else {
-                node.connected_peers.to_string()
-            },
-        ));
-        lines.push(field(
-            "Sharechain",
-            if node.pool_recovering {
-                "Recovering"
-            } else if node.pool_tip.is_some() {
-                "Verified tip"
-            } else {
-                "New branch"
-            },
-        ));
-        lines.push(field(
-            "Selected tip",
-            node.pool_tip.as_deref().unwrap_or("None"),
-        ));
-        lines.push(field("Pool id", &node.pool_id));
-        lines.push(Line::raw(""));
-        lines.push(field(
-            "Database usage",
+
+    lines.extend([Line::raw(""), section("Sharechain")]);
+    if let Some(node) = node {
+        let peers = if node.pool_peer_count == 0 {
+            "0 (isolated)".into()
+        } else {
             format!(
-                "{:.2} / {:.0} MiB",
-                node.database_bytes as f64 / 1048576.0,
-                node.database_limit_bytes as f64 / 1048576.0
+                "{} ({} verified outbound)",
+                node.pool_peer_count,
+                node.verified_outbound.len()
+            )
+        };
+        let tip = if node.pool_recovering {
+            "Recovering".into()
+        } else {
+            node.pool_tip
+                .as_deref()
+                .map_or_else(|| "None".into(), short_hash)
+        };
+        lines.extend([
+            pool_field("Pool", format!("{} ({:?})", node.pool_name, config.network)),
+            pool_field("Peers", peers),
+            pool_field("Tip", tip),
+            pool_field(
+                "Database",
+                format!(
+                    "{:.1} / {:.0} MiB",
+                    node.database_bytes as f64 / 1048576.0,
+                    node.database_limit_bytes as f64 / 1048576.0
+                ),
             ),
-        ));
+        ]);
+    } else {
+        lines.push(pool_field("Network", format!("{:?}", config.network)));
+    }
+    let pool_listeners = config
+        .pool_listeners
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    lines.push(pool_field(
+        "Listeners",
+        format!("Pool {pool_listeners} | Stratum {}", config.stratum),
+    ));
+
+    let grin_p2p = std::net::SocketAddr::new(config.grin_host, config.grin_port);
+    lines.extend([Line::raw(""), section("Grin")]);
+    if let Some(node) = node {
+        lines.extend([
+            pool_field("Sync", &node.native_sync_status),
+            pool_field(
+                "Head",
+                format!("{} ({})", node.native_height, short_hash(&node.native_head)),
+            ),
+            pool_field(
+                "Peers",
+                format!("{} connected | P2P {grin_p2p}", node.native_peer_count),
+            ),
+        ]);
+    } else {
+        lines.extend([
+            pool_field("Sync", sync_label(snapshot.sync)),
+            pool_field("Peers", format!("P2P {grin_p2p}")),
+        ]);
     }
     lines
+}
+
+fn wallet_field(label: &str, value: impl std::fmt::Display) -> Line<'static> {
+    aligned_field(22, label, value)
 }
 
 fn wallet_lines(snapshot: &Snapshot) -> Vec<Line<'static>> {
     let wallet = match &snapshot.wallet {
         Ok(wallet) => wallet,
-        Err(error) => return vec![field("Wallet unavailable", error)],
+        Err(error) => return vec![wallet_field("Wallet unavailable", error)],
     };
-    let mut lines = vec![
-        field("State", &wallet.state),
-        field(
-            "Verified height",
-            if wallet.native_head.is_empty() {
-                "Not yet available".into()
-            } else {
-                wallet.native_height.to_string()
-            },
-        ),
-        field("PMMR position", wallet.scanned_pmmr_position),
-    ];
+    let mut lines = vec![wallet_field(
+        "Verified height",
+        if wallet.native_head.is_empty() {
+            "Not yet available".into()
+        } else {
+            wallet.native_height.to_string()
+        },
+    )];
     if let Some(balance) = &wallet.balance {
         lines.push(Line::raw(""));
         for (name, value) in [
             ("Spendable", balance.amount_currently_spendable),
-            ("Total", balance.total),
             ("Immature", balance.amount_immature),
+            ("Total", balance.total),
+        ] {
+            lines.push(wallet_field(name, amount(value)));
+        }
+        for (name, value) in [
             ("Locked", balance.amount_locked),
             (
                 "Awaiting finalization",
@@ -176,27 +305,17 @@ fn wallet_lines(snapshot: &Snapshot) -> Vec<Line<'static>> {
             ),
             ("Reverted", balance.amount_reverted),
         ] {
-            lines.push(field(name, amount(value)));
+            if value > 0 {
+                lines.push(wallet_field(name, amount(value)));
+            }
         }
-        lines.push(field("Tracked outputs", wallet.output_count));
+        lines.push(wallet_field("Tracked outputs", wallet.output_count));
     } else {
-        lines.push(field("Balance", "Not yet available"));
+        lines.push(wallet_field("Balance", "Not yet available"));
     }
     if let Some(error) = &wallet.error {
-        lines.push(field("Attention", error));
+        lines.push(wallet_field("Attention", error));
     }
-    lines.push(Line::raw(""));
-    lines.push(field("Account", &wallet.account));
-    lines.push(field(
-        "Snapshot age",
-        format!(
-            "{}s",
-            chrono::Utc::now()
-                .timestamp()
-                .saturating_sub(wallet.updated_at)
-                .max(0)
-        ),
-    ));
     lines
 }
 
@@ -211,7 +330,11 @@ impl Screen {
         let snapshot = self.snapshot.as_ref();
         let tab = self.tab;
         let scroll = &mut self.scroll;
-        let conditions = reporting.conditions.lock().clone();
+        let conditions = reporting
+            .conditions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut attention: Vec<Line<'static>> = conditions
             .iter()
             .map(|(component, condition)| {
@@ -250,15 +373,21 @@ impl Screen {
             .sum::<usize>()
             + 3 * TABS.len()
             + 1;
-        let [top, mut body, attention_area, footer] = Layout::vertical([
+        let attention_width = usize::from(frame.area().width.saturating_sub(2).max(1));
+        let attention_height = if attention.is_empty() {
+            0
+        } else {
+            let wrapped: usize = attention
+                .iter()
+                .map(|line| line.width().max(1).div_ceil(attention_width))
+                .sum();
+            let cap = usize::from(frame.area().height / 3).max(3);
+            (wrapped + 2).min(cap).min(u16::MAX as usize) as u16
+        };
+        let [top, mut body, attention_area] = Layout::vertical([
             Constraint::Length(3),
             Constraint::Min(0),
-            Constraint::Length(if attention.is_empty() {
-                0
-            } else {
-                attention.len() as u16 + 2
-            }),
-            Constraint::Length(1),
+            Constraint::Length(attention_height),
         ])
         .areas(frame.area());
         let [header, statuses] = Layout::horizontal([Constraint::Min(0), Constraint::Length(41)])
@@ -278,7 +407,7 @@ impl Screen {
                 .areas(statuses);
         frame.render_widget(
             Paragraph::new(Line::styled(
-                format!("G2Pool {} | {:?}", crate::VERSION, config.network),
+                format!("G2Pool {}", crate::VERSION),
                 Style::default().add_modifier(Modifier::BOLD),
             ))
             .wrap(Wrap { trim: true }),
@@ -315,24 +444,27 @@ impl Screen {
                 area,
             );
         }
-        let lines = if tab == 3 {
+        let lines = if tab == EVENTS_TAB {
             reporting
                 .events
                 .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .rev()
                 .map(|event| {
                     let color = match event.level {
                         log::Level::Error => Color::Red,
                         log::Level::Warn => Color::Yellow,
                         _ => Color::Reset,
                     };
+                    let source = event
+                        .source
+                        .strip_prefix("g2pool::")
+                        .unwrap_or(&event.source);
                     Line::styled(
                         format!(
-                            "{} {:5} {}: {}",
+                            "{} {:5} {source}: {}",
                             event.time.format("%H:%M:%S"),
                             event.level,
-                            event.source,
                             event.message
                         ),
                         Style::default().fg(color),
@@ -341,29 +473,12 @@ impl Screen {
                 .collect()
         } else if let Some(snapshot) = snapshot {
             match tab {
-                0 => pool_lines(config, snapshot),
-                1 => {
-                    let mut lines = vec![
-                        field("Network", format!("{:?}", config.network)),
-                        field(
-                            "Grin P2P",
-                            std::net::SocketAddr::new(config.grin_host, config.grin_port),
-                        ),
-                        field("Synchronization", sync_label(snapshot.sync)),
-                    ];
-                    if let Ok(node) = &snapshot.node {
-                        lines.extend([
-                            field("Block height", node.native_height),
-                            field("Block hash", &node.native_head),
-                            field("Output PMMR size", node.native_pmmr_size),
-                        ]);
-                    }
-                    lines
-                }
-                _ => wallet_lines(snapshot),
+                WORKERS_TAB => workers_lines(config, snapshot),
+                WALLET_TAB => wallet_lines(snapshot),
+                _ => pool_lines(config, snapshot),
             }
         } else {
-            vec![Line::raw(*reporting.phase.read())]
+            vec![Line::raw(*reporting.phase.read().unwrap_or_else(|e| e.into_inner()))]
         };
         let tabs_area = Rect {
             width: (tabs_width as u16).min(body.width),
@@ -374,9 +489,9 @@ impl Screen {
         let content = Block::bordered();
         let inner = content.inner(body);
         frame.render_widget(content, body);
-        let details = if tab == 2 {
+        let details = if tab == WALLET_TAB {
             let [details, withdrawal] =
-                Layout::horizontal([Constraint::Percentage(48), Constraint::Percentage(52)])
+                Layout::horizontal([Constraint::Percentage(51), Constraint::Percentage(49)])
                     .spacing(1)
                     .areas(inner);
             let pending = snapshot
@@ -387,12 +502,18 @@ impl Screen {
         } else {
             inner
         };
-        scroll.0 = scroll.0.min(
-            lines
-                .len()
-                .saturating_sub(details.height as usize)
-                .min(u16::MAX as usize) as u16,
-        );
+        let max_y = lines
+            .len()
+            .saturating_sub(details.height as usize)
+            .min(u16::MAX as usize) as u16;
+        if tab == EVENTS_TAB && self.events_follow {
+            scroll.0 = max_y;
+        } else {
+            scroll.0 = scroll.0.min(max_y);
+            if tab == EVENTS_TAB && scroll.0 == max_y {
+                self.events_follow = true;
+            }
+        }
         scroll.1 = scroll.1.min(
             lines
                 .iter()
@@ -426,14 +547,11 @@ impl Screen {
         if !attention.is_empty() {
             frame.render_widget(
                 Paragraph::new(attention)
+                    .wrap(Wrap { trim: true })
                     .style(Style::default().fg(Color::Yellow))
-                    .block(Block::bordered().title("Current conditions")),
+                    .block(Block::bordered().title("Warnings")),
                 attention_area,
             );
         }
-        frame.render_widget(
-            "q/Ctrl+C: stop | Tab/1-4: view | Arrows: scroll | Home: reset",
-            footer,
-        );
     }
 }

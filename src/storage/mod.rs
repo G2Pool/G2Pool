@@ -1,10 +1,8 @@
-pub mod compact;
 pub mod sharechain;
-pub(crate) use crate::storage::sharechain::Representation;
 use crate::storage::sharechain::{
-    physical_digest, ObjectMode, RoutingKey, RuntimeBatch, RuntimeHead, RuntimeLease,
-    RuntimeLimits, RuntimeObject, RuntimeReplacement, RuntimeRevision, RuntimeSnapshot,
-    RuntimeStore, StoredObject as PhysicalObject,
+    physical_digest, DependencyManifest, RoutingKey, RuntimeBatch, RuntimeHead,
+    RuntimeLimits, RuntimeObject, RuntimeRevision, RuntimeSnapshot, RuntimeStore,
+    StoredObject as PhysicalObject,
 };
 use crate::{
     codec::*,
@@ -13,13 +11,18 @@ use crate::{
     Error, Result,
 };
 use std::{
-    collections::BTreeSet,
+    cmp::Ordering,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
+#[cfg(test)]
+use std::collections::BTreeSet;
 mod auxiliary;
-const MAX_RUNTIME_LEASE_KEYS: u64 = 1_000_000;
+mod pins;
+pub(crate) use pins::PinGuard;
+use pins::{PinRegistry, MAX_PIN_KEYS};
+const MAX_SOLUTION_RETENTION_KEYS: u64 = 1_000_000;
 const MAX_RUNTIME_HEAD_KEYS: u64 = 100_000;
 #[derive(Debug, Clone)]
 pub struct StorageLimits {
@@ -30,7 +33,7 @@ pub struct StorageLimits {
 impl Default for StorageLimits {
     fn default() -> Self {
         Self {
-            bytes: 4 * 1024 * 1024 * 1024,
+            bytes: 2 * 1024 * 1024 * 1024,
             objects: 2_000_000,
             heads: 64,
         }
@@ -42,6 +45,7 @@ pub struct Revision {
     pub anchor: Anchor,
     pub tip: Option<Id>,
 }
+
 #[derive(Debug, Clone)]
 pub struct Head {
     pub tip: Id,
@@ -62,6 +66,12 @@ impl Object {
         Key::checked(key.kind, key.id, &bytes)?;
         Ok(Self { key, bytes })
     }
+    pub(crate) fn runtime(&self) -> RuntimeObject<'_> {
+        RuntimeObject {
+            key: route(self.key),
+            bytes: &self.bytes,
+        }
+    }
 }
 
 pub struct Store {
@@ -70,52 +80,135 @@ pub struct Store {
     reader_deadline: Option<std::time::Instant>,
     path: PathBuf,
     runtime: RuntimeStore,
+    pins: PinRegistry,
     snapshot: Option<Arc<RuntimeSnapshot>>,
-    compaction_cursor: Arc<std::sync::Mutex<Option<(RoutingKey, Id)>>>,
+    selected_head: Option<Arc<PublishedHead>>,
     pool_id: Id,
     limits: StorageLimits,
 }
+pub(crate) struct PublishedHead {
+    binding: Id,
+    generation: u64,
+    required: Vec<Key>,
+}
+impl PublishedHead {
+    pub(crate) fn contains(&self, key: Key) -> bool {
+        self.required.binary_search(&key).is_ok()
+    }
+    pub(crate) fn keys(&self) -> impl Iterator<Item = Key> + '_ {
+        self.required.iter().copied()
+    }
+}
+pub(crate) fn retain_solution(
+    runtime: &RuntimeStore,
+    tx: &mut heed::RwTxn<'_>,
+    owner: Id,
+    parent: Option<&PublishedHead>,
+    added: &[RoutingKey],
+) -> sharechain::Result<()> {
+    let Some(parent) = parent else {
+        return runtime.retain_in(tx, owner, added);
+    };
+    if runtime.retention_fits(parent.required.len() + added.len())
+        && runtime.retained_in(tx, parent.binding)?
+    {
+        return runtime.retain_manifest_in(
+            tx,
+            &DependencyManifest {
+                id: owner,
+                parent: Some(parent.binding),
+                added,
+                removed: &[],
+            },
+        );
+    }
+    // Late jobs can outlive the publication. Rebuild their retained keys.
+    let mut keys: Vec<_> = parent.keys().map(route).chain(added.iter().copied()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    runtime.retain_in(tx, owner, &keys)
+}
+
+/// Compare two sorted, unique sets.
+pub(super) fn delta<K: Copy + Ord>(mut previous: &[K], mut next: &[K]) -> (Vec<K>, Vec<K>) {
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    while let (Some((old, rest_old)), Some((new, rest_new))) =
+        (previous.split_first(), next.split_first())
+    {
+        match old.cmp(new) {
+            Ordering::Less => {
+                removed.push(*old);
+                previous = rest_old;
+            }
+            Ordering::Greater => {
+                added.push(*new);
+                next = rest_new;
+            }
+            Ordering::Equal => {
+                previous = rest_old;
+                next = rest_new;
+            }
+        }
+    }
+    added.extend_from_slice(next);
+    removed.extend_from_slice(previous);
+    (added, removed)
+}
+
 #[derive(Clone)]
 pub(crate) struct ReadSource {
     database: crate::storage::sharechain::SharechainDb,
-    deadline: std::time::Instant,
     path: PathBuf,
-    native: Option<(Arc<grin_chain::Chain>, crate::native::Profile)>,
     pool_id: Id,
     limits: StorageLimits,
     runtime: RuntimeStore,
-    snapshot: Arc<RuntimeSnapshot>,
-    compaction_cursor: Arc<std::sync::Mutex<Option<(RoutingKey, Id)>>>,
+    pins: PinRegistry,
+    pinned: Option<(Arc<RuntimeSnapshot>, std::time::Instant)>,
 }
 impl ReadSource {
+    #[cfg(test)]
+    pub(crate) fn snapshot_probe(&self) -> std::sync::Weak<RuntimeSnapshot> {
+        Arc::downgrade(&self.pinned.as_ref().expect("pinned reader").0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire(&mut self) {
+        self.pinned.as_mut().expect("pinned reader").1 = std::time::Instant::now();
+    }
+
     pub(crate) fn open(&self) -> Result<Store> {
-        if std::time::Instant::now() >= self.deadline {
-            return Err(Error::Capacity("reader lifetime"));
-        }
+        let now = std::time::Instant::now();
+        let (snapshot, deadline) = match &self.pinned {
+            Some((_, deadline)) if *deadline <= now => return Err(Error::EvaluationTime),
+            Some((snapshot, deadline)) => (snapshot.clone(), *deadline),
+            None => (
+                Arc::new(self.runtime.snapshot().map_err(runtime_error)?),
+                now + Duration::from_secs(30),
+            ),
+        };
         Ok(Store {
             database: self.database.clone(),
-            native: self.native.clone(),
-            reader_deadline: Some(self.deadline),
+            native: None,
+            reader_deadline: Some(deadline),
             path: self.path.clone(),
             runtime: self.runtime.clone(),
-            snapshot: Some(self.snapshot.clone()),
-            compaction_cursor: self.compaction_cursor.clone(),
+            pins: self.pins.clone(),
+            snapshot: Some(snapshot),
+            selected_head: None,
             pool_id: self.pool_id,
             limits: self.limits.clone(),
         })
     }
 }
-pub(crate) struct Compaction {
-    pool_id: Id,
-    anchor: Anchor,
-    entries: Vec<(Key, Id, Vec<u8>)>,
-    next_cursor: Option<(RoutingKey, Id)>,
-}
-fn route(key: Key) -> RoutingKey {
+pub(crate) fn route(key: Key) -> RoutingKey {
     RoutingKey {
         kind: key.kind as u8,
         id: key.id,
     }
+}
+fn route_key(routing: RoutingKey) -> Result<Key> {
+    Ok(Key::new(Kind::from_byte(routing.kind)?, routing.id))
 }
 pub(crate) fn runtime_error(error: crate::storage::sharechain::Error) -> Error {
     use crate::storage::sharechain::Error as E;
@@ -127,6 +220,7 @@ pub(crate) fn runtime_error(error: crate::storage::sharechain::Error) -> Error {
         E::Database(error) => Error::Storage(error),
         E::Invalid(message) => Error::Invalid(message),
         E::Missing => Error::Invalid("missing sharechain object"),
+        E::MissingDependency(key) => route_key(key).map_or_else(|error| error, Error::Unavailable),
     }
 }
 fn runtime_revision(revision: &Revision) -> RuntimeRevision {
@@ -146,9 +240,6 @@ fn revision(value: RuntimeRevision) -> Revision {
         },
         tip: value.tip,
     }
-}
-fn now() -> u64 {
-    chrono::Utc::now().timestamp().max(0) as u64
 }
 impl Store {
     pub fn open(path: &Path, pool_id: Id, limits: StorageLimits) -> Result<Self> {
@@ -170,8 +261,10 @@ impl Store {
         let runtime = index
             .runtime_store(RuntimeLimits {
                 max_objects: limits.objects,
-                max_object_bytes: 8 * 1024 * 1024,
-                max_lease_keys: limits.objects.min(MAX_RUNTIME_LEASE_KEYS),
+                max_object_bytes: Kind::Transaction
+                    .ceiling()
+                    .max(Kind::RewardAppend.ceiling()) as u64,
+                max_solution_keys: limits.objects.min(MAX_SOLUTION_RETENTION_KEYS),
                 max_head_keys: limits.objects.min(MAX_RUNTIME_HEAD_KEYS),
                 max_heads: limits.heads as u64,
             })
@@ -182,14 +275,21 @@ impl Store {
             reader_deadline: None,
             path: path.to_owned(),
             runtime,
+            pins: PinRegistry::default(),
             snapshot: None,
-            compaction_cursor: Arc::new(std::sync::Mutex::new(None)),
+            selected_head: None,
             pool_id,
             limits,
         })
     }
     pub(crate) fn runtime(&self) -> RuntimeStore {
         self.runtime.clone()
+    }
+    pub(crate) fn pins(&self) -> &PinRegistry {
+        &self.pins
+    }
+    pub(crate) fn pin_key_limit(&self) -> usize {
+        self.limits.objects.min(MAX_PIN_KEYS as u64) as usize
     }
     pub(crate) fn database(&self) -> crate::storage::sharechain::SharechainDb {
         self.database.clone()
@@ -199,7 +299,7 @@ impl Store {
             .reader_deadline
             .is_some_and(|deadline| std::time::Instant::now() >= deadline)
         {
-            return Err(Error::Capacity("reader lifetime"));
+            return Err(Error::EvaluationTime);
         }
         Ok(())
     }
@@ -211,24 +311,26 @@ impl Store {
         Ok(())
     }
     pub(crate) fn read_source(&self) -> Result<ReadSource> {
-        self.check_reader()?;
-        let snapshot = match &self.snapshot {
-            Some(snapshot) => snapshot.clone(),
-            None => Arc::new(self.runtime.snapshot().map_err(runtime_error)?),
-        };
         Ok(ReadSource {
+            pinned: Some((
+                self.snapshot()?,
+                self.reader_deadline
+                    .unwrap_or_else(|| std::time::Instant::now() + Duration::from_secs(30)),
+            )),
+            ..self.serving_source()
+        })
+    }
+    pub(crate) fn serving_source(&self) -> ReadSource {
+        // A serving worker opens its own short-lived snapshot for each reply.
+        ReadSource {
             database: self.database.clone(),
-            deadline: self
-                .reader_deadline
-                .unwrap_or_else(|| std::time::Instant::now() + Duration::from_secs(30)),
             path: self.path.clone(),
-            native: self.native.clone(),
             pool_id: self.pool_id,
             limits: self.limits.clone(),
             runtime: self.runtime.clone(),
-            snapshot,
-            compaction_cursor: self.compaction_cursor.clone(),
-        })
+            pins: self.pins.clone(),
+            pinned: None,
+        }
     }
     fn snapshot(&self) -> Result<Arc<RuntimeSnapshot>> {
         self.check_reader()?;
@@ -237,31 +339,48 @@ impl Store {
             None => Ok(Arc::new(self.runtime.snapshot().map_err(runtime_error)?)),
         }
     }
-    fn physical(&self, key: Key) -> Result<PhysicalObject> {
-        let physical = self
+    fn physical(
+        &self,
+        key: Key,
+        reserve: impl FnOnce(usize) -> Result<()>,
+    ) -> Result<PhysicalObject> {
+        self.snapshot()?
+            .inspect_object(route(key), |object| {
+                if object.bytes.len() > key.kind.ceiling() {
+                    return Err(Error::Invalid("stored object ceiling"));
+                }
+                reserve(object.bytes.len())?;
+                Ok(object.into_owned())
+            })
+            .map_err(runtime_error)?
+            .ok_or(Error::Unavailable(key))?
+    }
+    fn object_metadata(&self, key: Key) -> Result<(Id, usize)> {
+        let (digest, length) = self
             .snapshot()?
-            .object_preferred(route(key))
+            .inspect_object(route(key), |object| (object.digest, object.bytes.len()))
             .map_err(runtime_error)?
             .ok_or(Error::Unavailable(key))?;
-        if physical.bytes.len() > key.kind.ceiling() {
+        if length > key.kind.ceiling() {
             return Err(Error::Invalid("stored object ceiling"));
         }
-        Ok(physical)
+        Ok((digest, length))
     }
-    fn variant(&self, key: Key) -> Result<sharechain::RuntimeVariant> {
-        let variant = self
-            .snapshot()?
-            .preferred_variant(route(key))
-            .map_err(runtime_error)?
-            .ok_or(Error::Unavailable(key))?;
-        if variant.byte_len > key.kind.ceiling() as u64 {
-            return Err(Error::Invalid("stored object ceiling"));
-        }
-        Ok(variant)
+    pub(crate) fn binding(&self, key: Key) -> Result<Id> {
+        Ok(self.object_metadata(key)?.0)
     }
-    pub(crate) fn binding(&self, key: Key) -> Result<(Representation, Id)> {
-        let variant = self.variant(key)?;
-        Ok((variant.representation, variant.digest))
+    /// Admission/scheduling reads existing occupancy, not a second ledger.
+    /// Leave headroom for accepted acquisitions and local winning solutions.
+    pub(crate) fn under_pressure(&self) -> Result<bool> {
+        let StorageLimits { bytes, objects, .. } = self.limits;
+        self.at_capacity(bytes - bytes / 5, objects - objects / 5)
+    }
+    fn at_capacity(&self, bytes: u64, objects: u64) -> Result<bool> {
+        self.check_reader()?;
+        Ok(
+            self.snapshot()?.object_count().map_err(runtime_error)? >= objects
+                || self.database.used_bytes().map_err(runtime_error)? >= bytes,
+        )
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -283,7 +402,7 @@ impl Store {
     fn check_native(&self, anchor: &Anchor) -> Result<()> {
         if let Some((chain, profile)) = &self.native {
             let view =
-                crate::native::View::pin(chain, profile.clone(), chrono::Utc::now().timestamp())?;
+                crate::native::View::pin(chain, profile.clone(), crate::unix_now_i64())?;
             if &view.head != anchor {
                 return Err(Error::View);
             }
@@ -294,9 +413,24 @@ impl Store {
         let value = self.snapshot()?.revision().map_err(runtime_error)?;
         Ok((value.generation != 0).then(|| revision(value)))
     }
+    pub(crate) fn recovery_tip(&self) -> Result<Option<Id>> {
+        self.snapshot()?.recovery_tip().map_err(runtime_error)
+    }
+    pub(crate) fn rollback_tip(&self) -> Result<Option<Id>> {
+        self.snapshot()?.rollback_tip().map_err(runtime_error)
+    }
+    #[cfg(test)]
     pub fn fence(&mut self, anchor: &Anchor) -> Result<Revision> {
+        self.fence_for_native_view(anchor, false)
+    }
+    pub(crate) fn fence_for_native_view(
+        &mut self,
+        anchor: &Anchor,
+        checkpoint: bool,
+    ) -> Result<Revision> {
         self.check_writer()?;
-        let before = self.snapshot()?.revision().map_err(runtime_error)?;
+        let snapshot = self.snapshot()?;
+        let before = snapshot.revision().map_err(runtime_error)?;
         if before.generation != 0
             && before.anchor_height == anchor.height
             && before.anchor_hash == anchor.hash
@@ -312,16 +446,45 @@ impl Store {
             anchor_hash: anchor.hash,
             tip: None,
         };
+        let rollback = match before.tip {
+            Some(tip) if checkpoint && !self.under_pressure()? => {
+                let binding = snapshot
+                    .head_binding(tip)
+                    .map_err(runtime_error)?
+                    .ok_or(Error::Invalid("checkpoint head binding"))?;
+                Some((tip, binding))
+            }
+            _ => None,
+        };
+        drop(snapshot);
         self.runtime
-            .apply(
-                now(),
+            .apply_with(
+                crate::unix_now(),
                 RuntimeBatch {
                     selection: Some((before, next)),
                     ..Default::default()
                 },
+                |tx| {
+                    if rollback.is_some() {
+                        self.runtime.replace_rollback_in(tx, rollback)?;
+                    }
+                    Ok(())
+                },
             )
             .map(revision)
             .map_err(runtime_error)
+    }
+    pub(crate) fn drop_rollback_checkpoint(&mut self) -> Result<bool> {
+        self.check_writer()?;
+        if !self.snapshot()?.has_rollback_checkpoint().map_err(runtime_error)? {
+            return Ok(false);
+        }
+        self.runtime
+            .apply_with(crate::unix_now(), RuntimeBatch::default(), |tx| {
+                self.runtime.replace_rollback_in(tx, None)
+            })
+            .map_err(runtime_error)?;
+        Ok(true)
     }
     pub fn clear_selection(&mut self) -> Result<()> {
         self.check_writer()?;
@@ -339,7 +502,7 @@ impl Store {
         };
         self.runtime
             .apply(
-                now(),
+                crate::unix_now(),
                 RuntimeBatch {
                     selection: Some((before, next)),
                     ..Default::default()
@@ -357,38 +520,10 @@ impl Store {
         finish: impl FnOnce(&mut heed::RwTxn<'_>) -> sharechain::Result<()>,
     ) -> Result<()> {
         self.check_writer()?;
-        let snapshot = self.snapshot()?;
-        let mut staged = Vec::with_capacity(objects.len());
-        for object in objects {
-            if object.key.kind == Kind::Core {
-                if let Some(old) = snapshot
-                    .object(route(object.key), None)
-                    .map_err(runtime_error)?
-                {
-                    if old.representation == Representation::Compact {
-                        if physical_digest(&object.bytes) != old.logical_digest {
-                            return Err(Error::Invalid("conflicting content"));
-                        }
-                        continue;
-                    }
-                }
-            }
-            staged.push(RuntimeObject {
-                key: route(object.key),
-                mode: if matches!(object.key.kind, Kind::Authorization | Kind::Residual) {
-                    ObjectMode::WorkVariant
-                } else {
-                    ObjectMode::Immutable
-                },
-                representation: Representation::Canonical,
-                logical_digest: physical_digest(&object.bytes),
-                bytes: &object.bytes,
-            });
-        }
-        let objects = staged;
+        let objects: Vec<_> = objects.iter().map(Object::runtime).collect();
         self.runtime
             .apply_with(
-                now(),
+                crate::unix_now(),
                 RuntimeBatch {
                     objects: &objects,
                     ..Default::default()
@@ -418,25 +553,18 @@ impl Store {
             .collect()
     }
 
+    pub(crate) fn head_limit(&self) -> usize {
+        self.limits.heads
+    }
+
     pub(crate) fn promote_replacing(
         &mut self,
         expected: &Revision,
         result: &Evaluation,
         choose: bool,
-        witnesses: &[Object],
         replaced: Option<Id>,
     ) -> Result<Revision> {
         self.check_writer()?;
-        for witness in witnesses {
-            if !matches!(witness.key.kind, Kind::Authorization | Kind::Residual)
-                || !result.required.contains(&witness.key)
-            {
-                return Err(Error::Invalid("publication witness route"));
-            }
-            if witness.bytes.len() > witness.key.kind.ceiling() {
-                return Err(Error::Invalid("publication witness ceiling"));
-            }
-        }
         self.check_native(&expected.anchor)?;
         let snap = self.snapshot()?;
         if result.anchor != expected.anchor
@@ -445,6 +573,11 @@ impl Store {
             return Err(Error::View);
         }
         let heads = snap.heads(self.limits.heads + 1).map_err(runtime_error)?;
+        let ancestors = || {
+            heads.iter().rev().filter_map(|(id, _)| {
+                (*id != result.tip && result.primary.contains(id)).then_some(*id)
+            })
+        };
         let mut covered: Vec<Id> = heads
             .iter()
             .filter(|(id, _)| {
@@ -459,86 +592,88 @@ impl Store {
         if !heads.iter().any(|(id, _)| *id == result.tip)
             && heads.len().saturating_sub(covered.len()) >= self.limits.heads
         {
-            if let Some(incumbent) = expected.tip.filter(|id| {
-                choose && heads.iter().any(|(head, _)| head == id) && !covered.contains(id)
-            }) {
-                covered.push(incumbent);
-            } else {
-                return Err(Error::Capacity("materialized heads"));
-            }
+            // A verified extension can roll its own alternative forward
+            // while the selected branch still has more work. Keep older
+            // candidates (including potential uncles) when slots permit.
+            let replaced = match (choose, expected.tip) {
+                (true, Some(tip)) => heads
+                    .iter()
+                    .find_map(|(id, _)| (*id == tip && !covered.contains(id)).then_some(tip)),
+                (true, None) => {
+                    // The first verified mining parent must have room even
+                    // when all slots are held by unresolved recovery heads.
+                    let recovering = snap.recovery_tip().map_err(runtime_error)?;
+                    heads
+                        .iter()
+                        .map(|(id, _)| *id)
+                        .filter(|id| !covered.contains(id))
+                        .min_by_key(|&id| Some(id) == recovering)
+                }
+                (false, _) => {
+                    ancestors().find(|id| Some(*id) != expected.tip && !covered.contains(id))
+                }
+            };
+            covered.push(replaced.ok_or(Error::Capacity("materialized heads"))?);
         }
+        // Re-evaluation of a retained tip normally changes only the oldest
+        // live dependencies. Its own closure is the best delta base.
         let parent = heads
             .iter()
-            .rev()
-            .find(|(id, _)| *id != result.tip && result.primary.contains(id))
+            .find_map(|(id, _)| (*id == result.tip).then_some(*id))
+            .or_else(|| ancestors().next())
             .or_else(|| {
                 heads
                     .iter()
                     .find(|(id, _)| *id != result.tip && Some(*id) == expected.tip)
+                    .map(|(id, _)| *id)
             })
-            .or_else(|| heads.iter().find(|(id, _)| *id != result.tip))
-            .map(|(id, _)| *id);
-        let old: BTreeSet<_> = match parent {
-            Some(id) => snap
-                .head_keys(id)
-                .map_err(runtime_error)?
-                .ok_or(Error::Invalid("missing retained closure"))?
-                .into_iter()
-                .collect(),
-            None => BTreeSet::new(),
+            .or_else(|| {
+                heads
+                    .iter()
+                    .find(|(id, _)| *id != result.tip)
+                    .map(|(id, _)| *id)
+            });
+        let parent_binding = parent
+            .map(|id| {
+                snap.head_binding(id)
+                    .map_err(runtime_error)?
+                    .ok_or(Error::Invalid("missing retained closure"))
+            })
+            .transpose()?;
+        let loaded;
+        let old: &[Key] = match &self.selected_head {
+            Some(cached) if Some(cached.binding) == parent_binding => &cached.required,
+            _ => {
+                loaded = match parent {
+                    Some(id) => snap
+                        .head_keys(id)
+                        .map_err(runtime_error)?
+                        .ok_or(Error::Invalid("missing retained closure"))?
+                        .into_iter()
+                        .map(route_key)
+                        .collect::<Result<Vec<_>>>()?,
+                    None => Vec::new(),
+                };
+                &loaded
+            }
         };
-        let required: BTreeSet<_> = result.required.iter().copied().map(route).collect();
-        let added: Vec<_> = required.difference(&old).copied().collect();
-        let removed: Vec<_> = old.difference(&required).copied().collect();
+        let required: Vec<_> = result.required.iter().copied().collect();
+        let (added, removed) = delta(old, &required);
         let mut metadata = result.anchor.height.to_be_bytes().to_vec();
         metadata.extend(result.anchor.hash);
         let mut binding_bytes = metadata.clone();
         binding_bytes.extend(result.tip);
-        let parent_binding = parent
-            .map(|id| snap.head_binding(id).map_err(runtime_error))
-            .transpose()?
-            .flatten();
         binding_bytes.push(u8::from(parent_binding.is_some()));
         binding_bytes.extend(parent_binding.unwrap_or([0; 32]));
+        // The base binding and the delta identify the complete set.
         for keys in [&added, &removed] {
             binding_bytes.extend((keys.len() as u64).to_be_bytes());
             for key in keys {
-                binding_bytes.push(key.kind);
+                binding_bytes.push(key.kind as u8);
                 binding_bytes.extend(key.id);
             }
         }
         let binding = hash("RUNTIME_HEAD_BINDING", &binding_bytes);
-        let objects: Vec<_> = witnesses
-            .iter()
-            .map(|object| RuntimeObject {
-                key: route(object.key),
-                mode: ObjectMode::WorkVariant,
-                representation: Representation::Canonical,
-                logical_digest: physical_digest(&object.bytes),
-                bytes: &object.bytes,
-            })
-            .collect();
-        let mut seals = Vec::new();
-        for key in &result.required {
-            if matches!(key.kind, Kind::Authorization | Kind::Residual) {
-                let digest =
-                    if let Some(witness) = witnesses.iter().find(|witness| witness.key == *key) {
-                        physical_digest(&witness.bytes)
-                    } else {
-                        snap.object_preferred(route(*key))
-                            .map_err(runtime_error)?
-                            .ok_or(Error::Unavailable(*key))?
-                            .digest
-                    };
-                seals.push((route(*key), digest));
-            } else if snap
-                .object(route(*key), None)
-                .map_err(runtime_error)?
-                .is_none()
-            {
-                return Err(Error::Unavailable(*key));
-            }
-        }
         let mut next = expected.clone();
         if choose {
             next.generation = next
@@ -547,13 +682,15 @@ impl Store {
                 .ok_or(Error::Capacity("generation"))?;
             next.tip = Some(result.tip);
         }
+        let routes = |keys: Vec<Key>| keys.into_iter().map(route).collect::<Vec<_>>();
+        let added = routes(added);
+        let removed = routes(removed);
+        drop(snap);
         self.check_native(&expected.anchor)?;
         self.runtime
             .apply(
-                now(),
+                crate::unix_now(),
                 RuntimeBatch {
-                    objects: &objects,
-                    seals: &seals,
                     heads: &[RuntimeHead {
                         id: result.tip,
                         binding,
@@ -570,7 +707,47 @@ impl Store {
                 },
             )
             .map_err(runtime_error)?;
+        if choose {
+            self.selected_head = Some(Arc::new(PublishedHead {
+                binding,
+                generation: next.generation,
+                required,
+            }));
+        }
         Ok(next)
+    }
+    pub(crate) fn selected_head(&self, revision: &Revision) -> Result<Option<Arc<PublishedHead>>> {
+        if revision.tip.is_none() {
+            return Ok(None);
+        }
+        self.selected_head
+            .as_ref()
+            .filter(|head| head.generation == revision.generation)
+            .cloned()
+            .map(Some)
+            .ok_or(Error::View)
+    }
+    #[cfg(test)]
+    pub(crate) fn retained_head_keys(&self, tip: Id) -> Result<BTreeSet<Key>> {
+        self.snapshot()?
+            .head_keys(tip)
+            .map_err(runtime_error)?
+            .ok_or(Error::Invalid("missing retained head"))?
+            .into_iter()
+            .map(route_key)
+            .collect()
+    }
+    #[cfg(test)]
+    pub(crate) fn semantic_head_keys(&self, tip: Id) -> Result<BTreeSet<Key>> {
+        self.semantic_keys(&self.retained_head_keys(tip)?)
+    }
+    #[cfg(test)]
+    pub(crate) fn semantic_keys(&self, keys: &BTreeSet<Key>) -> Result<BTreeSet<Key>> {
+        let mut closure = keys.clone();
+        for &key in keys.iter().filter(|key| key.kind == Kind::Inventory) {
+            closure.extend(decode::<Inventory>(&self.read(key)?)?.page_keys());
+        }
+        Ok(closure)
     }
     pub fn retire(&mut self, tip: Id) -> Result<()> {
         self.check_writer()?;
@@ -579,254 +756,99 @@ impl Store {
             return Err(Error::Invalid("retire incumbent"));
         }
         self.runtime
-            .retire_head(now(), expected, tip)
-            .map_err(runtime_error)?;
-        Ok(())
+            .retire_head(crate::unix_now(), expected, tip)
+            .map_err(runtime_error)
     }
-    pub fn acquisitions(&self) -> Result<Vec<Id>> {
-        Ok(self
-            .acquisition_leases()?
-            .into_iter()
-            .filter(|(_, expires)| *expires > now())
-            .map(|(tip, _)| tip)
-            .collect())
-    }
-    pub(crate) fn acquisition_leases(&self) -> Result<Vec<(Id, u64)>> {
-        self.snapshot()?.lease_metadata().map_err(runtime_error)
-    }
-    pub fn acquire(&mut self, tip: Id, keys: &BTreeSet<Key>, max_keys: usize) -> Result<u64> {
-        self.replace_acquisition(tip, keys, max_keys, &[])
-    }
-    pub(crate) fn replace_acquisition(
-        &mut self,
-        tip: Id,
-        keys: &BTreeSet<Key>,
-        max_keys: usize,
-        replaced: &[Id],
-    ) -> Result<u64> {
-        self.check_writer()?;
-        let now = now();
-        let leases = self.acquisition_leases()?;
-        let release: Vec<_> = leases
-            .iter()
-            .filter(|(id, expires)| *expires <= now || replaced.contains(id))
-            .map(|(id, _)| *id)
-            .collect();
-        let retained: Vec<_> = leases
-            .iter()
-            .filter(|(id, _)| !release.contains(id))
-            .collect();
-        if !retained.iter().any(|(id, _)| *id == tip)
-            && retained.len() >= sharechain::MAX_ACQUISITIONS
-        {
-            return Err(Error::Capacity("acquisition tasks"));
-        }
-        let deadline = match retained.iter().find(|(id, _)| *id == tip) {
-            Some((_, expires)) => *expires,
-            None => now
-                .checked_add(sharechain::ACQUISITION_LIFETIME)
-                .ok_or(Error::Capacity("acquisition deadline"))?,
-        };
-        let keys: Vec<_> = keys.iter().copied().map(route).collect();
-        self.runtime
-            .apply(
-                now,
-                RuntimeBatch {
-                    leases: &[RuntimeLease {
-                        id: tip,
-                        keys: &keys,
-                    }],
-                    release_leases: &release,
-                    lease_key_limit: Some(max_keys as u64),
-                    ..Default::default()
-                },
-            )
-            .map_err(runtime_error)?;
-        Ok(deadline)
-    }
-    pub fn release_acquisition(&mut self, tip: Id) -> Result<()> {
-        self.check_writer()?;
-        self.runtime
-            .apply(
-                now(),
-                RuntimeBatch {
-                    release_leases: &[tip],
-                    ..Default::default()
-                },
-            )
-            .map_err(runtime_error)?;
-        Ok(())
-    }
+    #[cfg(test)]
     pub fn collect(&mut self, keep: &BTreeSet<Key>, older_than: i64) -> Result<usize> {
+        self.collect_stats(&|key| keep.contains(&key), older_than)
+            .map(|stats| stats.removed)
+    }
+    pub(crate) fn collect_stats(
+        &mut self,
+        keep: &dyn Fn(Key) -> bool,
+        older_than: i64,
+    ) -> Result<sharechain::RuntimeGc> {
         self.check_writer()?;
-        let keep: Vec<_> = keep.iter().copied().map(route).collect();
-        let now = now();
+        let now = crate::unix_now();
         let age = now.saturating_sub(older_than.max(0) as u64);
         self.runtime
-            .collect_keep(now, age, 256, &keep)
-            .map(|gc| gc.removed)
+            .collect_keep(now, age, 256, &|routing| {
+                route_key(routing).is_ok_and(|key| self.pins.contains(key) || keep(key))
+            })
             .map_err(runtime_error)
     }
     pub fn byte_length(&self, key: Key) -> Result<usize> {
-        let variant = self.variant(key)?;
-        Ok(if variant.representation == Representation::Compact {
-            key.kind.ceiling()
-        } else {
-            variant.byte_len as usize
-        })
+        Ok(self.object_metadata(key)?.1)
     }
     pub fn parent_hint(&self, work: Id) -> Result<Parent> {
-        let physical = self.physical(Key::new(Kind::Core, work))?;
-        match physical.representation {
-            Representation::Canonical => {
-                let core: Core = decode(&physical.bytes)?;
-                if hash("WORK_ID", &core.header.0) != work {
-                    return Err(Error::Invalid("stored core identity"));
-                }
-                Ok(decode::<Job>(&core.job.0)?.parent)
-            }
-            Representation::Compact => crate::storage::compact::parent_hint(&physical.bytes),
+        let physical = self.physical(Key::new(Kind::Core, work), |_| Ok(()))?;
+        if physical_digest(&physical.bytes) != physical.digest {
+            return Err(Error::Invalid("stored core digest"));
         }
-    }
-    pub(crate) fn prepare_compaction(
-        &self,
-        view: &crate::native::View<'_>,
-        cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<Compaction> {
-        if view.profile.pool_id != self.pool_id {
-            return Err(Error::View);
+        let core: Core = decode(&physical.bytes)?;
+        if core.work_id() != work {
+            return Err(Error::Invalid("stored core identity"));
         }
-        let mut entries = Vec::new();
-        let started = std::time::Instant::now();
-        let snapshot = self.snapshot()?;
-        let after = *self
-            .compaction_cursor
-            .lock()
-            .map_err(|_| Error::Invalid("compaction cursor lock"))?;
-        let rows = snapshot
-            .objects_after(Kind::Core as u8, after, 256, 256 * 85)
-            .map_err(runtime_error)?;
-        let row_count = rows.len();
-        let mut processed = 0;
-        let mut next_cursor = after;
-        for (routing, variant) in rows {
-            self.check_reader()?;
-            if started.elapsed() > Duration::from_millis(200) {
-                break;
-            }
-            if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(Error::Cancelled);
-            }
-            next_cursor = Some((routing, variant.digest));
-            processed += 1;
-            if variant.representation != Representation::Canonical {
-                continue;
-            }
-            let physical = snapshot
-                .object(routing, Some(variant.digest))
-                .map_err(runtime_error)?
-                .ok_or(Error::Invalid("compaction physical source"))?;
-            if physical.bytes.len() > Kind::Core.ceiling() {
-                return Err(Error::Invalid("stored core ceiling"));
-            }
-            match crate::native::Work::verify(&physical.bytes, view) {
-                Ok(work) => {
-                    if work.id() != routing.id {
-                        return Err(Error::Invalid("compaction WorkID"));
-                    }
-                    let packed = crate::storage::compact::pack(&work, view)?;
-                    if packed.len() < physical.bytes.len() {
-                        let expanded = crate::storage::compact::expand(&packed, view)?;
-                        if expanded != physical.bytes {
-                            return Err(Error::Invalid("compaction canonical representation"));
-                        }
-                        entries.push((Key::new(Kind::Core, routing.id), physical.digest, packed));
-                    }
-                }
-                Err(Error::View | Error::NativeUnavailable(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        view.check()?;
-        if processed == row_count && row_count < 256 {
-            next_cursor = None;
-        }
-        Ok(Compaction {
-            pool_id: self.pool_id,
-            anchor: view.head.clone(),
-            entries,
-            next_cursor,
-        })
-    }
-    pub(crate) fn apply_compaction(&mut self, plan: Compaction) -> Result<usize> {
-        self.check_writer()?;
-        if plan.pool_id != self.pool_id {
-            return Err(Error::View);
-        }
-        self.check_native(&plan.anchor)?;
-        let snapshot = self.snapshot()?;
-        let mut replacements = Vec::new();
-        for (key, digest, packed) in &plan.entries {
-            if snapshot
-                .object(route(*key), None)
-                .map_err(runtime_error)?
-                .is_some_and(|old| {
-                    old.digest == *digest && old.representation == Representation::Canonical
-                })
-            {
-                replacements.push(RuntimeReplacement {
-                    key: route(*key),
-                    logical_digest: *digest,
-                    expected_digest: *digest,
-                    expected_representation: Representation::Canonical,
-                    representation: Representation::Compact,
-                    bytes: packed,
-                });
-            }
-        }
-        self.check_native(&plan.anchor)?;
-        let mut cursor = self
-            .compaction_cursor
-            .lock()
-            .map_err(|_| Error::Invalid("compaction cursor lock"))?;
-        self.runtime
-            .apply(
-                now(),
-                RuntimeBatch {
-                    replacements: &replacements,
-                    ..Default::default()
-                },
-            )
-            .map_err(runtime_error)?;
-        *cursor = plan.next_cursor;
-        Ok(replacements.len())
+        Ok(decode::<Job>(&core.job.0)?.parent)
     }
 }
-impl Source for Store {
-    fn read(&self, key: Key) -> Result<Arc<[u8]>> {
-        let physical = self.physical(key)?;
-        let bytes = match physical.representation {
-            Representation::Canonical => physical.bytes,
-            Representation::Compact if key.kind == Kind::Core => {
-                let (chain, profile) = self.native.as_ref().ok_or(Error::NativeUnavailable(
-                    "compact store needs native view".into(),
-                ))?;
-                let view = crate::native::View::pin(
-                    chain,
-                    profile.clone(),
-                    chrono::Utc::now().timestamp(),
-                )?;
-                let bytes = crate::storage::compact::expand(&physical.bytes, &view)?;
-                if physical_digest(&bytes) != physical.logical_digest {
-                    return Err(Error::Invalid("compact canonical identity"));
-                }
-                bytes
-            }
-            Representation::Compact => return Err(Error::Invalid("compact object kind")),
-        };
-        Key::checked(key.kind, key.id, &bytes)?;
+
+impl Store {
+    pub(crate) fn read_reserving(
+        &self,
+        key: Key,
+        reserve: impl FnOnce(usize) -> Result<()>,
+    ) -> Result<(Arc<[u8]>, Id)> {
+        let physical = self.physical(key, reserve)?;
+        // Check stored bytes before classifying candidate-owned data errors.
+        if physical_digest(&physical.bytes) != physical.digest {
+            return Err(Error::Invalid("stored object digest"));
+        }
+        Key::checked(key.kind, key.id, &physical.bytes)?;
         self.check_reader()?;
-        Ok(bytes.into())
+        Ok((physical.bytes, physical.digest))
+    }
+
+    fn inspect_certified<T>(
+        &self,
+        key: Key,
+        digest: Id,
+        inspect: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T> {
+        let result = self
+            .snapshot()?
+            .inspect_object(route(key), |object| {
+                if object.bytes.len() > key.kind.ceiling() {
+                    return Err(Error::Invalid("stored object ceiling"));
+                }
+                // The original read checked the routing key and encoding.
+                if object.digest != digest || physical_digest(object.bytes) != digest {
+                    return Err(Error::Invalid("stored object digest"));
+                }
+                Ok(inspect(object.bytes))
+            })
+            .map_err(runtime_error)?
+            .ok_or(Error::Unavailable(key))??;
+        self.check_reader()?;
+        Ok(result)
+    }
+}
+
+impl Source for Store {
+    fn read_certified(&self, key: Key, digest: Id) -> Result<Arc<[u8]>> {
+        self.inspect_certified(key, digest, |bytes| Arc::from(bytes))
+    }
+
+    fn check_certified(&self, key: Key, digest: Id) -> Result<usize> {
+        self.inspect_certified(key, digest, <[u8]>::len)
+    }
+
+    fn read(&self, key: Key) -> Result<Arc<[u8]>> {
+        self.read_with_digest(key).map(|(bytes, _)| bytes)
+    }
+    fn read_with_digest(&self, key: Key) -> Result<(Arc<[u8]>, Id)> {
+        self.read_reserving(key, |_| Ok(()))
     }
 }
 

@@ -1,42 +1,43 @@
+use crate::Error;
 use super::*;
 
 #[test]
-fn default_creation_regeneration_and_explicit_selection() {
+fn alpha_default_and_public_configuration_selection() {
     let dir = tempfile::tempdir().unwrap();
-    let alpha = Pool::load(dir.path(), None).unwrap();
-    let original = fs::read(dir.path().join("pool.json")).unwrap();
-    assert!(serde_json::from_slice::<serde_json::Value>(&original)
-        .unwrap()
-        .get("bootstrap_peers")
-        .is_none());
+    let base = dir.path().join("data");
+    let default = base.join("pool.json");
+    let alpha = Pool::load(&base, None).unwrap();
+    assert_eq!(alpha.id([1; 32]), Pool::alpha().id([1; 32]));
+    assert!(!base.exists());
+    assert!(Pool::load(&base, Some(&default)).is_err());
+
+    fs::create_dir(&base).unwrap();
     let mut custom = alpha.clone();
     custom.name = "custom".into();
     custom.key = [42; 32];
-    custom.bootstrap_peers = Some(BootstrapPeers {
-        mainnet: vec![],
-        testnet: vec![],
-    });
-    let path = dir.path().join("custom.json");
-    secure_file::publish_atomic(&path, &serde_json::to_vec(&custom).unwrap(), false).unwrap();
+    let bytes = serde_json::to_vec(&custom).unwrap();
+    fs::write(&default, &bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&default, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert_eq!(Pool::load(&base, None).unwrap().id([1; 32]), custom.id([1; 32]));
+
+    let explicit = dir.path().join("explicit.json");
+    fs::write(&explicit, serde_json::to_vec(&alpha).unwrap()).unwrap();
     assert_eq!(
-        Pool::load(dir.path(), Some(&path)).unwrap().id([1; 32]),
-        custom.id([1; 32])
-    );
-    assert_eq!(
-        Pool::load(dir.path(), None).unwrap().id([1; 32]),
+        Pool::load(&base, Some(&explicit)).unwrap().id([1; 32]),
         alpha.id([1; 32])
     );
-    fs::remove_file(dir.path().join("pool.json")).unwrap();
-    Pool::load(dir.path(), None).unwrap();
-    assert_eq!(fs::read(dir.path().join("pool.json")).unwrap(), original);
-    assert!(Pool::load(dir.path(), Some(&dir.path().join("missing"))).is_err());
-    fs::write(dir.path().join("pool.json"), b"invalid").unwrap();
-    assert!(Pool::load(dir.path(), None).is_err());
-    assert_eq!(fs::read(dir.path().join("pool.json")).unwrap(), b"invalid");
+    assert!(Pool::load(&base, Some(&base.join("missing"))).is_err());
+    fs::write(&default, b"invalid").unwrap();
+    assert!(Pool::load(&base, None).is_err());
+    assert_eq!(fs::read(&default).unwrap(), b"invalid");
 }
 
 #[test]
-fn identity_uses_key_then_native_genesis_and_excludes_discovery_metadata() {
+fn identity_uses_key_and_native_genesis_and_excludes_discovery_metadata() {
     let mut pool = Pool::alpha();
     pool.key = [1; 32];
     assert_eq!(
@@ -53,12 +54,11 @@ fn identity_uses_key_then_native_genesis_and_excludes_discovery_metadata() {
     assert_ne!(pool.id([3; 32]), id);
     pool.key = [2; 32];
     assert_ne!(pool.id([1; 32]), id);
-    assert!(pool.peers(ChainTypes::Mainnet).unwrap().is_empty());
+    assert!(pool.peers(ChainTypes::Mainnet).is_empty());
     assert!(pool
         .peers(ChainTypes::Testnet)
-        .unwrap()
         .iter()
-        .all(|address| address.port() == 13417));
+        .all(|seed| matches!(seed, Seed::Address(address) if address.port() == 13417)));
 }
 
 #[test]
@@ -99,35 +99,31 @@ fn bootstrap_overrides_replace_defaults_and_custom_pools_cannot_inherit_alpha_pe
     secure_file::publish_atomic(&path, &serde_json::to_vec(&config).unwrap(), false).unwrap();
     let alpha = Pool::load(dir.path(), None).unwrap();
     for network in [ChainTypes::Mainnet, ChainTypes::Testnet] {
-        assert_eq!(
-            alpha.peers(network).unwrap(),
-            Pool::alpha().peers(network).unwrap()
-        );
+        assert_eq!(alpha.peers(network), Pool::alpha().peers(network));
     }
     config["bootstrap_peers"] = serde_json::json!({"mainnet":["9.9.9.9:4500"],"testnet":[]});
     secure_file::publish_atomic(&path, &serde_json::to_vec(&config).unwrap(), true).unwrap();
     let overridden = Pool::load(dir.path(), None).unwrap();
     assert_eq!(overridden.id([1; 32]), alpha.id([1; 32]));
     assert_eq!(
-        overridden.peers(ChainTypes::Mainnet).unwrap(),
-        vec!["9.9.9.9:4500".parse::<SocketAddr>().unwrap()]
+        overridden.peers(ChainTypes::Mainnet),
+        vec!["9.9.9.9:4500".parse::<Seed>().unwrap()]
     );
-    assert!(overridden.peers(ChainTypes::Testnet).unwrap().is_empty());
+    assert!(overridden.peers(ChainTypes::Testnet).is_empty());
     config["key"] = serde_json::json!("42".repeat(32));
     secure_file::publish_atomic(&path, &serde_json::to_vec(&config).unwrap(), true).unwrap();
     assert_eq!(
         Pool::load(dir.path(), None)
             .unwrap()
-            .peers(ChainTypes::Mainnet)
-            .unwrap(),
-        overridden.peers(ChainTypes::Mainnet).unwrap()
+            .peers(ChainTypes::Mainnet),
+        overridden.peers(ChainTypes::Mainnet)
     );
     config.as_object_mut().unwrap().remove("bootstrap_peers");
     secure_file::publish_atomic(&path, &serde_json::to_vec(&config).unwrap(), true).unwrap();
-    assert!(matches!(
-        Pool::load(dir.path(), None),
-        Err(Error::Invalid("custom pool requires bootstrap_peers"))
-    ));
+    let isolated = Pool::load(dir.path(), None).unwrap();
+    for network in [ChainTypes::Mainnet, ChainTypes::Testnet] {
+        assert!(isolated.peers(network).is_empty());
+    }
 }
 
 #[test]

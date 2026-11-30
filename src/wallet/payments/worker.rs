@@ -1,6 +1,5 @@
-use super::DaemonPayments;
+use super::{direct::wallet_head, DaemonPayments};
 use anyhow::{anyhow, bail, Result};
-use grin_core::core::hash::Hashed;
 use serde_json::Value;
 use std::{
     sync::{
@@ -124,6 +123,7 @@ fn run(
 ) -> Result<()> {
     let mut last_head = None;
     let mut refresh_retry = Instant::now();
+    let mut rebroadcast_retry = None;
     let publish = |state, error| -> Result<()> {
         *snapshot
             .write()
@@ -132,54 +132,81 @@ fn run(
         Ok(())
     };
     while !stop.load(Ordering::Acquire) {
-        let head = chain.head_header().ok().map(|header| header.hash());
-        if sync.is_syncing() {
+        let head = if sync.is_syncing() {
+            None
+        } else {
+            wallet_head(&chain).ok().map(|tip| tip.last_block_h)
+        };
+        let now = Instant::now();
+        let refreshed = if head.is_none() {
             if last_head.is_some() {
                 publish("refreshing", None)?;
             }
             last_head = None;
-        } else if head != last_head && Instant::now() >= refresh_retry {
+            rebroadcast_retry = None;
+            false
+        } else if head != last_head && now >= refresh_retry {
+            last_head = None;
             publish("refreshing", None)?;
             match payments.refresh() {
-                Ok(()) if !sync.is_syncing() => {
-                    let error = payments
-                        .rebroadcast()
-                        .err()
-                        .map(|error| format!("transaction rebroadcast: {error}"));
-                    if !sync.is_syncing() {
-                        publish("ready", error)?;
-                        last_head = head;
-                    }
-                }
-                Ok(()) => {}
+                Ok(()) => true,
                 Err(error) => {
                     publish("unavailable", Some(error.to_string()))?;
                     refresh_retry = Instant::now() + Duration::from_secs(1);
+                    false
                 }
+            }
+        } else {
+            false
+        };
+        let retry_due = head.is_some()
+            && head == last_head
+            && rebroadcast_retry.is_some_and(|retry| now >= retry)
+            && !cancelled.load(Ordering::Acquire);
+        let same_head = || {
+            !sync.is_syncing()
+                && wallet_head(&chain).is_ok_and(|tip| Some(tip.last_block_h) == head)
+        };
+        if (refreshed || retry_due) && !stop.load(Ordering::Acquire) && same_head() {
+            let failure = payments.rebroadcast().err();
+            rebroadcast_retry = failure
+                .as_ref()
+                .filter(|error| error.retry)
+                .map(|_| Instant::now() + Duration::from_secs(5));
+            if same_head() {
+                publish(
+                    "ready",
+                    failure.map(|error| format!("transaction rebroadcast: {error}")),
+                )?;
+                last_head = head;
             }
         }
         match receive.recv_timeout(Duration::from_millis(250)) {
             Ok(request) => {
-                let result = if sync.is_syncing() && !matches!(request.action, WorkerAction::Cancel)
-                {
-                    Err(anyhow!("Grin node is synchronizing"))
-                } else {
+                let result = (|| {
+                    if !matches!(request.action, WorkerAction::Cancel) {
+                        if sync.is_syncing() {
+                            bail!("Grin node is synchronizing");
+                        }
+                        wallet_head(&chain)?;
+                    }
                     match request.action {
-                    WorkerAction::Resume => payments.resume(&cancelled),
-                    WorkerAction::Offer(amount) => payments.offer(amount).map(|slatepack| {
-                        serde_json::json!({"state": "awaiting_response", "amount": amount, "slatepack": slatepack})
-                    }),
-                    WorkerAction::Finalize(slatepack) => payments.finalize(&slatepack, &cancelled)
-                        .map(|_| serde_json::json!({"state": "completed"})),
-                    WorkerAction::Cancel => payments.cancel()
-                        .map(|cancelled| serde_json::json!({"state": if cancelled { "cancelled" } else { "no_pending_withdrawal" }})),
-                }
-                };
+                        WorkerAction::Resume => payments.resume(&cancelled),
+                        WorkerAction::Offer(amount) => payments.offer(amount).map(|slatepack| {
+                            serde_json::json!({"state": "awaiting_response", "amount": amount, "slatepack": slatepack})
+                        }),
+                        WorkerAction::Finalize(slatepack) => payments.finalize(&slatepack, &cancelled)
+                            .map(|_| serde_json::json!({"state": "completed"})),
+                        WorkerAction::Cancel => payments.cancel()
+                            .map(|cancelled| serde_json::json!({"state": if cancelled { "cancelled" } else { "no_pending_withdrawal" }})),
+                    }
+                })();
                 publish("refreshing", None)?;
                 let _ = request
                     .reply
                     .send(result.map_err(|error| error.to_string()));
                 last_head = None;
+                rebroadcast_retry = None;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}

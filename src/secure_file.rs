@@ -1,11 +1,16 @@
 use crate::{Error, Result};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::Path,
 };
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 pub(crate) fn open_lock(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
@@ -14,20 +19,13 @@ pub(crate) fn open_lock(path: &Path) -> Result<File> {
     options
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    Ok(options.open(path)?)
-}
-
-pub(crate) fn validate_lock(path: &Path, file: &File) -> Result<()> {
-    let opened = file.metadata()?;
-    let named = fs::symlink_metadata(path)?;
-    if !opened.is_file() || !named.is_file() {
+    #[cfg(windows)]
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
         return Err(Error::Invalid("lock must be a regular file"));
     }
-    #[cfg(unix)]
-    if opened.dev() != named.dev() || opened.ino() != named.ino() {
-        return Err(Error::Invalid("lock changed during startup"));
-    }
-    Ok(())
+    Ok(file)
 }
 
 pub fn sync_directory(path: &Path) -> Result<()> {
@@ -39,33 +37,25 @@ pub fn sync_directory(path: &Path) -> Result<()> {
 }
 
 pub fn read_regular(path: &Path, max: u64, private: bool) -> Result<Vec<u8>> {
-    let before = fs::symlink_metadata(path)?;
-    if !before.is_file() {
-        return Err(Error::Invalid("expected regular file"));
-    }
-    #[cfg(unix)]
-    if private && before.permissions().mode() & 0o077 != 0 {
-        return Err(Error::Invalid("private file permissions"));
-    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     let file = opts.open(path)?;
-    let after = file.metadata()?;
-    #[cfg(unix)]
-    if before.dev() != after.dev() || before.ino() != after.ino() {
-        return Err(Error::Invalid("file changed while opening"));
-    }
-    if !after.is_file() || after.len() > max {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > max {
         return Err(Error::Invalid("expected regular file"));
     }
     #[cfg(unix)]
-    if private && after.permissions().mode() & 0o077 != 0 {
+    if private && metadata.permissions().mode() & 0o077 != 0 {
         return Err(Error::Invalid("private file permissions"));
     }
+    #[cfg(not(unix))]
+    let _ = private;
     let mut out = Vec::new();
-    file.take(max + 1).read_to_end(&mut out)?;
+    file.take(max.saturating_add(1)).read_to_end(&mut out)?;
     if out.len() as u64 > max {
         return Err(Error::Invalid("private file too large"));
     }

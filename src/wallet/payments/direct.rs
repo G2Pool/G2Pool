@@ -44,6 +44,36 @@ impl DirectNodeClient {
     }
 }
 
+pub(super) fn wallet_head(chain: &Chain) -> Result<grin_chain::Tip, grin_wallet_libwallet::Error> {
+    let head = chain
+        .head()
+        .map_err(|error| DirectNodeClient::error(error.to_string()))?;
+    let headers = chain
+        .header_head()
+        .map_err(|error| DirectNodeClient::error(error.to_string()))?;
+    // The SDK's indexed queries combine header heights with the body PMMRs.
+    if head.last_block_h != headers.last_block_h {
+        return Err(DirectNodeClient::error(
+            "Grin headers and validated blocks differ; wallet is waiting for blocks",
+        ));
+    }
+    Ok(head)
+}
+
+fn with_wallet_head<T>(
+    chain: &Chain,
+    read: impl FnOnce() -> Result<T, grin_wallet_libwallet::Error>,
+) -> Result<T, grin_wallet_libwallet::Error> {
+    let head = wallet_head(chain)?;
+    let value = read()?;
+    if wallet_head(chain)?.last_block_h != head.last_block_h {
+        return Err(DirectNodeClient::error(
+            "Grin head changed during wallet read",
+        ));
+    }
+    Ok(value)
+}
+
 impl NodeClient for DirectNodeClient {
     fn node_url(&self) -> &str {
         "embedded://grin"
@@ -89,7 +119,7 @@ impl NodeClient for DirectNodeClient {
 
     fn get_chain_tip(&self) -> Result<(u64, String), grin_wallet_libwallet::Error> {
         self.check_running()?;
-        let tip = self.chain.head().map_err(|e| Self::error(e.to_string()))?;
+        let tip = wallet_head(&self.chain)?;
         Ok((tip.height, tip.last_block_h.to_hex()))
     }
 
@@ -100,28 +130,32 @@ impl NodeClient for DirectNodeClient {
         max_height: Option<u64>,
     ) -> Result<Option<(TxKernel, u64, u64)>, grin_wallet_libwallet::Error> {
         self.check_running()?;
-        self.chain
-            .get_kernel_height(excess, min_height, max_height)
-            .map_err(|e| Self::error(e.to_string()))
+        with_wallet_head(&self.chain, || {
+            self.chain
+                .get_kernel_height(excess, min_height, max_height)
+                .map_err(|e| Self::error(e.to_string()))
+        })
     }
 
     fn get_outputs_from_node(
         &self,
         wallet_outputs: Vec<Commitment>,
     ) -> Result<HashMap<Commitment, (String, u64, u64)>, grin_wallet_libwallet::Error> {
-        let mut result = HashMap::new();
         self.check_running()?;
-        for commit in wallet_outputs {
-            self.check_running()?;
-            if let Some((_, output)) = self
-                .chain
-                .get_unspent(commit)
-                .map_err(|e| Self::error(e.to_string()))?
-            {
-                result.insert(commit, (commit.0.to_hex(), output.height, output.pos));
+        with_wallet_head(&self.chain, || {
+            let mut result = HashMap::new();
+            for commit in wallet_outputs {
+                self.check_running()?;
+                if let Some((_, output)) = self
+                    .chain
+                    .get_unspent(commit)
+                    .map_err(|e| Self::error(e.to_string()))?
+                {
+                    result.insert(commit, (commit.0.to_hex(), output.height, output.pos));
+                }
             }
-        }
-        Ok(result)
+            Ok(result)
+        })
     }
 
     fn get_outputs_by_pmmr_index(
@@ -144,31 +178,32 @@ impl NodeClient for DirectNodeClient {
         grin_wallet_libwallet::Error,
     > {
         self.check_running()?;
-        let (last, highest, outputs) = self
-            .chain
-            .unspent_outputs_by_pmmr_index(start.max(1), max, end)
-            .map_err(|e| Self::error(e.to_string()))?;
-        let mut result = Vec::with_capacity(outputs.len());
-        for output in outputs {
-            self.check_running()?;
-            let commit = output.commitment();
-            let header = self
+        with_wallet_head(&self.chain, || {
+            let (last, highest, outputs) = self
                 .chain
-                .get_header_for_output(commit)
+                .unspent_outputs_by_pmmr_index(start.max(1), max, end)
                 .map_err(|e| Self::error(e.to_string()))?;
-            let position = self
-                .chain
-                .get_output_pos(&commit)
-                .map_err(|e| Self::error(e.to_string()))?;
-            result.push((
-                commit,
-                output.proof,
-                output.features().is_coinbase(),
-                header.height,
-                position,
-            ));
-        }
-        Ok((last, highest, result))
+            let mut result = Vec::with_capacity(outputs.len());
+            for output in outputs {
+                self.check_running()?;
+                let commit = output.commitment();
+                let (_, pos) = self
+                    .chain
+                    .get_unspent(commit)
+                    .map_err(|e| Self::error(e.to_string()))?
+                    .ok_or_else(|| Self::error("Grin output disappeared during wallet scan"))?;
+                result.push((
+                    commit,
+                    output.proof,
+                    output.features().is_coinbase(),
+                    pos.height,
+                    // The wallet SDK expects Grin's one-based output index.
+                    pos.pos,
+                ));
+            }
+            // Grin Chain returns last first, but the wallet SDK expects highest first.
+            Ok((highest, last, result))
+        })
     }
 
     fn height_range_to_pmmr_indices(
@@ -177,8 +212,14 @@ impl NodeClient for DirectNodeClient {
         end: Option<u64>,
     ) -> Result<(u64, u64), grin_wallet_libwallet::Error> {
         self.check_running()?;
-        self.chain
-            .block_height_range_to_pmmr_indices(start, end)
-            .map_err(|e| Self::error(e.to_string()))
+        with_wallet_head(&self.chain, || {
+            self.chain
+                .block_height_range_to_pmmr_indices(start, end)
+                .map_err(|e| Self::error(e.to_string()))
+        })
     }
 }
+
+#[cfg(test)]
+#[path = "direct_tests.rs"]
+mod tests;

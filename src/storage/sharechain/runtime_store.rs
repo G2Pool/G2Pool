@@ -1,71 +1,41 @@
-use crate::storage::sharechain::dependencies::DependencyDb;
-use crate::storage::sharechain::{
-    physical_digest as digest, DependencyManifest, Error, Id, Result, RoutingKey,
-};
+use crate::codec::{self, Inventory};
+use crate::objects::Kind;
+use crate::storage::sharechain::{physical_digest as digest, Error, Id, Result, RoutingKey};
 use heed::{types::Bytes, Database, Env, RoTxn, RwTxn, WithoutTls};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Bound, sync::Arc};
 
-const OBJECT_HEADER_BYTES: usize = 4 + 32;
-const OBJECT_DIGEST_OFFSET: usize = 4;
+const OBJECT_HEADER_BYTES: usize = 32;
+const RECOVERY_TIP: &[u8] = b"RECOVERY-TIP";
+const ROLLBACK_TIP: &[u8] = b"ROLLBACK-TIP";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ObjectMode {
-    Immutable,
-    WorkVariant,
+fn rollback_owner() -> Id {
+    codec::hash("NATIVE_ROLLBACK_CHECKPOINT", &[0])
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum Representation {
-    Canonical = 0,
-    Compact = 1,
-}
-impl Representation {
-    fn decode(value: u32) -> Result<Self> {
-        match value {
-            0 => Ok(Self::Canonical),
-            1 => Ok(Self::Compact),
-            _ => Err(Error::Invalid("runtime representation")),
-        }
-    }
-    fn bytes(self) -> [u8; 4] {
-        (self as u32).to_be_bytes()
-    }
-}
+
 pub struct RuntimeObject<'a> {
     pub key: RoutingKey,
-    pub mode: ObjectMode,
-    pub logical_digest: Id,
-    pub representation: Representation,
     pub bytes: &'a [u8],
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredObject {
+pub struct StoredObject<Bytes = Arc<[u8]>> {
     pub digest: Id,
-    pub logical_digest: Id,
-    pub representation: Representation,
     pub seen: u64,
-    pub bytes: Vec<u8>,
+    pub bytes: Bytes,
 }
-pub struct RuntimeReplacement<'a> {
-    pub key: RoutingKey,
-    pub logical_digest: Id,
-    pub expected_digest: Id,
-    pub expected_representation: Representation,
-    pub representation: Representation,
-    pub bytes: &'a [u8],
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RuntimeVariant {
-    pub digest: Id,
-    pub representation: Representation,
-    pub seen: u64,
-    pub byte_len: u64,
+impl StoredObject<&[u8]> {
+    pub(in crate::storage) fn into_owned(self) -> StoredObject {
+        StoredObject {
+            digest: self.digest,
+            seen: self.seen,
+            bytes: Arc::from(self.bytes),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeLimits {
     pub max_objects: u64,
     pub max_object_bytes: u64,
-    pub max_lease_keys: u64,
+    pub max_solution_keys: u64,
     pub max_head_keys: u64,
     pub max_heads: u64,
 }
@@ -106,22 +76,19 @@ pub struct RuntimeHead<'a> {
     pub added: &'a [RoutingKey],
     pub removed: &'a [RoutingKey],
 }
-pub struct RuntimeLease<'a> {
+pub struct DependencyManifest<'a> {
     pub id: Id,
-    pub keys: &'a [RoutingKey],
+    pub parent: Option<Id>,
+    pub added: &'a [RoutingKey],
+    pub removed: &'a [RoutingKey],
 }
 #[derive(Default)]
 pub struct RuntimeBatch<'a> {
     pub objects: &'a [RuntimeObject<'a>],
-    pub replacements: &'a [RuntimeReplacement<'a>],
-    pub leases: &'a [RuntimeLease<'a>],
-    pub release_leases: &'a [Id],
     pub heads: &'a [RuntimeHead<'a>],
     pub release_heads: &'a [Id],
-    pub seals: &'a [(RoutingKey, Id)],
     pub selection: Option<(RuntimeRevision, RuntimeRevision)>,
     pub expect_revision: Option<RuntimeRevision>,
-    pub lease_key_limit: Option<u64>,
 }
 #[derive(Clone)]
 pub struct RuntimeStore {
@@ -129,7 +96,6 @@ pub struct RuntimeStore {
     budget: super::budget::DatabaseBudget,
     db: Database<Bytes, Bytes>,
     limits: RuntimeLimits,
-    trie: DependencyDb,
 }
 #[derive(Clone)]
 pub struct RuntimeSnapshot {
@@ -140,6 +106,12 @@ pub struct RuntimeSnapshot {
 pub struct RuntimeGc {
     pub examined: usize,
     pub removed: usize,
+    pub cursor_pending: bool,
+}
+impl RuntimeGc {
+    pub fn pending(&self) -> bool {
+        self.cursor_pending
+    }
 }
 
 fn key(prefix: u8, tail: &[u8]) -> Vec<u8> {
@@ -147,6 +119,156 @@ fn key(prefix: u8, tail: &[u8]) -> Vec<u8> {
     v.extend(tail);
     v
 }
+
+fn load_manifest(
+    db: Database<Bytes, Bytes>,
+    tx: &RoTxn<'_, WithoutTls>,
+    id: &Id,
+) -> Result<Vec<RoutingKey>> {
+    let bytes = db.get(tx, &key(b'm', id))?.ok_or(Error::Missing)?;
+    let (keys, remainder) = bytes.as_chunks::<33>();
+    if !remainder.is_empty() {
+        return Err(Error::Invalid("dependency manifest encoding"));
+    }
+    keys.iter().map(|key| RoutingKey::decode(key)).collect()
+}
+
+fn manifest_retained(
+    db: Database<Bytes, Bytes>,
+    tx: &RoTxn<'_, WithoutTls>,
+    id: &Id,
+) -> Result<bool> {
+    Ok(db.get(tx, &key(b'm', id))?.is_some())
+}
+
+fn protected_key(
+    db: Database<Bytes, Bytes>,
+    tx: &RoTxn<'_, WithoutTls>,
+    routing: RoutingKey,
+) -> Result<bool> {
+    Ok(db.get(tx, &key(b'r', &routing.bytes()))?.is_some())
+}
+
+fn change_key_refs(
+    db: Database<Bytes, Bytes>,
+    tx: &mut RwTxn<'_>,
+    keys: &[RoutingKey],
+    add: bool,
+) -> Result<()> {
+    for routing in keys {
+        let row = key(b'r', &routing.bytes());
+        let count = match db.get(tx, &row)? {
+            None => 0,
+            Some(value) if value.len() == 4 => u32::from_be_bytes(value.try_into().unwrap()),
+            _ => return Err(Error::Invalid("dependency refcount encoding")),
+        };
+        let next = if add {
+            count.checked_add(1)
+        } else {
+            count.checked_sub(1)
+        }
+        .ok_or(Error::Invalid("dependency refcount overflow or underflow"))?;
+        if next == 0 {
+            db.delete(tx, &row)?;
+        } else {
+            db.put(tx, &row, &next.to_be_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn publish_manifest(
+    db: Database<Bytes, Bytes>,
+    tx: &mut RwTxn<'_>,
+    m: &DependencyManifest<'_>,
+) -> Result<()> {
+    let mut added = m.added.to_vec();
+    let mut removed = m.removed.to_vec();
+    added.sort_unstable();
+    removed.sort_unstable();
+    if m.parent == Some(m.id)
+        || added.windows(2).any(|pair| pair[0] == pair[1])
+        || removed.windows(2).any(|pair| pair[0] == pair[1])
+        || added.iter().any(|key| removed.binary_search(key).is_ok())
+    {
+        return Err(Error::Invalid("invalid dependency delta"));
+    }
+
+    let mut raw = b"dependency-manifest".to_vec();
+    raw.push(u8::from(m.parent.is_some()));
+    raw.extend(m.parent.unwrap_or([0; 32]));
+    for keys in [&added, &removed] {
+        raw.extend((keys.len() as u64).to_be_bytes());
+        for key in keys {
+            raw.extend(key.bytes());
+        }
+    }
+    let digest = codec::hash("DEPENDENCY_MANIFEST", &raw);
+    let digest_row = key(b'd', &m.id);
+    if let Some(stored) = db.get(tx, &digest_row)? {
+        if stored != digest {
+            return Err(Error::Invalid("immutable dependency manifest changed"));
+        }
+        if manifest_retained(db, tx, &m.id)? {
+            return Ok(());
+        }
+    }
+
+    let base = match m.parent {
+        Some(parent) => load_manifest(db, tx, &parent)?,
+        None => Vec::new(),
+    };
+    if removed.iter().any(|key| base.binary_search(key).is_err())
+        || added.iter().any(|key| base.binary_search(key).is_ok())
+    {
+        return Err(Error::Invalid("invalid dependency delta"));
+    }
+
+    let mut next = Vec::with_capacity(base.len() - removed.len() + added.len());
+    let mut added = added.into_iter().peekable();
+    let mut removed = removed.into_iter().peekable();
+    for key in base {
+        if removed.next_if_eq(&key).is_some() {
+            continue;
+        }
+        while let Some(added_key) = added.next_if(|added_key| *added_key < key) {
+            next.push(added_key);
+        }
+        next.push(key);
+    }
+    next.extend(added);
+    let mut packed = Vec::with_capacity(next.len() * 33);
+    for key in &next {
+        packed.extend(key.bytes());
+    }
+    db.put(tx, &digest_row, &digest)?;
+    db.put(tx, &key(b'm', &m.id), &packed)?;
+    change_key_refs(db, tx, &next, true)
+}
+
+fn release_manifest(db: Database<Bytes, Bytes>, tx: &mut RwTxn<'_>, id: &Id) -> Result<()> {
+    let keys =
+        load_manifest(db, tx, id).map_err(|_| Error::Invalid("dependency root not retained"))?;
+    db.delete(tx, &key(b'm', id))?;
+    db.delete(tx, &key(b'd', id))?;
+    change_key_refs(db, tx, &keys, false)
+}
+
+fn manifest_difference(
+    db: Database<Bytes, Bytes>,
+    tx: &RoTxn<'_, WithoutTls>,
+    left: &Id,
+    right: &Id,
+) -> Result<Vec<RoutingKey>> {
+    let mut left = load_manifest(db, tx, left)?;
+    let mut right = load_manifest(db, tx, right)?.into_iter().peekable();
+    left.retain(|key| {
+        while right.next_if(|candidate| candidate < key).is_some() {}
+        right.next_if_eq(key).is_none()
+    });
+    Ok(left)
+}
+
 fn num(v: Option<&[u8]>) -> Result<u64> {
     match v {
         None => Ok(0),
@@ -154,27 +276,76 @@ fn num(v: Option<&[u8]>) -> Result<u64> {
         _ => Err(Error::Invalid("runtime counter")),
     }
 }
-fn check_leases(db: Database<Bytes, Bytes>, tx: &RoTxn<'_>, now: u64, max_keys: u64) -> Result<()> {
-    let mut count = 0u64;
-    let mut memberships = 0u64;
-    for row in db.prefix_iter(tx, b"l")? {
-        let (_, value) = row?;
-        if value.len() < 8 || (value.len() - 8) % 33 != 0 {
-            return Err(Error::Invalid("runtime lease"));
+fn inventory_pages(bytes: &[u8]) -> Result<Vec<Id>> {
+    let mut pages = codec::decode::<Inventory>(bytes)
+        .map_err(|_| Error::Invalid("runtime inventory encoding"))?
+        .pages
+        .to_vec();
+    pages.sort_unstable();
+    pages.dedup();
+    Ok(pages)
+}
+
+fn stored_inventory_pages(value: &[u8]) -> Result<Vec<Id>> {
+    inventory_pages(
+        value
+            .get(OBJECT_HEADER_BYTES..)
+            .ok_or(Error::Invalid("runtime object encoding"))?,
+    )
+}
+
+fn change_page_refs(
+    db: Database<Bytes, Bytes>,
+    tx: &mut RwTxn<'_>,
+    pages: Vec<Id>,
+    add: bool,
+) -> Result<()> {
+    for id in pages {
+        let row = key(b'c', &id);
+        let count = match db.get(tx, &row)? {
+            None => 0,
+            Some(value) if value.len() == 4 => u32::from_be_bytes(value.try_into().unwrap()),
+            _ => return Err(Error::Invalid("runtime page refcount encoding")),
+        };
+        let next = if add {
+            count.checked_add(1)
+        } else {
+            count.checked_sub(1)
         }
-        if num(Some(&value[..8]))? > now {
-            count += 1;
-            memberships = memberships
-                .checked_add(((value.len() - 8) / 33) as u64)
-                .ok_or(Error::Invalid("runtime lease membership overflow"))?;
-            if count > super::MAX_ACQUISITIONS as u64 || memberships > max_keys {
-                return Err(Error::Quota("runtime lease quota"));
-            }
+        .ok_or(Error::Invalid(
+            "runtime page refcount overflow or underflow",
+        ))?;
+        if next == 0 {
+            db.delete(tx, &row)?;
+        } else {
+            db.put(tx, &row, &next.to_be_bytes())?;
         }
     }
     Ok(())
 }
+
 impl RuntimeStore {
+    #[cfg(test)]
+    pub(crate) fn corrupt_object_payload_for_test(
+        &self,
+        routing: RoutingKey,
+        payload_offset: Option<usize>,
+    ) -> Result<()> {
+        let mut tx = self.env.write_txn()?;
+        let row = key(b'o', &routing.bytes());
+        let mut bytes = self.db.get(&tx, &row)?.ok_or(Error::Missing)?.to_vec();
+        let index = match payload_offset {
+            Some(offset) => OBJECT_HEADER_BYTES.checked_add(offset),
+            None => bytes.len().checked_sub(1),
+        }
+        .filter(|index| *index >= OBJECT_HEADER_BYTES && *index < bytes.len())
+        .ok_or(Error::Invalid("test payload offset"))?;
+        bytes[index] ^= 1;
+        self.db.put(&mut tx, &row, &bytes)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn open(
         env: Env<WithoutTls>,
         limits: RuntimeLimits,
@@ -183,7 +354,7 @@ impl RuntimeStore {
         if [
             limits.max_objects,
             limits.max_object_bytes,
-            limits.max_lease_keys,
+            limits.max_solution_keys,
             limits.max_head_keys,
             limits.max_heads,
         ]
@@ -216,9 +387,6 @@ impl RuntimeStore {
                 ));
             }
         }
-        let now = chrono::Utc::now().timestamp().max(0) as u64;
-        check_leases(db, &tx, now, limits.max_lease_keys)?;
-        let trie = DependencyDb::open_runtime(&env, &mut tx)?;
         budget.check(&tx, previous_bytes, 0)?;
         tx.commit()?;
         Ok(Self {
@@ -226,7 +394,6 @@ impl RuntimeStore {
             budget,
             db,
             limits,
-            trie,
         })
     }
     pub fn snapshot(&self) -> Result<RuntimeSnapshot> {
@@ -242,66 +409,18 @@ impl RuntimeStore {
             .transpose()
             .map(|v| v.unwrap_or_default())
     }
-    fn seen(&self, tx: &RoTxn<'_, WithoutTls>, physical: &[u8]) -> Result<u64> {
+    fn seen(&self, tx: &RoTxn<'_, WithoutTls>, route: &[u8]) -> Result<u64> {
         num(Some(
             self.db
-                .get(tx, &key(b't', physical))?
+                .get(tx, &key(b't', route))?
                 .ok_or(Error::Missing)?,
         ))
-    }
-    fn expire(&self, tx: &mut RwTxn<'_>, now: u64) -> Result<()> {
-        let mut expired = Vec::new();
-        for row in self.db.prefix_iter(tx, b"l")? {
-            let (k, v) = row?;
-            if v.len() < 8 {
-                return Err(Error::Invalid("runtime lease"));
-            }
-            if num(Some(&v[..8]))? <= now {
-                expired.push(k.to_vec());
-            }
-        }
-        for k in expired {
-            self.db.delete(tx, &k)?;
-        }
-        Ok(())
-    }
-    fn protected(
-        &self,
-        tx: &RoTxn<'_, WithoutTls>,
-        routing: RoutingKey,
-        now: u64,
-        variant: Id,
-    ) -> Result<bool> {
-        if self.trie.protected_key(tx, routing)?
-            && self
-                .db
-                .get(tx, &key(b's', &routing.bytes()))?
-                .is_some_and(|seal| seal == variant)
-        {
-            return Ok(true);
-        }
-        for row in self.db.prefix_iter(tx, b"l")? {
-            let (_, v) = row?;
-            if v.len() < 8 || (v.len() - 8) % 33 != 0 {
-                return Err(Error::Invalid("runtime lease"));
-            }
-            if num(Some(&v[..8]))? > now
-                && v[8..]
-                    .as_chunks::<33>()
-                    .0
-                    .binary_search(&routing.bytes())
-                    .is_ok()
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
     pub fn apply(&self, now: u64, batch: RuntimeBatch<'_>) -> Result<RuntimeRevision> {
         self.apply_with(now, batch, |_| Ok(()))
     }
 
-    pub fn retire_head(&self, now: u64, expected: RuntimeRevision, id: Id) -> Result<()> {
+    pub(crate) fn retire_head(&self, now: u64, expected: RuntimeRevision, id: Id) -> Result<()> {
         let mut tx = self.env.write_txn()?;
         self.apply_in(
             &mut tx,
@@ -344,16 +463,8 @@ impl RuntimeStore {
             0
         });
         if batch.objects.len() as u64 > max_objects
-            || batch.replacements.len() as u64 > self.limits.max_objects
-            || batch.seals.len() as u64 > max_objects
-            || batch.leases.len() > super::MAX_ACQUISITIONS
-            || batch.release_leases.len() > super::MAX_ACQUISITIONS
             || batch.heads.len() as u64 > self.limits.max_heads
             || batch.release_heads.len() as u64 > self.limits.max_heads
-            || batch
-                .leases
-                .iter()
-                .any(|l| l.keys.len() as u64 > self.limits.max_lease_keys)
             || batch.heads.iter().any(|h| {
                 h.added.len() as u64 > self.limits.max_head_keys
                     || h.removed.len() as u64 > self.limits.max_head_keys
@@ -368,10 +479,6 @@ impl RuntimeStore {
         {
             return Err(Error::Stale);
         }
-        let lease_limit = batch.lease_key_limit.unwrap_or(self.limits.max_lease_keys);
-        if lease_limit > self.limits.max_lease_keys {
-            return Err(Error::Quota("runtime lease limit"));
-        }
         if let Some((expected, next)) = batch.selection {
             if expected != previous {
                 return Err(Error::Stale);
@@ -385,180 +492,50 @@ impl RuntimeStore {
                 return Err(Error::Invalid("runtime generation"));
             }
         }
-        self.expire(tx, now)?;
-        let mut count = num(self.db.get(tx, b"COUNT")?)?;
+        let previous_count = num(self.db.get(tx, b"COUNT")?)?;
+        let mut count = previous_count;
         for object in batch.objects {
             if object.bytes.len() as u64 > self.limits.max_object_bytes {
                 return Err(Error::Quota("runtime object quota"));
             }
             let d = digest(object.bytes);
-            let rk = object.key.bytes();
-            let mk = key(b'm', &rk);
-            let mode = match object.mode {
-                ObjectMode::Immutable => 0,
-                ObjectMode::WorkVariant => 1,
-            };
-            if let Some(old) = self.db.get(tx, &mk)? {
-                if old != [mode] {
-                    return Err(Error::Invalid("runtime object mode"));
-                }
-            }
-            let mut physical = rk.to_vec();
-            physical.extend(d);
-            let pk = key(b'o', &physical);
-            let mut value = object.representation.bytes().to_vec();
-            value.extend(d);
-            value.extend(object.bytes);
-            if let Some(old) = self.db.get(tx, &pk)? {
-                if old.len() < OBJECT_HEADER_BYTES
-                    || old[..4] != value[..4]
-                    || old[OBJECT_HEADER_BYTES..] != value[OBJECT_HEADER_BYTES..]
-                {
-                    return Err(Error::Invalid("runtime physical collision"));
-                }
-                if mode == 1 {
-                    self.db.put(tx, &key(b'p', &rk), &d)?;
-                }
-                continue;
-            }
-            if mode == 0 {
-                if object.logical_digest != d {
-                    return Err(Error::Invalid("runtime canonical digest"));
-                }
-                let identity = key(b'i', &rk);
-                if self
-                    .db
-                    .get(tx, &identity)?
-                    .is_some_and(|old| old != object.logical_digest)
+            let route = object.key.bytes();
+            let row = key(b'o', &route);
+            if let Some(old) = self.db.get(tx, &row)? {
+                if old.get(..OBJECT_HEADER_BYTES) != Some(d.as_slice())
+                    || old[OBJECT_HEADER_BYTES..] != *object.bytes
                 {
                     return Err(Error::Invalid("runtime immutable collision"));
                 }
-                self.db.put(tx, &identity, &object.logical_digest)?;
-                let sk = key(b's', &rk);
-                if let Some(old) = self.db.get(tx, &sk)? {
-                    if old != d {
-                        continue;
-                    }
-                }
-                self.db.put(tx, &sk, &d)?;
+                continue;
             }
+            let mut value = d.to_vec();
+            value.extend(object.bytes);
             count = count
                 .checked_add(1)
                 .ok_or(Error::Invalid("runtime count overflow"))?;
             if count > max_objects {
                 return Err(Error::Quota("runtime object quota"));
             }
-            self.db.put(tx, &mk, &[mode])?;
-            self.db.put(tx, &pk, &value)?;
-            self.db.put(tx, &key(b't', &physical), &now.to_be_bytes())?;
-            self.db.put(tx, &key(b'p', &rk), &d)?;
-        }
-        for replacement in batch.replacements {
-            let route = replacement.key.bytes();
-            let seal = key(b's', &route);
-            if self.db.get(tx, &key(b'm', &route))? != Some(&[0][..]) {
-                return Err(Error::Invalid("runtime replacement mode"));
+            if object.key.kind == Kind::Inventory as u8 {
+                change_page_refs(self.db, tx, inventory_pages(object.bytes)?, true)?;
             }
-            if self.db.get(tx, &key(b'i', &route))? != Some(replacement.logical_digest.as_slice()) {
-                return Err(Error::Invalid("runtime replacement canonical digest"));
-            }
-            if self.db.get(tx, &seal)? != Some(replacement.expected_digest.as_slice()) {
-                return Err(Error::Stale);
-            }
-            let mut old_key = key(b'o', &route);
-            old_key.extend(replacement.expected_digest);
-            let old = self.db.get(tx, &old_key)?.ok_or(Error::Missing)?;
-            if old.len() < OBJECT_HEADER_BYTES
-                || old[OBJECT_DIGEST_OFFSET..OBJECT_HEADER_BYTES] != replacement.expected_digest
-            {
-                return Err(Error::Invalid("runtime replacement encoding"));
-            }
-            if old[..4] != replacement.expected_representation.bytes() {
-                return Err(Error::Stale);
-            }
-            if replacement.bytes.len() as u64 > self.limits.max_object_bytes {
-                return Err(Error::Quota("runtime object quota"));
-            }
-            let seen = self.seen(tx, &old_key[1..])?;
-            let physical = digest(replacement.bytes);
-            let mut value = replacement.representation.bytes().to_vec();
-            value.extend(physical);
-            value.extend(replacement.bytes);
-            let mut new_key = key(b'o', &route);
-            new_key.extend(physical);
-            if new_key != old_key && self.db.get(tx, &new_key)?.is_some() {
-                return Err(Error::Invalid("runtime replacement already staged"));
-            }
-            self.db.delete(tx, &old_key)?;
-            self.db.delete(tx, &key(b't', &old_key[1..]))?;
-            self.db.put(tx, &new_key, &value)?;
-            self.db
-                .put(tx, &key(b't', &new_key[1..]), &seen.to_be_bytes())?;
-            self.db.put(tx, &seal, &physical)?;
-            self.db.put(tx, &key(b'p', &route), &physical)?;
-        }
-        for id in batch.release_leases {
-            self.db.delete(tx, &key(b'l', id))?;
-        }
-        for lease in batch.leases {
-            let mut keys: BTreeSet<_> = lease.keys.iter().copied().collect();
-            if keys.len() != lease.keys.len() {
-                return Err(Error::Invalid("duplicate lease key"));
-            }
-            let lk = key(b'l', &lease.id);
-            let deadline = if let Some(old) = self.db.get(tx, &lk)? {
-                if old.len() < 8 || (old.len() - 8) % 33 != 0 {
-                    return Err(Error::Invalid("runtime lease"));
-                }
-                for k in old[8..].as_chunks::<33>().0 {
-                    keys.insert(RoutingKey::decode(k)?);
-                }
-                num(Some(&old[..8]))?
-            } else {
-                now.checked_add(super::ACQUISITION_LIFETIME)
-                    .ok_or(Error::Invalid("runtime deadline overflow"))?
-            };
-            if keys.len() as u64 > lease_limit {
-                return Err(Error::Quota("runtime lease quota"));
-            }
-            let mut value = deadline.to_be_bytes().to_vec();
-            for k in keys {
-                value.extend(k.bytes());
-            }
-            self.db.put(tx, &lk, &value)?;
-        }
-        check_leases(self.db, tx, now, lease_limit)?;
-        for (routing, d) in batch.seals {
-            let mut p = routing.bytes().to_vec();
-            p.extend(d);
-            if self.db.get(tx, &key(b'o', &p))?.is_none() {
-                return Err(Error::Missing);
-            }
-            let sk = key(b's', &routing.bytes());
-            if let Some(old) = self.db.get(tx, &sk)? {
-                if old != d {
-                    if old.len() != 32 {
-                        return Err(Error::Invalid("runtime seal"));
-                    }
-                    let mut old_physical = routing.bytes().to_vec();
-                    old_physical.extend(old);
-                    if self.db.get(tx, &key(b'o', &old_physical))?.is_none() {
-                        return Err(Error::Missing);
-                    }
-                    if self.db.get(tx, &key(b'm', &routing.bytes()))? != Some(&[1][..])
-                        || self.trie.protected_key(tx, *routing)?
-                    {
-                        return Err(Error::Invalid("runtime sealed variant"));
-                    }
-                }
-            }
-            self.db.put(tx, &sk, d)?;
+            self.db.put(tx, &row, &value)?;
+            self.db.put(tx, &key(b't', &route), &now.to_be_bytes())?;
         }
         let mut released: BTreeSet<RoutingKey> = batch
             .heads
             .iter()
             .flat_map(|head| head.removed.iter().copied())
             .collect();
+        let replacement = match batch.heads {
+            [head] => Some(head.binding),
+            _ => None,
+        };
+        let retiring_keys = |tx: &RoTxn<'_, WithoutTls>, binding: &Id| match replacement {
+            Some(kept) => manifest_difference(self.db, tx, binding, &kept),
+            None => load_manifest(self.db, tx, binding),
+        };
         for head in batch.heads {
             if head.metadata.len() > 4096 {
                 return Err(Error::Invalid("runtime head metadata"));
@@ -605,12 +582,7 @@ impl RuntimeStore {
             if size > self.limits.max_head_keys {
                 return Err(Error::Quota("runtime head quota"));
             }
-            for k in head.added {
-                if self.db.get(tx, &key(b's', &k.bytes()))?.is_none() {
-                    return Err(Error::Missing);
-                }
-            }
-            self.trie.publish(
+            self.retain_manifest_in(
                 tx,
                 &DependencyManifest {
                     id: head.binding,
@@ -619,9 +591,9 @@ impl RuntimeStore {
                     removed: head.removed,
                 },
             )?;
-            if old_binding.is_some_and(|old| old != head.binding) {
-                released.extend(self.trie.resolve(tx, &old_binding.unwrap())?);
-                self.trie.release(tx, &old_binding.unwrap())?;
+            if let Some(old) = old_binding.filter(|old| *old != head.binding) {
+                released.extend(retiring_keys(tx, &old)?);
+                release_manifest(self.db, tx, &old)?;
             }
             let mut value = size.to_be_bytes().to_vec();
             value.extend(head.binding);
@@ -634,31 +606,33 @@ impl RuntimeStore {
                     return Err(Error::Invalid("runtime head"));
                 }
                 let binding: Id = value[8..].try_into().unwrap();
-                released.extend(self.trie.resolve(tx, &binding)?);
-                self.trie.release(tx, &binding)?;
+                released.extend(retiring_keys(tx, &binding)?);
+                release_manifest(self.db, tx, &binding)?;
                 self.db.delete(tx, &key(b'h', id))?;
                 self.db.delete(tx, &key(b'j', id))?;
+                if self.db.get(tx, RECOVERY_TIP)? == Some(id.as_slice()) {
+                    self.db.delete(tx, RECOVERY_TIP)?;
+                }
             }
         }
-        let mut kept = BTreeSet::new();
-        for head in batch.heads {
-            kept.extend(self.trie.resolve(tx, &head.binding)?);
-        }
-        for routing in released.difference(&kept).copied() {
-            let Some(seal) = self.db.get(tx, &key(b's', &routing.bytes()))? else {
-                continue;
-            };
-            let mut physical = routing.bytes().to_vec();
-            physical.extend(seal);
-            let Some(value) = self.db.get(tx, &key(b'o', &physical))? else {
+        // With one publication, its own removals and the manifest differences
+        // above already exclude every key it keeps.
+        if let Some(binding) = replacement {
+            if !manifest_retained(self.db, tx, &binding)? {
                 return Err(Error::Missing);
-            };
-            if value.len() < OBJECT_HEADER_BYTES {
-                return Err(Error::Invalid("runtime physical encoding"));
             }
-            let released_at = now.max(self.seen(tx, &physical)?);
+        } else {
+            for head in batch.heads {
+                for routing in load_manifest(self.db, tx, &head.binding)? {
+                    released.remove(&routing);
+                }
+            }
+        }
+        for routing in released {
+            let route = routing.bytes();
+            let released_at = now.max(self.seen(tx, &route)?);
             self.db
-                .put(tx, &key(b't', &physical), &released_at.to_be_bytes())?;
+                .put(tx, &key(b't', &route), &released_at.to_be_bytes())?;
         }
         let mut heads = 0u64;
         for row in self.db.prefix_iter(tx, b"h")? {
@@ -676,13 +650,37 @@ impl RuntimeStore {
                 return Err(Error::Missing);
             }
         }
-        self.db.put(tx, b"COUNT", &count.to_be_bytes())?;
-        self.db.put(tx, b"REVISION", &next.encode())?;
+        if count != previous_count {
+            self.db.put(tx, b"COUNT", &count.to_be_bytes())?;
+        }
+        if next != previous {
+            match (previous.tip, next.tip) {
+                (Some(tip), None) if self.db.get(tx, &key(b'h', &tip))?.is_some() => {
+                    self.db.put(tx, RECOVERY_TIP, &tip)?;
+                }
+                (None, Some(_)) => {
+                    self.db.delete(tx, RECOVERY_TIP)?;
+                }
+                _ => {}
+            }
+            self.db.put(tx, b"REVISION", &next.encode())?;
+        }
         Ok(next)
     }
-    pub(crate) fn retain_in(&self, tx: &mut RwTxn<'_>, id: Id, keys: &[RoutingKey]) -> Result<()> {
-        if keys.len() as u64 > self.limits.max_lease_keys {
+    pub(in crate::storage) fn retention_fits(&self, keys: usize) -> bool {
+        keys as u64 <= self.limits.max_solution_keys
+    }
+    pub(in crate::storage) fn retain_in(
+        &self,
+        tx: &mut RwTxn<'_>,
+        id: Id,
+        keys: &[RoutingKey],
+    ) -> Result<()> {
+        if !self.retention_fits(keys.len()) {
             return Err(Error::Quota("retained dependency keys"));
+        }
+        if keys.len() <= 1 {
+            return self.retain_from_in(tx, id, keys, None);
         }
         let parent = self
             .revision(tx)?
@@ -695,27 +693,28 @@ impl RuntimeStore {
                 Ok::<Id, Error>(head[8..].try_into().unwrap())
             })
             .transpose()?;
-        let previous: BTreeSet<_> = parent
-            .map(|parent| self.trie.resolve(tx, &parent))
-            .transpose()?
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        self.retain_from_in(tx, id, keys, parent)
+    }
+    /// Derive an independent retained owner from an existing immutable manifest.
+    /// The parent is only a construction base: it may be released afterwards.
+    fn retain_from_in(
+        &self,
+        tx: &mut RwTxn<'_>,
+        id: Id,
+        keys: &[RoutingKey],
+        parent: Option<Id>,
+    ) -> Result<()> {
+        if !self.retention_fits(keys.len()) {
+            return Err(Error::Quota("retained dependency keys"));
+        }
+        let previous: BTreeSet<_> = match parent {
+            Some(parent) => load_manifest(self.db, tx, &parent)?.into_iter().collect(),
+            None => BTreeSet::new(),
+        };
         let required: BTreeSet<_> = keys.iter().copied().collect();
         let added: Vec<_> = required.difference(&previous).copied().collect();
         let removed: Vec<_> = previous.difference(&required).copied().collect();
-        for key in keys {
-            let seal = self
-                .db
-                .get(tx, &self::key(b's', &key.bytes()))?
-                .ok_or(Error::Missing)?;
-            let mut physical = key.bytes().to_vec();
-            physical.extend(seal);
-            if self.db.get(tx, &self::key(b'o', &physical))?.is_none() {
-                return Err(Error::Missing);
-            }
-        }
-        self.trie.publish(
+        self.retain_manifest_in(
             tx,
             &DependencyManifest {
                 id,
@@ -725,11 +724,62 @@ impl RuntimeStore {
             },
         )
     }
+    pub(in crate::storage) fn retain_manifest_in(
+        &self,
+        tx: &mut RwTxn<'_>,
+        manifest: &DependencyManifest<'_>,
+    ) -> Result<()> {
+        // The parent manifest already protects its objects from collection.
+        for &routing in manifest.added {
+            let value = self
+                .db
+                .get(tx, &key(b'o', &routing.bytes()))?
+                .ok_or(Error::MissingDependency(routing))?;
+            if routing.kind == Kind::Inventory as u8 {
+                for id in stored_inventory_pages(value)? {
+                    let page = RoutingKey {
+                        kind: Kind::CouponPage as u8,
+                        id,
+                    };
+                    if self.db.get(tx, &key(b'o', &page.bytes()))?.is_none() {
+                        return Err(Error::MissingDependency(page));
+                    }
+                }
+            }
+        }
+        publish_manifest(self.db, tx, manifest)
+    }
     pub(crate) fn release_in(&self, tx: &mut RwTxn<'_>, id: Id) -> Result<()> {
-        self.trie.release(tx, &id)
+        release_manifest(self.db, tx, &id)
     }
     pub(crate) fn retained_in(&self, tx: &RoTxn<'_, WithoutTls>, id: Id) -> Result<bool> {
-        self.trie.retained(tx, &id)
+        manifest_retained(self.db, tx, &id)
+    }
+
+    pub(in crate::storage) fn replace_rollback_in(
+        &self,
+        tx: &mut RwTxn<'_>,
+        checkpoint: Option<(Id, Id)>,
+    ) -> Result<()> {
+        let id = rollback_owner();
+        if manifest_retained(self.db, tx, &id)? {
+            release_manifest(self.db, tx, &id)?;
+        }
+        if let Some((tip, binding)) = checkpoint {
+            self.retain_manifest_in(
+                tx,
+                &DependencyManifest {
+                    id,
+                    parent: Some(binding),
+                    added: &[],
+                    removed: &[],
+                },
+            )?;
+            self.db.put(tx, ROLLBACK_TIP, &tip)?;
+        } else {
+            self.db.delete(tx, ROLLBACK_TIP)?;
+        }
+        Ok(())
     }
 
     pub fn collect_keep(
@@ -737,84 +787,90 @@ impl RuntimeStore {
         now: u64,
         min_age: u64,
         limit: usize,
-        keep: &[RoutingKey],
+        keep: &dyn Fn(RoutingKey) -> bool,
     ) -> Result<RuntimeGc> {
-        if keep.len() as u64 > self.limits.max_head_keys {
-            return Err(Error::Quota("runtime GC keep quota"));
-        }
-        let keep: BTreeSet<_> = keep.iter().copied().collect();
-        use std::ops::Bound;
         if limit == 0 {
             return Ok(RuntimeGc::default());
         }
         let mut tx = self.env.write_txn()?;
-        self.expire(&mut tx, now)?;
-        self.trie.drain_gc(&mut tx, usize::MAX)?;
         let cursor = self.db.get(&tx, b"GC-CURSOR")?.map(ToOwned::to_owned);
         let start = cursor
             .as_deref()
             .map_or(Bound::Included(b"o".as_slice()), Bound::Excluded);
-        let rows = self
-            .db
-            .range(&tx, &(start, Bound::Excluded(b"p".as_slice())))?
-            .take(limit)
-            .map(|r| r.map(|(k, v)| (k.to_vec(), v[..v.len().min(OBJECT_HEADER_BYTES)].to_vec())))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut stats = RuntimeGc::default();
-        let mut count = num(self.db.get(&tx, b"COUNT")?)?;
-        for (k, v) in &rows {
-            stats.examined += 1;
-            if k.len() != 66
-                || v.len() < OBJECT_HEADER_BYTES
-                || v[OBJECT_DIGEST_OFFSET..OBJECT_HEADER_BYTES] != k[34..]
-            {
-                return Err(Error::Invalid("runtime physical encoding"));
-            }
-            let routing = RoutingKey::decode(&k[1..34])?;
-            let seen = self.seen(&tx, &k[1..])?;
-            if now.checked_sub(seen).is_some_and(|age| age >= min_age)
-                && !keep.contains(&routing)
-                && !self.protected(&tx, routing, now, k[34..].try_into().unwrap())?
-            {
-                self.db.delete(&mut tx, k)?;
-                self.db.delete(&mut tx, &key(b't', &k[1..]))?;
-                count = count
-                    .checked_sub(1)
-                    .ok_or(Error::Invalid("runtime count underflow"))?;
-                stats.removed += 1;
-                let preferred = key(b'p', &routing.bytes());
-                if self.db.get(&tx, &preferred)?.is_some_and(|d| d == &k[34..]) {
-                    self.db.delete(&mut tx, &preferred)?;
-                }
-                let sk = key(b's', &routing.bytes());
-                if self.db.get(&tx, &sk)?.is_some_and(|d| d == &k[34..]) {
-                    self.db.delete(&mut tx, &sk)?;
-                }
-                let object_prefix = key(b'o', &routing.bytes());
-                if self
-                    .db
-                    .prefix_iter(&tx, &object_prefix)?
-                    .next()
-                    .transpose()?
-                    .is_none()
+        let mut removals = Vec::new();
+        let mut last_examined = None;
+        {
+            // Most rows belong to the live history. Scan ahead without
+            // copying them so that protected rows do not spend the deletion
+            // budget. Bound the read work separately from the writes.
+            let scan_limit = limit.saturating_mul(8);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
+            for row in self.db.range(&tx, &(start, Bound::Excluded(b"p".as_slice())))? {
+                if stats.examined == scan_limit
+                    || removals.len() == limit
+                    || stats.examined > 0 && std::time::Instant::now() >= deadline
                 {
-                    self.db.delete(&mut tx, &key(b'm', &routing.bytes()))?;
-                    self.db.delete(&mut tx, &key(b'i', &routing.bytes()))?;
+                    stats.cursor_pending = true;
+                    break;
                 }
+                let (key, value) = row?;
+                let key: [u8; 34] = key
+                    .try_into()
+                    .map_err(|_| Error::Invalid("runtime object encoding"))?;
+                if value.len() < OBJECT_HEADER_BYTES {
+                    return Err(Error::Invalid("runtime object encoding"));
+                }
+                let routing = RoutingKey::decode(&key[1..])?;
+                let seen = self.seen(&tx, &key[1..])?;
+                if now.checked_sub(seen).is_some_and(|age| age >= min_age)
+                    && !(routing.kind == Kind::CouponPage as u8
+                        && self.db.get(&tx, &self::key(b'c', &routing.id))?.is_some())
+                    && !protected_key(self.db, &tx, routing)?
+                    && !keep(routing)
+                {
+                    removals.push(key);
+                }
+                stats.examined += 1;
+                last_examined = Some(key);
             }
         }
-        if rows.len() < limit || rows.is_empty() {
-            self.db.delete(&mut tx, b"GC-CURSOR")?;
-        } else {
-            self.db
-                .put(&mut tx, b"GC-CURSOR", &rows.last().unwrap().0)?;
+        for row in &removals {
+            if row[1] == Kind::Inventory as u8 {
+                let value = self.db.get(&tx, row)?.ok_or(Error::Missing)?;
+                let pages = stored_inventory_pages(value)?;
+                change_page_refs(self.db, &mut tx, pages, false)?;
+            }
+            self.db.delete(&mut tx, row)?;
+            self.db.delete(&mut tx, &key(b't', &row[1..]))?;
         }
-        self.db.put(&mut tx, b"COUNT", &count.to_be_bytes())?;
+        stats.removed = removals.len();
+        if stats.cursor_pending {
+            self.db.put(&mut tx, b"GC-CURSOR", &last_examined.unwrap())?;
+        } else if cursor.is_some() {
+            self.db.delete(&mut tx, b"GC-CURSOR")?;
+        }
+        if !removals.is_empty() {
+            let count = num(self.db.get(&tx, b"COUNT")?)?
+                .checked_sub(removals.len() as u64)
+                .ok_or(Error::Invalid("runtime count underflow"))?;
+            self.db.put(&mut tx, b"COUNT", &count.to_be_bytes())?;
+        }
         tx.commit()?;
         Ok(stats)
     }
 }
 impl RuntimeSnapshot {
+    pub(in crate::storage) fn has_rollback_checkpoint(&self) -> Result<bool> {
+        self.read(|reader| manifest_retained(reader.store.db, reader.txn, &rollback_owner()))
+    }
+    pub(in crate::storage) fn rollback_tip(&self) -> Result<Option<Id>> {
+        self.read(|reader| {
+            reader.store.db.get(reader.txn, ROLLBACK_TIP)?
+                .map(|bytes| bytes.try_into().map_err(|_| Error::Invalid("rollback tip")))
+                .transpose()
+        })
+    }
     fn read<T>(&self, f: impl FnOnce(RuntimeReader<'_>) -> Result<T>) -> Result<T> {
         let txn = self
             .txn
@@ -828,52 +884,41 @@ impl RuntimeSnapshot {
     pub fn revision(&self) -> Result<RuntimeRevision> {
         self.read(|reader| reader.revision())
     }
-    #[cfg(test)]
+    pub(in crate::storage) fn recovery_tip(&self) -> Result<Option<Id>> {
+        self.read(|reader| {
+            Ok(reader
+                .store
+                .db
+                .get(reader.txn, RECOVERY_TIP)?
+                .and_then(|bytes| bytes.try_into().ok()))
+        })
+    }
     pub fn object_count(&self) -> Result<u64> {
         self.read(|reader| num(reader.store.db.get(reader.txn, b"COUNT")?))
     }
     pub fn heads(&self, limit: usize) -> Result<Vec<(Id, Vec<u8>)>> {
         self.read(|reader| reader.heads(limit))
     }
-    pub fn lease_metadata(&self) -> Result<Vec<(Id, u64)>> {
-        self.read(|reader| reader.lease_metadata())
-    }
     #[cfg(test)]
-    pub fn objects(&self, kind: u8, limit: usize) -> Result<Vec<(RoutingKey, RuntimeVariant)>> {
-        self.read(|reader| reader.objects(kind, limit))
+    pub fn object(&self, routing: RoutingKey) -> Result<Option<StoredObject>> {
+        self.inspect_object(routing, |object| object.into_owned())
     }
-    pub fn objects_after(
+    pub(in crate::storage) fn inspect_object<T>(
         &self,
-        kind: u8,
-        after: Option<(RoutingKey, Id)>,
-        limit: usize,
-        max_metadata_bytes: usize,
-    ) -> Result<Vec<(RoutingKey, RuntimeVariant)>> {
-        self.read(|reader| reader.objects_after(kind, after, limit, max_metadata_bytes))
-    }
-    pub fn object_preferred(&self, routing: RoutingKey) -> Result<Option<StoredObject>> {
-        self.read(|reader| reader.object_preferred(routing))
-    }
-    pub fn preferred_variant(&self, routing: RoutingKey) -> Result<Option<RuntimeVariant>> {
-        self.read(|reader| reader.preferred_variant(routing))
-    }
-    #[cfg(test)]
-    pub fn variants(&self, routing: RoutingKey, limit: usize) -> Result<Vec<RuntimeVariant>> {
-        self.read(|reader| reader.variants(routing, limit))
-    }
-    pub fn object(&self, routing: RoutingKey, variant: Option<Id>) -> Result<Option<StoredObject>> {
-        self.read(|reader| reader.object(routing, variant))
+        routing: RoutingKey,
+        inspect: impl FnOnce(StoredObject<&[u8]>) -> T,
+    ) -> Result<Option<T>> {
+        self.read(|reader| Ok(reader.object(routing)?.map(inspect)))
     }
     pub fn head_keys(&self, id: Id) -> Result<Option<Vec<RoutingKey>>> {
         self.read(|reader| reader.head_keys(id))
     }
+    #[cfg(test)]
+    pub(in crate::storage) fn retained_keys(&self, id: Id) -> Result<Vec<RoutingKey>> {
+        self.read(|reader| load_manifest(reader.store.db, reader.txn, &id))
+    }
     pub fn head_binding(&self, id: Id) -> Result<Option<Id>> {
         self.read(|reader| reader.head_binding(id))
-    }
-
-    #[cfg(test)]
-    pub fn lease(&self, id: Id) -> Result<Option<(u64, Vec<RoutingKey>)>> {
-        self.read(|reader| reader.lease(id))
     }
 }
 struct RuntimeReader<'a> {
@@ -907,201 +952,18 @@ impl RuntimeReader<'_> {
             })
             .collect()
     }
-    fn lease_metadata(&self) -> Result<Vec<(Id, u64)>> {
-        self.store
-            .db
-            .prefix_iter(self.txn, b"l")?
-            .take(super::MAX_ACQUISITIONS)
-            .map(|row| {
-                let (key, value) = row?;
-                if key.len() != 33 || value.len() < 8 || (value.len() - 8) % 33 != 0 {
-                    return Err(Error::Invalid("runtime lease"));
-                }
-                Ok((key[1..].try_into().unwrap(), num(Some(&value[..8]))?))
-            })
-            .collect()
-    }
-    #[cfg(test)]
-    pub fn objects(&self, kind: u8, limit: usize) -> Result<Vec<(RoutingKey, RuntimeVariant)>> {
-        self.objects_after(kind, None, limit, usize::MAX)
-    }
-    pub fn objects_after(
-        &self,
-        kind: u8,
-        after: Option<(RoutingKey, Id)>,
-        limit: usize,
-        max_metadata_bytes: usize,
-    ) -> Result<Vec<(RoutingKey, RuntimeVariant)>> {
-        use std::ops::Bound;
-        let start = match after {
-            Some((routing, digest)) => {
-                if routing.kind != kind {
-                    return Err(Error::Invalid("runtime object cursor kind"));
-                }
-                let mut cursor = key(b'o', &routing.bytes());
-                cursor.extend(digest);
-                (cursor, true)
-            }
-            None => (vec![b'o', kind], false),
-        };
-        let end = if kind == u8::MAX {
-            vec![b'p']
-        } else {
-            vec![b'o', kind + 1]
-        };
-        let lower = if start.1 {
-            Bound::Excluded(start.0.as_slice())
-        } else {
-            Bound::Included(start.0.as_slice())
-        };
-        let bound = limit.min(max_metadata_bytes / 85).min(
-            usize::try_from(
-                self.store
-                    .limits
-                    .max_objects
-                    .saturating_add(super::budget::SOLUTION_OBJECTS),
-            )
-            .unwrap_or(usize::MAX),
-        );
-        self.store
-            .db
-            .range(self.txn, &(lower, Bound::Excluded(end.as_slice())))?
-            .take(bound)
-            .map(|row| {
-                let (k, v) = row?;
-                if k.len() != 66
-                    || v.len() < OBJECT_HEADER_BYTES
-                    || v[OBJECT_DIGEST_OFFSET..OBJECT_HEADER_BYTES] != k[34..]
-                {
-                    return Err(Error::Invalid("runtime physical encoding"));
-                }
-                Ok((
-                    RoutingKey::decode(&k[1..34])?,
-                    RuntimeVariant {
-                        digest: k[34..].try_into().unwrap(),
-                        representation: Representation::decode(u32::from_be_bytes(
-                            v[..4].try_into().unwrap(),
-                        ))?,
-                        seen: self.store.seen(self.txn, &k[1..])?,
-                        byte_len: (v.len() - OBJECT_HEADER_BYTES) as u64,
-                    },
-                ))
-            })
-            .collect()
-    }
-    pub fn object_preferred(&self, routing: RoutingKey) -> Result<Option<StoredObject>> {
-        match self.preferred_variant(routing)? {
-            Some(variant) => self.object(routing, Some(variant.digest)),
-            None => Ok(None),
-        }
-    }
-    fn preferred_variant(&self, routing: RoutingKey) -> Result<Option<RuntimeVariant>> {
-        if let Some(variant) = self.variant(routing, None)? {
-            return Ok(Some(variant));
-        }
-        if let Some(value) = self.store.db.get(self.txn, &key(b'p', &routing.bytes()))? {
-            if value.len() != 32 {
-                return Err(Error::Invalid("runtime preferred variant"));
-            }
-            return self.variant(routing, Some(value.try_into().unwrap()));
-        }
-        Ok(self
-            .variants(routing, usize::MAX)?
-            .into_iter()
-            .max_by_key(|v| (v.seen, v.digest)))
-    }
-    fn variant(&self, routing: RoutingKey, digest: Option<Id>) -> Result<Option<RuntimeVariant>> {
-        self.physical(routing, digest)?
-            .map(|(digest, bytes)| {
-                let mut physical = routing.bytes().to_vec();
-                physical.extend(digest);
-                Ok(RuntimeVariant {
-                    digest,
-                    representation: Representation::decode(u32::from_be_bytes(
-                        bytes[..4].try_into().unwrap(),
-                    ))?,
-                    seen: self.store.seen(self.txn, &physical)?,
-                    byte_len: (bytes.len() - OBJECT_HEADER_BYTES) as u64,
-                })
-            })
-            .transpose()
-    }
-    pub fn variants(&self, routing: RoutingKey, limit: usize) -> Result<Vec<RuntimeVariant>> {
-        let bound = limit.min(
-            usize::try_from(
-                self.store
-                    .limits
-                    .max_objects
-                    .saturating_add(super::budget::SOLUTION_OBJECTS),
-            )
-            .unwrap_or(usize::MAX),
-        );
-        self.store
-            .db
-            .prefix_iter(self.txn, &key(b'o', &routing.bytes()))?
-            .take(bound)
-            .map(|row| {
-                let (k, v) = row?;
-                if k.len() != 66
-                    || v.len() < OBJECT_HEADER_BYTES
-                    || v[OBJECT_DIGEST_OFFSET..OBJECT_HEADER_BYTES] != k[34..]
-                {
-                    return Err(Error::Invalid("runtime physical encoding"));
-                }
-                Ok(RuntimeVariant {
-                    digest: k[34..].try_into().unwrap(),
-                    representation: Representation::decode(u32::from_be_bytes(
-                        v[..4].try_into().unwrap(),
-                    ))?,
-                    seen: self.store.seen(self.txn, &k[1..])?,
-                    byte_len: (v.len() - OBJECT_HEADER_BYTES) as u64,
-                })
-            })
-            .collect()
-    }
-    fn physical(&self, routing: RoutingKey, variant: Option<Id>) -> Result<Option<(Id, &[u8])>> {
-        let digest = match variant {
-            Some(digest) => digest,
-            None => match self.store.db.get(self.txn, &key(b's', &routing.bytes()))? {
-                None => return Ok(None),
-                Some(digest) if digest.len() == 32 => digest.try_into().unwrap(),
-                _ => return Err(Error::Invalid("runtime seal")),
-            },
-        };
-        let mut physical = routing.bytes().to_vec();
-        physical.extend(digest);
-        self.store
-            .db
-            .get(self.txn, &key(b'o', &physical))?
-            .map(|bytes| {
-                if bytes.len() < OBJECT_HEADER_BYTES
-                    || bytes[OBJECT_DIGEST_OFFSET..OBJECT_HEADER_BYTES] != digest
-                {
-                    return Err(Error::Invalid("runtime object"));
-                }
-                Ok((digest, bytes))
-            })
-            .transpose()
-    }
-    pub fn object(&self, routing: RoutingKey, variant: Option<Id>) -> Result<Option<StoredObject>> {
-        let Some((digest, bytes)) = self.physical(routing, variant)? else {
+    fn object(&self, routing: RoutingKey) -> Result<Option<StoredObject<&[u8]>>> {
+        let route = routing.bytes();
+        let Some(value) = self.store.db.get(self.txn, &key(b'o', &route))? else {
             return Ok(None);
         };
-        let logical_digest = match self.store.db.get(self.txn, &key(b'i', &routing.bytes()))? {
-            Some(logical) if logical.len() == 32 => logical.try_into().unwrap(),
-            Some(_) => return Err(Error::Invalid("runtime canonical digest")),
-            None => digest,
-        };
-        let mut physical = routing.bytes().to_vec();
-        physical.extend(digest);
+        let (stored_digest, bytes) = value
+            .split_first_chunk::<OBJECT_HEADER_BYTES>()
+            .ok_or(Error::Invalid("runtime object"))?;
         Ok(Some(StoredObject {
-            digest,
-            logical_digest,
-            representation: Representation::decode(u32::from_be_bytes(
-                bytes[..4].try_into().unwrap(),
-            ))?,
-            seen: self.store.seen(self.txn, &physical)?,
-            bytes: bytes[OBJECT_HEADER_BYTES..].to_vec(),
+            digest: *stored_digest,
+            seen: self.store.seen(self.txn, &route)?,
+            bytes,
         }))
     }
     pub fn head_binding(&self, id: Id) -> Result<Option<Id>> {
@@ -1124,29 +986,7 @@ impl RuntimeReader<'_> {
             return Err(Error::Invalid("runtime head"));
         }
         let binding: Id = value[8..].try_into().unwrap();
-        self.store.trie.resolve(self.txn, &binding).map(Some)
-    }
-
-    #[cfg(test)]
-    pub fn lease(&self, id: Id) -> Result<Option<(u64, Vec<RoutingKey>)>> {
-        self.store
-            .db
-            .get(self.txn, &key(b'l', &id))?
-            .map(|v| {
-                if v.len() < 8 || (v.len() - 8) % 33 != 0 {
-                    return Err(Error::Invalid("runtime lease"));
-                }
-                Ok((
-                    num(Some(&v[..8]))?,
-                    v[8..]
-                        .as_chunks::<33>()
-                        .0
-                        .iter()
-                        .map(|k| RoutingKey::decode(k))
-                        .collect::<Result<Vec<_>>>()?,
-                ))
-            })
-            .transpose()
+        load_manifest(self.store.db, self.txn, &binding).map(Some)
     }
 }
 

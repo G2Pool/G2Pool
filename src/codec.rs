@@ -2,8 +2,6 @@ use crate::{Error, Result};
 pub type Id = [u8; 32];
 pub type Point = [u8; 33];
 pub type Sig = [u8; 64];
-pub const MAX_ENCODING_ENTRIES: usize = 2048;
-pub const MAX_PAYOUT_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
 pub struct Reader<'a> {
     bytes: &'a [u8],
@@ -45,15 +43,30 @@ impl<const N: usize> Field for [u8; N] {
         Ok(())
     }
 }
+impl<const N: usize> Field for [Id; N] {
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let (ids, _) = r.take(N * std::mem::size_of::<Id>())?.as_chunks::<32>();
+        Ok(ids.try_into().expect("fixed ID array length"))
+    }
+    fn write(&self, out: &mut Vec<u8>) -> Result<()> {
+        out.extend_from_slice(self.as_flattened());
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Blob<const M: usize>(pub Vec<u8>);
-impl<const M: usize> Field for Blob<M> {
-    fn read(r: &mut Reader<'_>) -> Result<Self> {
+impl<const M: usize> Blob<M> {
+    fn read_bytes<'a>(r: &mut Reader<'a>) -> Result<&'a [u8]> {
         let count = u32::read(r)? as usize;
         if count > M {
             return Err(Error::Invalid("blob ceiling"));
         }
-        Ok(Self(r.take(count)?.to_vec()))
+        r.take(count)
+    }
+}
+impl<const M: usize> Field for Blob<M> {
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self(Self::read_bytes(r)?.to_vec()))
     }
     fn write(&self, out: &mut Vec<u8>) -> Result<()> {
         if self.0.len() > M {
@@ -66,12 +79,18 @@ impl<const M: usize> Field for Blob<M> {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct List<T, const M: usize>(pub Vec<T>);
-impl<T: Field, const M: usize> Field for List<T, M> {
-    fn read(r: &mut Reader<'_>) -> Result<Self> {
+impl<T, const M: usize> List<T, M> {
+    fn read_count(r: &mut Reader<'_>) -> Result<usize> {
         let count = u16::read(r)? as usize;
         if count > M {
             return Err(Error::Invalid("list ceiling"));
         }
+        Ok(count)
+    }
+}
+impl<T: Field, const M: usize> Field for List<T, M> {
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let count = Self::read_count(r)?;
         let mut items = Vec::with_capacity(count);
         for _ in 0..count {
             items.push(T::read(r)?);
@@ -129,102 +148,255 @@ impl Field for Parent {
         }
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Encoding {
-    Individual,
-    Aggregate(Id),
-}
-impl Field for Encoding {
-    fn read(r: &mut Reader<'_>) -> Result<Self> {
-        match u8::read(r)? {
-            0 => Ok(Self::Individual),
-            1 => Ok(Self::Aggregate(Id::read(r)?)),
-            _ => Err(Error::Invalid("encoding tag")),
-        }
-    }
-    fn write(&self, o: &mut Vec<u8>) -> Result<()> {
-        match self {
-            Self::Individual => 0u8.write(o),
-            Self::Aggregate(id) => {
-                1u8.write(o)?;
-                id.write(o)
-            }
-        }
-    }
-}
-impl Field for Option<Id> {
-    fn read(r: &mut Reader<'_>) -> Result<Self> {
-        match u8::read(r)? {
-            0 => Ok(None),
-            1 => Ok(Some(Id::read(r)?)),
-            _ => Err(Error::Invalid("option tag")),
-        }
-    }
-    fn write(&self, o: &mut Vec<u8>) -> Result<()> {
-        match self {
-            None => 0u8.write(o),
-            Some(id) => {
-                1u8.write(o)?;
-                id.write(o)
-            }
-        }
-    }
-}
 pub const COUPON_LEAVES_PER_ROW: usize = 12;
-record!(Reward { output:Blob<2048>, kernel:Blob<256> });
-record!(Coupon {
-    reward: Reward,
-    owner_auth: Sig
+pub const MAX_COUPON_ROWS: usize = 10;
+const MAX_REWARD_OUTPUT: usize = 2_048;
+const MAX_REWARD_KERNEL: usize = 256;
+record!(Reward { output:Blob<MAX_REWARD_OUTPUT>, kernel:Blob<MAX_REWARD_KERNEL> });
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Coupon {
+    pub reward: Reward,
+    pub owner_auth: Sig,
+}
+impl Field for Coupon {
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let coupon = EncodedCoupon::read(r)?;
+        Ok(Self {
+            reward: Reward {
+                output: Blob(coupon.output.to_vec()),
+                kernel: Blob(coupon.kernel.to_vec()),
+            },
+            owner_auth: *coupon.owner_auth,
+        })
+    }
+    fn write(&self, out: &mut Vec<u8>) -> Result<()> {
+        self.reward.write(out)?;
+        self.owner_auth.write(out)
+    }
+}
+
+pub(crate) struct EncodedCoupon<'a> {
+    pub(crate) output: &'a [u8],
+    pub(crate) kernel: &'a [u8],
+    pub(crate) owner_auth: &'a Sig,
+    bytes: &'a [u8],
+}
+impl<'a> EncodedCoupon<'a> {
+    fn read(r: &mut Reader<'a>) -> Result<Self> {
+        let start = r.offset;
+        let output = Blob::<MAX_REWARD_OUTPUT>::read_bytes(r)?;
+        let kernel = Blob::<MAX_REWARD_KERNEL>::read_bytes(r)?;
+        let owner_auth = r.take(size_of::<Sig>())?.try_into().unwrap();
+        Ok(Self {
+            output,
+            kernel,
+            owner_auth,
+            bytes: &r.bytes[start..r.offset],
+        })
+    }
+
+    pub(crate) fn ids(&self) -> Result<(Id, Id)> {
+        if self.bytes.len() > Coupon::MAX {
+            return Err(Error::Invalid("object ceiling"));
+        }
+        let reward = &self.bytes[..self.bytes.len() - size_of::<Sig>()];
+        Ok((hash(Coupon::DOMAIN, self.bytes), hash(Reward::DOMAIN, reward)))
+    }
+}
+record!(CouponPage { coupons:List<Coupon,MAX_COUPON_ROWS> });
+impl CouponPage {
+    pub(crate) fn encoded_coupons(bytes: &[u8]) -> Result<Vec<EncodedCoupon<'_>>> {
+        decode_with(bytes, Self::MAX, |r| {
+            let count = List::<Coupon, MAX_COUPON_ROWS>::read_count(r)?;
+            (0..count).map(|_| EncodedCoupon::read(r)).collect()
+        })
+    }
+}
+record!(Inventory {
+    owner: Point,
+    epoch: Anchor,
+    pages: [Id; COUPON_LEAVES_PER_ROW]
 });
-record!(InventoryRow { family:u8, row:u8, coupon_ids:List<Id,COUPON_LEAVES_PER_ROW> });
-record!(Inventory { owner:Point, rows:List<InventoryRow,14> });
-record!(RegistrationAuth {
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CouponSlot {
+    pub page: Id,
+    pub index: usize,
+}
+
+impl Inventory {
+    pub(crate) fn row_slots(&self, row: u8) -> impl Iterator<Item = CouponSlot> + '_ {
+        self.pages.iter().map(move |&page| CouponSlot {
+            page,
+            index: usize::from(row),
+        })
+    }
+}
+record!(WalletCatalogue {
     pool_id: Id,
     owner: Point,
     inventory: Id,
     birth: Anchor,
     revision: u64
 });
-record!(Registration {
-    fields: RegistrationAuth,
-    signature: Sig
-});
 record!(CouponAuth {
     pool_id: Id,
     owner: Point,
+    epoch: Anchor,
     reward_id: Id
 });
-record!(WorkAuthMessage { work_id: Id });
-record!(WorkAuthorization {
-    fields: WorkAuthMessage,
-    signature: Sig
-});
-record!(ReceiptRow {
-    work_id: Id,
-    account: Point,
-    class: u8,
-    difficulty: u64,
-    units: u16
-});
-record!(Outcome { family:u8, row:u8, leaf:u8, coupon:Option<Id>, code:u8, value:u64 });
-record!(AccountRow { account:Point, registration:Id, canonical_units:u16, uncle_units:u16,
-    base_units:u16, residual_units:u8, outcomes:List<Outcome,14> });
-record!(PayoutRecord { anchor:Anchor, parent:Parent, receipts:List<ReceiptRow,MAX_ENCODING_ENTRIES>,
-    accounts:List<AccountRow,MAX_ENCODING_ENTRIES>, paid:u64, finder:u64 });
-record!(EncodingEntry {
-    account: Point,
-    encoding: Encoding
-});
-record!(EncodingPlan { entries:List<EncodingEntry,MAX_ENCODING_ENTRIES> });
-record!(TxOnly { native:Blob<8388608> });
-record!(Kernel { native:Blob<256> });
-record!(FinderOutput { output:Blob<2048> });
+// Grin's canonical transaction encoding (NATIVE_CODEC) writes a blinding
+// factor, three item counts, and the input, output and kernel vectors.
+const MAX_NATIVE_TX_BYTES: usize = {
+    use grin_core::consensus::{INPUT_WEIGHT, KERNEL_WEIGHT, MAX_BLOCK_WEIGHT, OUTPUT_WEIGHT};
+    use grin_util::secp::constants::{MAX_PROOF_SIZE, PEDERSEN_COMMITMENT_SIZE, SECRET_KEY_SIZE};
+
+    let word = std::mem::size_of::<u64>();
+    let input = PEDERSEN_COMMITMENT_SIZE;
+    let output = 1 + PEDERSEN_COMMITMENT_SIZE + word + MAX_PROOF_SIZE;
+    let bytes_per_weight = MAX_NATIVE_KERNEL_BYTES.div_ceil(KERNEL_WEIGHT as usize);
+    assert!(input <= bytes_per_weight * INPUT_WEIGHT as usize);
+    assert!(output <= bytes_per_weight * OUTPUT_WEIGHT as usize);
+    SECRET_KEY_SIZE + 3 * word + bytes_per_weight * MAX_BLOCK_WEIGHT as usize
+};
+record!(TxOnly { native:Blob<MAX_NATIVE_TX_BYTES> });
+impl TxOnly {
+    pub(crate) fn payload(bytes: &[u8]) -> Result<&[u8]> {
+        decode_with(bytes, Self::MAX, Blob::<MAX_NATIVE_TX_BYTES>::read_bytes)
+    }
+}
+pub const MAX_REWARD_SLOTS: usize = 1024;
+pub const MAX_APPENDED_OUTPUTS: usize =
+    (grin_core::consensus::MAX_BLOCK_WEIGHT / grin_core::consensus::OUTPUT_WEIGHT) as usize;
+pub const MAX_APPENDED_KERNELS: usize =
+    (grin_core::consensus::MAX_BLOCK_WEIGHT / grin_core::consensus::KERNEL_WEIGHT) as usize;
+// The largest kernel feature carries both a fee and a lock height.
+pub const MAX_NATIVE_KERNEL_BYTES: usize = {
+    use grin_util::secp::constants::{AGG_SIGNATURE_SIZE, PEDERSEN_COMMITMENT_SIZE};
+    1 + 2 * size_of::<u64>() + PEDERSEN_COMMITMENT_SIZE + AGG_SIGNATURE_SIZE
+};
+// A plain kernel carries the fee field without the lock height.
+const MIN_HIDDEN_KERNEL_BYTES: usize = MAX_NATIVE_KERNEL_BYTES - size_of::<u64>();
+pub const MAX_HIDDEN_KERNELS_BYTES: usize =
+    size_of::<u16>() + MAX_APPENDED_KERNELS * MAX_NATIVE_KERNEL_BYTES;
+const MAX_REWARD_APPEND_BYTES: usize = {
+    use grin_core::consensus::{KERNEL_WEIGHT, MAX_BLOCK_WEIGHT, OUTPUT_WEIGHT};
+    let bytes_per_weight = MAX_NATIVE_KERNEL_BYTES.div_ceil(KERNEL_WEIGHT as usize);
+    assert!(size_of::<[Id; 2]>() <= bytes_per_weight * OUTPUT_WEIGHT as usize);
+    size_of::<Id>()
+        + size_of::<u16>()
+        + MAX_REWARD_SLOTS * size_of::<u16>()
+        + size_of::<u16>()
+        + size_of::<u32>()
+        + size_of::<u16>()
+        + bytes_per_weight * MAX_BLOCK_WEIGHT as usize
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewardAppend {
+    pub bitmap_root: Id,
+    /// Reward positions in Grin's canonical output order.
+    pub output_slots: List<u16, MAX_REWARD_SLOTS>,
+    /// The positional identifier and rangeproof hashes for each hidden output.
+    pub hidden_outputs: List<[Id; 2], MAX_APPENDED_OUTPUTS>,
+    /// Count followed by canonical transaction kernels in Grin's kernel order.
+    pub hidden_kernels: Blob<MAX_HIDDEN_KERNELS_BYTES>,
+}
+
+impl RewardAppend {
+    pub(crate) fn kernel_count(bytes: &[u8]) -> Result<usize> {
+        let mut reader = Reader { bytes, offset: 0 };
+        let count = usize::from(u16::read(&mut reader)?);
+        let payload_bytes = bytes.len() - reader.offset;
+        if count > MAX_APPENDED_KERNELS
+            || !(count * MIN_HIDDEN_KERNEL_BYTES..=count * MAX_NATIVE_KERNEL_BYTES)
+                .contains(&payload_bytes)
+        {
+            return Err(Error::Invalid("reward append kernel count"));
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn check_weight(
+        rewards: usize,
+        hidden_outputs: usize,
+        hidden_kernels: &[u8],
+    ) -> Result<()> {
+        use grin_core::{consensus::MAX_BLOCK_WEIGHT, core::TransactionBody};
+
+        let outputs = (rewards + hidden_outputs) as u64;
+        // Each reward has a kernel and every share also has the binding kernel.
+        let kernels = (rewards + Self::kernel_count(hidden_kernels)? + 1) as u64;
+        if TransactionBody::weight_by_iok(0, outputs, kernels) > MAX_BLOCK_WEIGHT {
+            return Err(Error::Invalid("reward append weight"));
+        }
+        Ok(())
+    }
+}
+
+impl Field for RewardAppend {
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let bitmap_root = Id::read(r)?;
+        let output_slots: List<u16, MAX_REWARD_SLOTS> = List::read(r)?;
+        let hidden_outputs: List<[Id; 2], MAX_APPENDED_OUTPUTS> = List::read(r)?;
+        let hidden_kernels = Blob::<MAX_HIDDEN_KERNELS_BYTES>::read_bytes(r)?;
+        Self::check_weight(output_slots.0.len(), hidden_outputs.0.len(), hidden_kernels)?;
+        Ok(Self {
+            bitmap_root,
+            output_slots,
+            hidden_outputs,
+            hidden_kernels: Blob(hidden_kernels.to_vec()),
+        })
+    }
+
+    fn write(&self, out: &mut Vec<u8>) -> Result<()> {
+        Self::check_weight(
+            self.output_slots.0.len(),
+            self.hidden_outputs.0.len(),
+            &self.hidden_kernels.0,
+        )?;
+        self.bitmap_root.write(out)?;
+        self.output_slots.write(out)?;
+        self.hidden_outputs.write(out)?;
+        self.hidden_kernels.write(out)
+    }
+}
+pub(crate) const MAINNET_POOL_EDGE_BITS: u8 = 32;
+pub(crate) const MAX_JOB_UNCLES: usize = 8;
+pub(crate) const MAX_SHARE_HEADER_BYTES: usize = {
+    use grin_core::consensus::PROOFSIZE;
+    use grin_core::core::hash::Hash;
+    use grin_util::secp::constants::SECRET_KEY_SIZE;
+    use std::mem::size_of;
+
+    // Grin writes the version, height, timestamp, five hashes, kernel
+    // offset and two PMMR sizes, then the proof of work.
+    let header = size_of::<u16>() + 4 * size_of::<u64>() + 5 * Hash::LEN + SECRET_KEY_SIZE;
+    let proof = 1 + (MAINNET_POOL_EDGE_BITS as usize * PROOFSIZE).div_ceil(8);
+    header + 2 * size_of::<u64>() + size_of::<u32>() + proof
+};
+const MAX_JOB_BYTES: usize = {
+    use std::mem::size_of;
+
+    let anchor = size_of::<Id>() + size_of::<u64>();
+    let parent = 1 + anchor;
+    let uncles = size_of::<u16>() + MAX_JOB_UNCLES * size_of::<Id>();
+    6 * size_of::<Id>() + anchor + parent + 4 * size_of::<u64>() + size_of::<Point>() + uncles
+};
+const MAX_CORE_BYTES: usize = 2 * std::mem::size_of::<u32>()
+    + MAX_SHARE_HEADER_BYTES
+    + MAX_JOB_BYTES
+    + std::mem::size_of::<Sig>();
 record!(Job { pool_id:Id, anchor:Anchor, timestamp:i64, parent:Parent, account:Point,
-    registration:Id, difficulty:u64, uncles:List<Id,8>, transaction_only:Id,
-    kernel_encoding_plan:Id, finder_value:u64, finder_commitment:Point, finder_output:Id });
-record!(Core { header:Blob<4096>, job:Blob<2048> });
-record!(Residual { finder_kernel:Blob<256>, binding_kernel:Blob<256>,
-    aggregate_kernels:List<Blob<256>,256> });
+    inventory:Id, inventory_revision:u64, difficulty:u64, uncles:List<Id,MAX_JOB_UNCLES>, tx_offset:Id, transaction_only:Id,
+    finder_value:u64, finder_reward:Id, reward_append:Id });
+record!(Core { header:Blob<MAX_SHARE_HEADER_BYTES>, job:Blob<MAX_JOB_BYTES>, signature:Sig });
+impl Core {
+    pub(crate) fn work_id(&self) -> Id {
+        hash("WORK_ID", &self.header.0)
+    }
+}
 
 pub trait Object: Field {
     const DOMAIN: &'static str;
@@ -235,13 +407,13 @@ macro_rules! object {
         const DOMAIN: &'static str = $d; const MAX: usize = $m;
     })*};
 }
-object!(Reward=> ("REWARD",4096),Coupon=> ("COUPON",2048),
-    Inventory=> ("INVENTORY",262144),RegistrationAuth=> ("REGISTRATION_AUTH",192),
-    Registration=> ("REGISTRATION",256),WorkAuthMessage=> ("WORK_AUTH",128),
-    WorkAuthorization=> ("WORK_AUTHORIZATION",192),CouponAuth=> ("COUPON_AUTH",128),
-    PayoutRecord=> ("PAYOUT_RECORD",MAX_PAYOUT_RECORD_BYTES),EncodingPlan=> ("KERNEL_ENCODING_PLAN",262144),
-    TxOnly=> ("TX_ONLY",8388608),Kernel=> ("KERNEL",512),FinderOutput=> ("FINDER_OUTPUT",2048),
-    Job=> ("INDEPENDENT_JOB",2048),Core=> ("WORK_CORE",16384),Residual=> ("RESIDUAL_BODY",8388608));
+object!(Reward=> ("REWARD",4 + MAX_REWARD_OUTPUT + 4 + MAX_REWARD_KERNEL),Coupon=> ("COUPON",2048),
+    CouponPage=> ("COUPON_PAGE",2 + MAX_COUPON_ROWS * (Reward::MAX + size_of::<Sig>())),
+    Inventory=> ("INVENTORY",73 + COUPON_LEAVES_PER_ROW * std::mem::size_of::<Id>()),
+    WalletCatalogue=> ("WALLET_CATALOGUE",145),CouponAuth=> ("COUPON_AUTH",192),
+    TxOnly=> ("TX_ONLY",std::mem::size_of::<u32>() + MAX_NATIVE_TX_BYTES),
+    RewardAppend=> ("REWARD_APPEND",MAX_REWARD_APPEND_BYTES),
+    Job=> ("INDEPENDENT_JOB",MAX_JOB_BYTES),Core=> ("WORK_CORE",MAX_CORE_BYTES));
 pub fn encode<T: Object>(value: &T) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     value.write(&mut out)?;
@@ -251,11 +423,18 @@ pub fn encode<T: Object>(value: &T) -> Result<Vec<u8>> {
     Ok(out)
 }
 pub fn decode<T: Object>(bytes: &[u8]) -> Result<T> {
-    if bytes.len() > T::MAX {
+    decode_with(bytes, T::MAX, T::read)
+}
+fn decode_with<'a, T>(
+    bytes: &'a [u8],
+    max: usize,
+    read: impl FnOnce(&mut Reader<'a>) -> Result<T>,
+) -> Result<T> {
+    if bytes.len() > max {
         return Err(Error::Invalid("object ceiling"));
     }
     let mut r = Reader { bytes, offset: 0 };
-    let value = T::read(&mut r)?;
+    let value = read(&mut r)?;
     if r.offset != bytes.len() {
         return Err(Error::Invalid("trailing bytes"));
     }
@@ -273,13 +452,23 @@ pub fn hash(domain: &str, bytes: &[u8]) -> Id {
 pub fn id<T: Object>(value: &T) -> Result<Id> {
     Ok(hash(T::DOMAIN, &encode(value)?))
 }
+impl Job {
+    pub(crate) fn matches_uncle(&self, uncle: &Self, including_height: u64) -> bool {
+        self.parent == uncle.parent && uncle.anchor.height <= including_height
+    }
+
+    pub(crate) fn offset(&self, signature: &Sig) -> Result<Id> {
+        scalar(hash(
+            "SIGNED_JOB",
+            &[id(self)?.as_slice(), signature].concat(),
+        ))
+    }
+}
 pub fn scalar(job: Id) -> Result<[u8; 32]> {
-    let handle = grin_util::static_secp_instance();
-    let secp = handle.lock();
     for counter in 0u32..256 {
         let payload = [job.as_slice(), &counter.to_be_bytes()].concat();
         let digest = hash("JOB_SCALAR", &payload);
-        if grin_util::secp::key::SecretKey::from_slice(&secp, &digest).is_ok() {
+        if crate::native::public_scalar(&digest).is_some() {
             return Ok(digest);
         }
     }
@@ -293,15 +482,12 @@ pub fn validate(domain: &str, bytes: &[u8]) -> Result<()> {
         };
     }
     match domain {
-        "COUPON" => go!(Coupon),
+        "COUPON_PAGE" => CouponPage::encoded_coupons(bytes).map(|_| ()),
         "INVENTORY" => go!(Inventory),
-        "REGISTRATION" => go!(Registration),
-        "WORK_AUTHORIZATION" => go!(WorkAuthorization),
-        "KERNEL_ENCODING_PLAN" => go!(EncodingPlan),
-        "TX_ONLY" => go!(TxOnly),
-        "FINDER_OUTPUT" => go!(FinderOutput),
+        "TX_ONLY" => TxOnly::payload(bytes).map(|_| ()),
+        "REWARD" => go!(Reward),
+        "REWARD_APPEND" => go!(RewardAppend),
         "WORK_CORE" => go!(Core),
-        "RESIDUAL_BODY" => go!(Residual),
         _ => Err(Error::Invalid("unknown object domain")),
     }
 }

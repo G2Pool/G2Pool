@@ -36,7 +36,7 @@ pub fn snapshot(
         pool_id: hex(pool_id),
         native_height,
         native_head,
-        updated_at: chrono::Utc::now().timestamp(),
+        updated_at: crate::unix_now_i64(),
         state: state.into(),
         scanned_pmmr_position,
         balance,

@@ -1,16 +1,22 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt},
+    sync::{watch, Semaphore},
+    task::JoinSet,
+    time::timeout,
+};
+
 pub const SOCKET_FILE: &str = "g2pool.control";
 const MAX_FRAME: usize = 6 * crate::wallet::payments::MAX_SLATEPACK_BYTES + 1024;
 const MAX_CONNECTIONS: usize = 64;
@@ -50,7 +56,7 @@ pub fn socket_path(data: &Path) -> PathBuf {
 }
 pub struct Listener {
     listener: TcpListener,
-    path: PathBuf,
+    endpoint: PublishedEndpoint,
     token: String,
 }
 impl Listener {
@@ -67,29 +73,19 @@ impl Listener {
         crate::secure_file::publish_atomic(&path, &bytes, true)?;
         Ok(Self {
             listener,
-            path,
+            endpoint: PublishedEndpoint(path),
             token,
         })
     }
-    fn accept(&self) -> std::io::Result<TcpStream> {
-        self.listener.accept().map(|(s, _)| s)
-    }
 }
-impl Drop for Listener {
+
+struct PublishedEndpoint(PathBuf);
+impl Drop for PublishedEndpoint {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(&self.0);
     }
 }
-fn write_response(stream: &mut TcpStream, response: Response) -> Result<()> {
-    let bytes = serde_json::to_vec(&response)?;
-    if bytes.len() > MAX_FRAME {
-        return Err(crate::Error::Capacity("control response"));
-    }
-    stream.write_all(&bytes)?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
-    Ok(())
-}
+
 fn read_frame(reader: &mut impl BufRead, deadline: Option<Instant>) -> Result<Vec<u8>> {
     let mut line = Vec::new();
     loop {
@@ -113,87 +109,126 @@ fn read_frame(reader: &mut impl BufRead, deadline: Option<Instant>) -> Result<Ve
     }
     Ok(line)
 }
-pub fn serve_one(
-    mut stream: TcpStream,
-    token: &str,
-    handler: impl Fn(Request) -> Response,
-) -> Result<()> {
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let line = read_frame(&mut reader, Some(Instant::now() + Duration::from_secs(5)))?;
-    let request: Request = serde_json::from_slice(&line)?;
-    if request.token != token {
-        return write_response(
-            &mut stream,
-            Response {
-                result: ResponseResult::Err {
-                    code: "auth".into(),
-                    message: "invalid control token".into(),
-                },
-            },
-        );
+fn token_matches(expected: &[u8], received: &[u8]) -> bool {
+    if expected.len() != received.len() {
+        return false;
     }
-    write_response(&mut stream, handler(request))
+    let difference = expected
+        .iter()
+        .zip(received)
+        .fold(0, |difference, (&a, &b)| {
+            difference | std::hint::black_box(a ^ b)
+        });
+    std::hint::black_box(difference) == 0
 }
+
+async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Result<Request> {
+    let mut reader = tokio::io::BufReader::new(stream.take(MAX_FRAME as u64 + 1));
+    let mut line = Vec::new();
+    timeout(Duration::from_secs(5), reader.read_until(b'\n', &mut line))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    if line.len() > MAX_FRAME {
+        return Err(crate::Error::Invalid("control frame"));
+    }
+    Ok(serde_json::from_slice(&line)?)
+}
+
+async fn serve_connection(
+    mut stream: tokio::net::TcpStream,
+    token: &str,
+    handler: Arc<impl Fn(Request) -> Response + Send + Sync + 'static>,
+) -> Result<()> {
+    let request = read_request(&mut stream).await?;
+    let response = if token_matches(token.as_bytes(), request.token.as_bytes()) {
+        tokio::task::spawn_blocking(move || handler(request))
+            .await
+            .expect("control handler panicked")
+    } else {
+        Response {
+            result: ResponseResult::Err {
+                code: "auth".into(),
+                message: "invalid control token".into(),
+            },
+        }
+    };
+    let mut bytes = serde_json::to_vec(&response)?;
+    if bytes.len() > MAX_FRAME {
+        return Err(crate::Error::Capacity("control response"));
+    }
+    bytes.push(b'\n');
+    timeout(Duration::from_secs(5), stream.write_all(&bytes))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn serve(
     listener: Listener,
     stop: Arc<AtomicBool>,
     handler: impl Fn(Request) -> Response + Send + Sync + 'static,
 ) -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async { serve_async(listener, crate::watch_test_stop(stop), handler).await })
+}
+
+pub(crate) async fn serve_async(
+    listener: Listener,
+    mut stop: watch::Receiver<bool>,
+    handler: impl Fn(Request) -> Response + Send + Sync + 'static,
+) -> Result<()> {
+    let Listener {
+        listener,
+        endpoint: _endpoint,
+        token,
+    } = listener;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    let token = Arc::<str>::from(token);
     let handler = Arc::new(handler);
-    struct Clients {
-        stop: Arc<AtomicBool>,
-        workers: Vec<(TcpStream, std::thread::JoinHandle<()>)>,
-    }
-    impl Drop for Clients {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Release);
-            for (stream, _) in &self.workers {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-            }
-            for (_, worker) in self.workers.drain(..) {
-                let _ = worker.join();
-            }
-        }
-    }
-    let mut clients = Clients {
-        stop: stop.clone(),
-        workers: Vec::new(),
-    };
-    while !stop.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok(stream) => {
-                let mut index = 0;
-                while index < clients.workers.len() {
-                    if clients.workers[index].1.is_finished() {
-                        let (_, worker) = clients.workers.swap_remove(index);
-                        worker
-                            .join()
-                            .map_err(|_| crate::Error::Invalid("control handler panicked"))?;
-                    } else {
-                        index += 1;
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut workers = JoinSet::new();
+    let mut result = async {
+        while !*stop.borrow() {
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() {
+                        break;
                     }
-                }
-                if clients.workers.len() >= MAX_CONNECTIONS {
-                    continue;
-                }
-                let shutdown = stream.try_clone()?;
-                let h = handler.clone();
-                let token = listener.token.clone();
-                let worker = std::thread::spawn(move || {
-                    let _ = serve_one(stream, &token, |r| h(r));
-                });
-                clients.workers.push((shutdown, worker));
+                },
+                Some(worker) = workers.join_next(), if !workers.is_empty() => {
+                    worker.map_err(|_| crate::Error::Invalid("control handler panicked"))?;
+                },
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        if let Ok(slot) = slots.clone().try_acquire_owned() {
+                            let (token, handler) = (token.clone(), handler.clone());
+                            workers.spawn(async move {
+                                let _slot = slot;
+                                let _ = serve_connection(stream, &token, handler).await;
+                            });
+                        }
+                    },
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+                    Err(error) => return Err(error.into()),
+                },
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(25))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+    .await;
+    workers.abort_all();
+    while let Some(worker) = workers.join_next().await {
+        if worker.is_err_and(|error| error.is_panic()) && result.is_ok() {
+            result = Err(crate::Error::Invalid("control handler panicked"));
         }
     }
-    Ok(())
+    result
 }
 fn read_endpoint(path: &Path) -> Result<Endpoint> {
     let bytes = crate::secure_file::read_regular(path, 4096, true)?;
@@ -231,13 +266,19 @@ pub fn call(data: &Path, command: Command) -> Result<Response> {
 pub struct Service {
     status: crate::status::runtime::Status,
     payments: Arc<crate::wallet::payments::PaymentWorker>,
+    mining: Arc<crate::mining::stratum::Mining>,
 }
 impl Service {
     pub fn new(
         status: crate::status::runtime::Status,
         payments: Arc<crate::wallet::payments::PaymentWorker>,
+        mining: Arc<crate::mining::stratum::Mining>,
     ) -> Self {
-        Self { status, payments }
+        Self {
+            status,
+            payments,
+            mining,
+        }
     }
     pub fn handle(&self, request: Request) -> Response {
         let result = match request.command {
@@ -246,7 +287,12 @@ impl Service {
                 let wallet = self.payments.snapshot();
                 match (node, wallet) {
                     (Ok(node), Ok(wallet)) => ResponseResult::Ok {
-                        value: serde_json::json!({"node": node, "wallet": wallet}),
+                        value: serde_json::json!({
+                            "node": node,
+                            "wallet": wallet,
+                            "mining": self.mining.status(),
+                            "stratum": self.mining.telemetry().snapshot(),
+                        }),
                     },
                     (Err(error), _) => Self::error("status_unavailable", error),
                     (_, Err(error)) => Self::error("status_unavailable", error),

@@ -32,6 +32,6 @@ fn full_table_remains_bounded_and_accepts_new_bans() {
             now,
         );
     }
-    assert_eq!(bans.0.lock().unwrap().len(), MAX_BANS);
+    assert_eq!(bans.0.lock().unwrap().entries.len(), MAX_BANS);
     assert!(bans.contains_at(IpAddr::from([10, 0, 1, 192]), now));
 }

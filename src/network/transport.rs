@@ -1,1064 +1,973 @@
 use super::{
-    budget::Budgets,
-    codec::{Codec, Packet, Request, CONTROL, DEADLINE, ENVELOPE},
-    lock,
-    wire::Message,
+    bans::IpBans,
+    lock, normalize, peers,
+    wire::{self, Message},
+    Serving,
 };
-use crate::{codec::Id, node::Node, Error, Result};
-use libp2p::{
-    core::{upgrade, Transport},
-    futures::StreamExt,
-    noise, ping, pnet, request_response as rpc,
-    swarm::{NetworkBehaviour, SwarmEvent},
-    tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder,
-};
+use crate::{codec::Id, node::Node, storage::Object, Error, Result};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, TryLockError, Weak,
     },
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{tcp::OwnedReadHalf, TcpListener, TcpStream},
+    sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore},
+    time::{sleep, timeout, timeout_at, Instant},
 };
 
-#[derive(NetworkBehaviour)]
-struct Behaviour {
-    admission: super::admission::Gate,
-    control: rpc::Behaviour<Codec>,
-    bulk: rpc::Behaviour<Codec>,
-    ping: ping::Behaviour,
-}
-const MAX_YAMUX_STREAMS: usize = 12;
-fn swarm(
-    pool_id: Id,
-    pool_key: [u8; 32],
-    budgets: Budgets,
-    max_inbound: u32,
-    bans: super::bans::IpBans,
-) -> Result<Swarm<Behaviour>> {
-    let mut prologue = b"G2Pool transport\0".to_vec();
-    prologue.extend(pool_id);
-    let control = StreamProtocol::new("/g2pool/control");
-    let bulk = StreamProtocol::new("/g2pool/objects");
-    Ok(SwarmBuilder::with_new_identity()
-        .with_tokio()
-        .with_other_transport(move |key: &libp2p::identity::Keypair| {
-            let pnet = pnet::PnetConfig::new(pnet::PreSharedKey::new(pool_key));
-            let noise = noise::Config::new(key)?.with_prologue(prologue);
-            let mut mux = yamux::Config::default();
-            mux.set_max_num_streams(MAX_YAMUX_STREAMS);
-            mux.set_max_connection_receive_window(MAX_YAMUX_STREAMS * yamux::DEFAULT_CREDIT);
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                tcp::tokio::Transport::new(tcp::Config::default().nodelay(true))
-                    .and_then(move |socket, _| pnet.handshake(socket))
-                    .upgrade(upgrade::Version::V1Lazy)
-                    .authenticate(noise)
-                    .multiplex(mux)
-                    .timeout(Duration::from_secs(10)),
-            )
-        })
-        .map_err(|_| Error::Invalid("pool transport"))?
-        .with_behaviour(|key| Behaviour {
-            control: rpc::Behaviour::with_codec(
-                Codec {
-                    budgets: budgets.clone(),
-                    bulk: false,
-                    expected: None,
-                },
-                [(control, rpc::ProtocolSupport::Full)],
-                rpc::Config::default()
-                    .with_max_concurrent_streams(8)
-                    .with_request_timeout(Duration::from_secs(5)),
-            ),
-            bulk: rpc::Behaviour::with_codec(
-                Codec {
-                    budgets,
-                    bulk: true,
-                    expected: None,
-                },
-                [(bulk, rpc::ProtocolSupport::Full)],
-                rpc::Config::default()
-                    .with_max_concurrent_streams(2)
-                    .with_request_timeout(DEADLINE),
-            ),
-            ping: ping::Behaviour::new(
-                ping::Config::new()
-                    .with_interval(Duration::from_secs(15))
-                    .with_timeout(Duration::from_secs(10)),
-            ),
-            admission: super::admission::Gate::with_bans(
-                max_inbound.min(crate::network::INBOUND_PEERS as u32) as usize,
-                key.public().to_peer_id(),
-                bans,
-            ),
-        })
-        .map_err(|_| Error::Invalid("swarm behaviour"))?
-        .with_swarm_config(|config| {
-            config
-                .with_max_negotiating_inbound_streams(MAX_YAMUX_STREAMS)
-                .with_per_connection_event_buffer_size(16)
-                .with_idle_connection_timeout(Duration::from_secs(90))
-        })
-        .build())
-}
-fn disconnect(swarm: &mut Swarm<Behaviour>, peer: PeerId) {
-    swarm.behaviour_mut().admission.retire(peer);
-    let _ = swarm.disconnect_peer_id(peer);
-}
-fn multiaddr(addr: SocketAddr) -> Multiaddr {
-    match addr {
-        SocketAddr::V4(a) => format!("/ip4/{}/tcp/{}", a.ip(), a.port()),
-        SocketAddr::V6(a) => format!("/ip6/{}/tcp/{}", a.ip(), a.port()),
-    }
-    .parse()
-    .expect("numeric endpoint")
-}
-fn endpoint(addr: &Multiaddr) -> Option<SocketAddr> {
-    use libp2p::multiaddr::Protocol;
-    let mut iter = addr.iter();
-    let ip = match iter.next()? {
-        Protocol::Ip4(ip) => ip.into(),
-        Protocol::Ip6(ip) => ip.into(),
-        _ => return None,
-    };
-    let Protocol::Tcp(port) = iter.next()? else {
-        return None;
-    };
-    Some(super::normalize(SocketAddr::new(ip, port)))
-}
-enum ConnectionCommand {
-    Disconnect(SocketAddr, libp2p::swarm::ConnectionId),
-    Promote {
-        candidate: (SocketAddr, libp2p::swarm::ConnectionId),
-        previous: Option<(SocketAddr, libp2p::swarm::ConnectionId, Arc<AtomicBool>)>,
-        reply: mpsc::SyncSender<bool>,
-    },
-}
-struct Command {
-    address: SocketAddr,
-    connection: Option<libp2p::swarm::ConnectionId>,
-    request: Request,
-    response: mpsc::SyncSender<Result<Packet>>,
-    expires: Instant,
-}
-#[derive(Clone)]
-pub(crate) struct Handle {
-    send: tokio::sync::mpsc::Sender<Command>,
-    close: tokio::sync::mpsc::Sender<ConnectionCommand>,
-    dialed: Arc<Mutex<BTreeMap<PeerId, SocketAddr>>>,
-    pub(super) inbound: Arc<Mutex<BTreeMap<SocketAddr, libp2p::swarm::ConnectionId>>>,
-    bans: super::bans::IpBans,
-    budgets: Budgets,
-    notices: Arc<Mutex<BTreeMap<SocketAddr, BTreeSet<Id>>>>,
-    pub(crate) connected: Arc<std::sync::atomic::AtomicUsize>,
-}
-impl Handle {
-    pub(super) fn request(
-        &self,
-        address: SocketAddr,
-        connection: Option<libp2p::swarm::ConnectionId>,
-        message: Message,
-        stop: &AtomicBool,
-    ) -> Result<Packet> {
-        if self.bans.contains(address.ip()) {
-            return Err(Error::Capacity("peer IP banned"));
-        }
-        let ceiling = message.response_ceiling()?;
-        let pool = if message.is_bulk() {
-            &self.budgets.receive
-        } else {
-            &self.budgets.control
-        };
-        let ticket = pool
-            .reserve(
-                ceiling
-                    .checked_add(ENVELOPE)
-                    .and_then(|size| size.checked_mul(6))
-                    .ok_or(Error::Capacity("network receive bytes"))?,
-            )
-            .ok_or(Error::Capacity("network receive bytes"))?;
-        let (response, receive) = mpsc::sync_channel(1);
-        let duration = if message.is_bulk() {
-            DEADLINE
-        } else {
-            Duration::from_secs(5)
-        };
-        self.send
-            .try_send(Command {
-                address: super::normalize(address),
-                connection,
-                request: Request { message, ticket },
-                response,
-                expires: Instant::now() + duration,
-            })
-            .map_err(|_| Error::Capacity("network command queue"))?;
-        let expires = Instant::now() + duration;
-        loop {
-            if stop.load(Ordering::Acquire) {
-                return Err(Error::Cancelled);
-            }
-            match receive.recv_timeout(Duration::from_millis(25)) {
-                Ok(result) => return result,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Cancelled),
-                Err(_) if Instant::now() >= expires => {
-                    return Err(io::Error::from(io::ErrorKind::TimedOut).into())
-                }
-                Err(_) => {}
-            }
-        }
-    }
-    pub(super) fn disconnect(&self, address: SocketAddr, connection: libp2p::swarm::ConnectionId) {
-        let _ = self.close.try_send(ConnectionCommand::Disconnect(
-            super::normalize(address),
-            connection,
-        ));
-    }
-    pub(super) fn promote(
-        &self,
-        candidate: (SocketAddr, libp2p::swarm::ConnectionId),
-        previous: Option<(SocketAddr, libp2p::swarm::ConnectionId, Arc<AtomicBool>)>,
-    ) -> bool {
-        let (reply, result) = mpsc::sync_channel(1);
-        if self
-            .close
-            .try_send(ConnectionCommand::Promote {
-                candidate,
-                previous,
-                reply,
-            })
-            .is_err()
-        {
-            return false;
-        }
-        result.recv().unwrap_or(false)
-    }
-    pub(super) fn reached(&self, address: SocketAddr) -> bool {
-        self.dialed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .any(|a| *a == super::normalize(address))
-    }
-    pub(super) fn notices(&self, addr: SocketAddr) -> Vec<Id> {
-        self.notices
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&super::normalize(addr))
-            .unwrap_or_default()
-            .into_iter()
-            .collect()
-    }
-}
-struct Flight {
-    response: Option<mpsc::SyncSender<Result<Packet>>>,
-    peer: PeerId,
-    connection: libp2p::swarm::ConnectionId,
-    expires: Instant,
-}
-struct Completed {
-    peer: PeerId,
-    connection: libp2p::swarm::ConnectionId,
-    channel: rpc::ResponseChannel<Packet>,
-    response: Result<Packet>,
+pub(super) const CONTROL: usize = 8 * 1024;
+pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEADLINE: Duration = Duration::from_secs(40);
+pub(crate) const MAX_BULK_TIMEOUT: Duration = Duration::from_secs(240);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEPALIVE: Duration = Duration::from_secs(15);
+const IDLE: Duration = Duration::from_secs(90);
+const MAGIC: [u8; 4] = *b"G2P1";
+const CONTROL_REQ: u8 = 0;
+const CONTROL_RESP: u8 = 1;
+const BULK_REQ: u8 = 2;
+const BULK_RESP: u8 = 3;
+const PING: u8 = 4;
+const PONG: u8 = 5;
+type NodeId = [u8; 16];
+
+pub(super) fn bulk_timeout(response_ceiling: usize) -> Duration {
+    Duration::from_secs(10 + response_ceiling.div_ceil(16 * 1024) as u64)
+        .clamp(DEADLINE, MAX_BULK_TIMEOUT)
 }
 
-pub(super) fn start(
-    address: SocketAddr,
-    node: Arc<Mutex<Node>>,
-    stop: Arc<AtomicBool>,
-    max_inbound: usize,
-    pool_key: [u8; 32],
-) -> Result<(Handle, thread::JoinHandle<Result<()>>)> {
-    let (pool_id, bans) = {
-        let guard = lock(&node)?;
-        (guard.profile.pool_id, guard.peers.bans.clone())
-    };
-    let kind = super::chain_type(&node)?;
-    let budgets = Budgets::default();
-    let (send, receive) = tokio::sync::mpsc::channel(8);
-    let (close, closing) =
-        tokio::sync::mpsc::channel(super::OUTBOUND_PEERS + super::OUTBOUND_PENDING);
-    let handle = Handle {
-        send,
-        close,
-        bans: bans.clone(),
-        dialed: Arc::new(Mutex::new(BTreeMap::new())),
-        inbound: Arc::new(Mutex::new(BTreeMap::new())),
-        budgets: budgets.clone(),
-        notices: Arc::new(Mutex::new(BTreeMap::new())),
-        connected: lock(&node)?.connected.clone(),
-    };
-    let shared = handle.clone();
-    let startup_stop = stop.clone();
-    let (ready, startup) = mpsc::sync_channel(1);
-    let worker = thread::spawn(move || {
-        grin_core::global::set_local_chain_type(kind);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(2)
-            .build()?;
-        runtime.block_on(async move {
-            let mut swarm = swarm(
-                pool_id,
-                pool_key,
-                budgets,
-                max_inbound.min(crate::network::INBOUND_PEERS) as u32,
-                bans,
-            )?;
-            swarm
-                .listen_on(multiaddr(address))
-                .map_err(|_| Error::Invalid("pool listener"))?;
-            run(&mut swarm, node, stop, shared, (receive, closing), ready).await
-        })
-    });
-    match startup.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(())) => Ok((handle, worker)),
-        Ok(Err(error)) => {
-            startup_stop.store(true, Ordering::Release);
-            Err(error)
-        }
-        Err(_) => {
-            startup_stop.store(true, Ordering::Release);
-            Err(Error::Invalid("pool transport startup"))
-        }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct ConnectionId(pub(crate) u64);
+
+#[derive(Debug)]
+pub(super) struct Packet {
+    message: Message,
+    pub(super) origin: Option<ConnectionId>,
+}
+
+impl Packet {
+    pub(super) fn message(self) -> Message {
+        self.message
     }
 }
-async fn run(
-    swarm: &mut Swarm<Behaviour>,
-    node: Arc<Mutex<Node>>,
-    stop: Arc<AtomicBool>,
-    handle: Handle,
-    channels: (
-        tokio::sync::mpsc::Receiver<Command>,
-        tokio::sync::mpsc::Receiver<ConnectionCommand>,
-    ),
-    ready: mpsc::SyncSender<Result<()>>,
-) -> Result<()> {
-    let (mut commands, mut closing) = channels;
-    let (completed, mut results) = tokio::sync::mpsc::channel(2);
-    let mut state = Manager {
-        connected: BTreeMap::new(),
-        live: BTreeMap::new(),
-        pending: BTreeMap::new(),
-        control: BTreeMap::new(),
-        bulk: BTreeMap::new(),
-        traffic: BTreeMap::new(),
-        last_heads: BTreeSet::new(),
-        last_repair: Instant::now(),
-        completed,
-        replacing: BTreeMap::new(),
-    };
-    let published = lock(&node)?.published.clone();
-    let mut tick = tokio::time::interval(Duration::from_millis(25));
-    while !stop.load(Ordering::Acquire) {
-        tokio::select! {
-            _=tick.tick()=>state.tick(swarm,&handle,&published),
-            Some(close)=closing.recv()=>state.close(swarm,close),
-            Some(command)=commands.recv()=>state.command(swarm,command),
-            Some(done)=results.recv()=>state.complete(swarm,done),
-            event=swarm.select_next_some()=>state.event(swarm,event,&node,&handle,&ready)?,
-        }
+
+fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn greeting(pool_id: &Id, node_id: NodeId) -> [u8; 52] {
+    let mut bytes = [0; 52];
+    bytes[..4].copy_from_slice(&MAGIC);
+    bytes[4..36].copy_from_slice(pool_id);
+    bytes[36..].copy_from_slice(&node_id);
+    bytes
+}
+
+fn valid_greeting(bytes: &[u8; 52], pool_id: &Id, node_id: NodeId) -> bool {
+    bytes[..4] == MAGIC && bytes[4..36] == *pool_id && bytes[36..] != node_id
+}
+
+async fn handshake(socket: &mut TcpStream, pool_id: &Id, node_id: NodeId) -> Result<()> {
+    socket.write_all(&greeting(pool_id, node_id)).await?;
+    let mut peer_hello = [0u8; 52];
+    socket.read_exact(&mut peer_hello).await?;
+    if !valid_greeting(&peer_hello, pool_id, node_id) {
+        return Err(Error::Invalid("handshake failure"));
     }
-    handle.connected.store(0, Ordering::Release);
     Ok(())
 }
-struct Manager {
-    connected: BTreeMap<SocketAddr, PeerId>,
-    live: BTreeMap<PeerId, libp2p::swarm::ConnectionId>,
-    pending: BTreeMap<libp2p::swarm::ConnectionId, Command>,
-    control: BTreeMap<rpc::OutboundRequestId, Flight>,
-    bulk: BTreeMap<rpc::OutboundRequestId, Flight>,
-    traffic: BTreeMap<PeerId, Traffic>,
-    last_heads: BTreeSet<Id>,
-    last_repair: Instant,
-    completed: tokio::sync::mpsc::Sender<Completed>,
-    replacing: BTreeMap<PeerId, libp2p::swarm::ConnectionId>,
+
+async fn dial(address: SocketAddr, pool_id: Id, node_id: NodeId) -> Result<TcpStream> {
+    let mut socket = TcpStream::connect(address).await?;
+    socket.set_nodelay(true)?;
+    timeout(HANDSHAKE_TIMEOUT, handshake(&mut socket, &pool_id, node_id))
+        .await
+        .map_err(|_| Error::PoolRpcTimeout)??;
+    Ok(socket)
 }
-impl Manager {
-    fn tick(
-        &mut self,
-        swarm: &mut Swarm<Behaviour>,
-        handle: &Handle,
-        published: &Arc<std::sync::RwLock<crate::node::Published>>,
-    ) {
-        let now = Instant::now();
-        self.pending.retain(|_, command| {
-            if command.expires <= now {
-                let _ = command
-                    .response
-                    .try_send(Err(io::Error::from(io::ErrorKind::TimedOut).into()));
-                false
-            } else {
-                true
-            }
-        });
-        for flights in [&mut self.control, &mut self.bulk] {
-            flights.retain(|_, flight| {
-                if flight.expires <= now {
-                    if let Some(send) = &flight.response {
-                        let _ = send.try_send(Err(io::Error::from(io::ErrorKind::TimedOut).into()));
-                    }
-                    disconnect(swarm, flight.peer);
-                    false
-                } else {
-                    true
-                }
-            });
+
+#[derive(Default)]
+struct NoticeInbox {
+    tips: Vec<Id>,
+    pushed: Option<PushedShare>,
+    accepted: VecDeque<Instant>,
+}
+
+pub(super) struct PushedShare {
+    pub(super) core: Object,
+    pub(super) finder: Object,
+    pub(super) reward_append: Object,
+}
+
+impl NoticeInbox {
+    fn record(&mut self, tips: Vec<Id>, pushed: Option<PushedShare>, now: Instant) -> bool {
+        const WINDOWS: [(u64, usize); 3] = [(1, 10), (60, 60), (600, 180)];
+        while self.accepted.front().is_some_and(|&at| now - at >= Duration::from_secs(600)) {
+            self.accepted.pop_front();
         }
-        let heads = published.read().map(|snapshot| snapshot.heads.clone());
-        if let Ok(heads) = heads {
-            let heads: BTreeSet<_> = heads.into_iter().collect();
-            let ids: Vec<_> = heads.difference(&self.last_heads).copied().collect();
-            if !ids.is_empty() {
-                for peer in self.connected.values().copied().collect::<BTreeSet<_>>() {
-                    if self.replacing.contains_key(&peer) {
-                        continue;
-                    }
-                    if self.control.values().filter(|f| f.peer == peer).count() >= 4 {
-                        continue;
-                    }
-                    if let Some(ticket) = handle.budgets.control.reserve((CONTROL + ENVELOPE) * 6) {
-                        let id = swarm.behaviour_mut().control.send_request(
-                            &peer,
-                            Request {
-                                message: Message::Notice(ids.clone()),
-                                ticket,
-                            },
-                        );
-                        self.control.insert(
-                            id,
-                            Flight {
-                                response: None,
-                                peer,
-                                connection: self.live[&peer],
-                                expires: now + Duration::from_secs(5),
-                            },
-                        );
-                    }
-                }
-            }
-            self.last_heads = heads;
-        }
-        if self.last_repair.elapsed() >= Duration::from_secs(30) {
-            self.last_heads.clear();
-            self.last_repair = now;
-        }
-    }
-    fn close(&self, swarm: &mut Swarm<Behaviour>, close: ConnectionCommand) {
-        let close_if_current = |address, connection, swarm: &mut Swarm<Behaviour>| {
-            if let Some(peer) = self.connected.get(&address) {
-                if self.live.get(peer) == Some(&connection) {
-                    disconnect(swarm, *peer);
-                }
-            }
-        };
-        match close {
-            ConnectionCommand::Disconnect(address, connection) => {
-                close_if_current(address, connection, swarm)
-            }
-            ConnectionCommand::Promote {
-                candidate: (address, connection),
-                previous,
-                reply,
-            } => {
-                let live = self.connected.get(&address).is_some_and(|peer| {
-                    self.live.get(peer) == Some(&connection)
-                        && swarm.is_connected(peer)
-                        && !self.replacing.contains_key(peer)
-                        && !swarm.behaviour().admission.is_retiring(connection)
-                        && !swarm.behaviour().admission.ip_banned(address.ip())
-                });
-                if live {
-                    if let Some((address, connection, stop)) = previous {
-                        stop.store(true, Ordering::Release);
-                        close_if_current(address, connection, swarm);
-                    }
-                }
-                let _ = reply.try_send(live);
-            }
-        }
-    }
-    fn command(&mut self, swarm: &mut Swarm<Behaviour>, command: Command) {
-        if command.connection.is_some_and(|connection| {
-            self.connected
-                .get(&command.address)
-                .and_then(|peer| self.live.get(peer))
-                != Some(&connection)
+        let count = self.accepted.len();
+        if WINDOWS.iter().any(|&(seconds, limit)| {
+            count >= limit && now - self.accepted[count - limit] < Duration::from_secs(seconds)
         }) {
-            let _ = command.response.try_send(Err(Error::Cancelled));
-            return;
-        }
-        if swarm.behaviour().admission.ip_banned(command.address.ip()) {
-            let _ = command
-                .response
-                .try_send(Err(Error::Capacity("peer IP banned")));
-            return;
-        }
-        if let Some(&peer) = self.connected.get(&command.address) {
-            if self.replacing.contains_key(&peer) {
-                let _ = command
-                    .response
-                    .try_send(Err(Error::Capacity("connection settling")));
-                return;
-            }
-            send(
-                swarm,
-                command,
-                peer,
-                &mut self.control,
-                &mut self.bulk,
-                &self.live,
-            );
-        } else if self.pending.len() >= crate::network::OUTBOUND_PENDING
-            || self
-                .pending
-                .values()
-                .any(|pending| pending.address == command.address)
-        {
-            let _ = command
-                .response
-                .try_send(Err(Error::Capacity("pending pool dials")));
-        } else {
-            let options = libp2p::swarm::dial_opts::DialOpts::unknown_peer_id()
-                .address(multiaddr(command.address))
-                .allocate_new_port()
-                .build();
-            let connection = options.connection_id();
-            match swarm.dial(options) {
-                Ok(()) => {
-                    self.pending.insert(connection, command);
-                }
-                Err(error) => {
-                    let error = match error {
-                        libp2p::swarm::DialError::Denied { .. } => {
-                            Error::Capacity("pool connection slots")
-                        }
-                        other => Error::Io(io::Error::other(format!("pool dial: {other}"))),
-                    };
-                    let _ = command.response.try_send(Err(error));
-                }
-            }
-        }
-    }
-    fn complete(&self, swarm: &mut Swarm<Behaviour>, done: Completed) {
-        if self.live.get(&done.peer) == Some(&done.connection) {
-            match done.response {
-                Ok(response) => {
-                    let _ = swarm
-                        .behaviour_mut()
-                        .bulk
-                        .send_response(done.channel, response);
-                }
-                Err(_error) => {
-                    disconnect(swarm, done.peer);
-                }
-            }
-        }
-    }
-    fn event(
-        &mut self,
-        swarm: &mut Swarm<Behaviour>,
-        event: SwarmEvent<BehaviourEvent>,
-        node: &Arc<Mutex<Node>>,
-        handle: &Handle,
-        ready: &mpsc::SyncSender<Result<()>>,
-    ) -> Result<()> {
-        match event {
-            SwarmEvent::NewListenAddr { .. } => {
-                let _ = ready.try_send(Ok(()));
-            }
-            SwarmEvent::ListenerError { error, .. } => {
-                let _ = ready.try_send(Err(Error::Io(error)));
-                return Err(Error::Invalid("pool listener failed"));
-            }
-
-            SwarmEvent::ConnectionEstablished {
-                peer_id,
-                connection_id,
-                endpoint: point,
-                ..
-            } => {
-                if point.is_dialer()
-                    && self
-                        .pending
-                        .get(&connection_id)
-                        .is_none_or(|command| command.expires <= Instant::now())
-                {
-                    self.pending.remove(&connection_id);
-                    disconnect(swarm, peer_id);
-                    return Ok(());
-                }
-                let remote = endpoint(point.get_remote_address());
-                if let Some(old) = self.live.insert(peer_id, connection_id) {
-                    self.replacing.insert(peer_id, old);
-                    for flights in [&mut self.control, &mut self.bulk] {
-                        flights.retain(|_, flight| {
-                            if flight.peer == peer_id && flight.connection == old {
-                                if let Some(send) = &flight.response {
-                                    let _ =
-                                        send.try_send(Err(Error::Capacity("connection replaced")));
-                                }
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                    }
-                }
-                if let Some(addr) = remote {
-                    if point.is_dialer() {
-                        handle
-                            .dialed
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(peer_id, addr);
-                    }
-                    self.connected.retain(|_, peer| *peer != peer_id);
-                    self.connected.insert(addr, peer_id);
-                    if !point.is_dialer() {
-                        handle
-                            .inbound
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(addr, connection_id);
-                    }
-                    if let Some(command) = self.pending.remove(&connection_id) {
-                        if self.replacing.contains_key(&peer_id) {
-                            self.pending.insert(connection_id, command);
-                        } else {
-                            send(
-                                swarm,
-                                command,
-                                peer_id,
-                                &mut self.control,
-                                &mut self.bulk,
-                                &self.live,
-                            );
-                        }
-                    }
-                }
-                handle.connected.store(self.live.len(), Ordering::Release);
-            }
-            SwarmEvent::ConnectionClosed {
-                peer_id,
-                connection_id,
-                ..
-            } => {
-                handle
-                    .inbound
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|_, id| *id != connection_id);
-                if self.live.get(&peer_id) != Some(&connection_id) {
-                    if self.replacing.get(&peer_id) == Some(&connection_id) {
-                        self.replacing.remove(&peer_id);
-                        if let Some(current) = self.live.get(&peer_id) {
-                            if let Some(command) = self.pending.remove(current) {
-                                send(
-                                    swarm,
-                                    command,
-                                    peer_id,
-                                    &mut self.control,
-                                    &mut self.bulk,
-                                    &self.live,
-                                );
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
-                self.replacing.remove(&peer_id);
-                self.live.remove(&peer_id);
-                handle
-                    .dialed
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&peer_id);
-                self.connected.retain(|_, p| *p != peer_id);
-                self.traffic.remove(&peer_id);
-                handle
-                    .notices
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|a, _| self.connected.contains_key(a));
-                for flights in [&mut self.control, &mut self.bulk] {
-                    flights.retain(|_, f| {
-                        if f.peer == peer_id {
-                            if let Some(send) = &f.response {
-                                let _ = send.try_send(Err(io::Error::from(
-                                    io::ErrorKind::ConnectionAborted,
-                                )
-                                .into()));
-                            }
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                }
-                handle.connected.store(self.live.len(), Ordering::Release);
-            }
-            SwarmEvent::OutgoingConnectionError {
-                connection_id,
-                error,
-                ..
-            } => {
-                if let Some(command) = self.pending.remove(&connection_id) {
-                    let error = match error {
-                        libp2p::swarm::DialError::Denied { .. } => {
-                            Error::Capacity("pool connection slots")
-                        }
-                        other => Error::Io(io::Error::other(format!("pool dial: {other}"))),
-                    };
-                    let _ = command.response.try_send(Err(error));
-                }
-            }
-            SwarmEvent::Behaviour(BehaviourEvent::Control(event)) => handle_rpc(
-                swarm,
-                event,
-                false,
-                &mut self.control,
-                Service {
-                    node,
-                    handle,
-                    connected: &mut self.connected,
-                    completed: &self.completed,
-                    traffic: &mut self.traffic,
-                    live: &self.live,
-                },
-            ),
-            SwarmEvent::Behaviour(BehaviourEvent::Bulk(event)) => handle_rpc(
-                swarm,
-                event,
-                true,
-                &mut self.bulk,
-                Service {
-                    node,
-                    handle,
-                    connected: &mut self.connected,
-                    completed: &self.completed,
-                    traffic: &mut self.traffic,
-                    live: &self.live,
-                },
-            ),
-            SwarmEvent::Behaviour(BehaviourEvent::Ping(ping::Event {
-                peer,
-                connection,
-                result: Err(_),
-                ..
-            })) if self.live.get(&peer) == Some(&connection) => {
-                disconnect(swarm, peer);
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-}
-
-fn send(
-    swarm: &mut Swarm<Behaviour>,
-    command: Command,
-    peer: PeerId,
-    control: &mut BTreeMap<rpc::OutboundRequestId, Flight>,
-    bulk: &mut BTreeMap<rpc::OutboundRequestId, Flight>,
-    live: &BTreeMap<PeerId, libp2p::swarm::ConnectionId>,
-) {
-    let is_bulk = command.request.message.is_bulk();
-    let flights = if is_bulk { bulk } else { control };
-    if flights.values().filter(|f| f.peer == peer).count() >= if is_bulk { 2 } else { 4 } {
-        let _ = command
-            .response
-            .try_send(Err(Error::Capacity("peer requests")));
-        return;
-    }
-    let rpc = if is_bulk {
-        &mut swarm.behaviour_mut().bulk
-    } else {
-        &mut swarm.behaviour_mut().control
-    };
-    let id = rpc.send_request(&peer, command.request);
-    flights.insert(
-        id,
-        Flight {
-            response: Some(command.response),
-            peer,
-            connection: live[&peer],
-            expires: command.expires,
-        },
-    );
-}
-struct Traffic {
-    start: Instant,
-    control: usize,
-    bulk: usize,
-}
-impl Traffic {
-    fn new() -> Self {
-        Self {
-            start: Instant::now(),
-            control: 0,
-            bulk: 0,
-        }
-    }
-    fn allow(&mut self, bulk: bool) -> bool {
-        if self.start.elapsed() >= Duration::from_secs(1) {
-            *self = Self::new();
-        }
-        let (count, limit) = if bulk {
-            (&mut self.bulk, 16)
-        } else {
-            (&mut self.control, 64)
-        };
-        if *count >= limit {
             return false;
         }
-        *count += 1;
+        self.accepted.push_back(now);
+        if tips.is_empty() {
+            return false;
+        }
+        self.tips = tips;
+        self.pushed = pushed;
         true
     }
 }
-struct Service<'a> {
-    node: &'a Arc<Mutex<Node>>,
-    handle: &'a Handle,
-    connected: &'a mut BTreeMap<SocketAddr, PeerId>,
-    completed: &'a tokio::sync::mpsc::Sender<Completed>,
-    traffic: &'a mut BTreeMap<PeerId, Traffic>,
-    live: &'a BTreeMap<PeerId, libp2p::swarm::ConnectionId>,
+
+struct Frame {
+    kind: u8,
+    id: u32,
+    message: Option<Message>,
+    deadline: Option<Instant>,
+    // Keep bulk slots reserved until the reply is written or dropped.
+    _slots: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
 }
 
-fn handle_rpc(
-    swarm: &mut Swarm<Behaviour>,
-    event: rpc::Event<Request, Packet>,
-    bulk: bool,
-    flights: &mut BTreeMap<rpc::OutboundRequestId, Flight>,
-    service: Service<'_>,
-) {
-    let Service {
-        node,
-        handle,
-        connected,
-        completed,
-        traffic,
-        live,
-    } = service;
-    match event {
-        rpc::Event::Message {
-            peer,
-            connection_id,
-            message,
-        } if live.get(&peer) == Some(&connection_id) => match message {
-            rpc::Message::Response {
-                request_id,
-                mut response,
-            } => {
-                response.origin = Some(connection_id);
-                if let Some(flight) = flights.remove(&request_id) {
-                    if flight.peer == peer && flight.connection == connection_id {
-                        if let Some(send) = flight.response {
-                            if send.try_send(Ok(response)).is_err() {
-                                disconnect(swarm, peer);
-                            }
-                        }
-                    }
-                }
-            }
-            rpc::Message::Request {
-                request, channel, ..
-            } => {
-                if !traffic.entry(peer).or_insert_with(Traffic::new).allow(bulk) {
-                    let response = Packet::new(Message::Busy, request.ticket);
-                    let rpc = if bulk {
-                        &mut swarm.behaviour_mut().bulk
-                    } else {
-                        &mut swarm.behaviour_mut().control
-                    };
-                    let _ = rpc.send_response(channel, response);
-                    return;
-                }
-                if bulk {
-                    let prepared: Result<_> = (|| {
-                        let guard = node
-                            .try_lock()
-                            .map_err(|_| Error::Capacity("pool writer busy"))?;
-                        let serving = guard
-                            .serve_work
-                            .acquire()
-                            .ok_or(Error::Capacity("peer serving slots"))?;
-                        let work = guard
-                            .peer_work
-                            .acquire()
-                            .ok_or(Error::Capacity("peer native work slots"))?;
-                        let ticket = handle
-                            .budgets
-                            .serve
-                            .reserve(
-                                request
-                                    .message
-                                    .response_ceiling()?
-                                    .checked_add(ENVELOPE)
-                                    .and_then(|size| size.checked_mul(6))
-                                    .ok_or(Error::Capacity("network serve bytes"))?,
-                            )
-                            .ok_or(Error::Capacity("network serve bytes"))?;
-                        Ok((
-                            guard.store.read_source()?,
-                            work,
-                            serving,
-                            ticket,
-                            guard.profile.network,
-                        ))
-                    })();
-                    match prepared {
-                        Ok((source, work, serving, ticket, kind)) => {
-                            let completed = completed.clone();
-                            tokio::task::spawn_blocking(move || {
-                                grin_core::global::set_local_chain_type(kind);
-                                let _work = work;
-                                let _serving = serving;
-                                let response = match request.message {
-                                    Message::Get(keys) => super::serve_objects(source, keys)
-                                        .map(|message| Packet::new(message, ticket)),
-                                    _ => Err(Error::Invalid("bulk request")),
-                                };
-                                let _ = completed.blocking_send(Completed {
-                                    peer,
-                                    connection: connection_id,
-                                    channel,
-                                    response,
-                                });
-                            });
-                        }
-                        Err(Error::Capacity(_)) => {
-                            if let Some(ticket) = handle.budgets.control.reserve(1 + ENVELOPE) {
-                                let response = Packet::new(Message::Busy, ticket);
-                                let _ = swarm.behaviour_mut().bulk.send_response(channel, response);
-                            }
-                        }
-                        Err(_error) => {
-                            disconnect(swarm, peer);
-                        }
-                    }
-                } else {
-                    let reply = (|| {
-                        let mut node = node
-                            .try_lock()
-                            .map_err(|_| Error::Capacity("pool writer busy"))?;
-                        Ok(match request.message {
-                            Message::Heads => Message::Tips(
-                                node.published
-                                    .read()
-                                    .map_err(|_| Error::Invalid("publication snapshot poisoned"))?
-                                    .heads
-                                    .clone(),
-                            ),
-                            Message::Peers => {
-                                let mut addresses = node.peers.addresses();
-                                addresses.retain(|address| connected.get(address) != Some(&peer));
-                                Message::Addresses(addresses)
-                            }
-                            Message::Announce(port) => {
-                                if port != 0 {
-                                    if let Some(addr) = connected
-                                        .iter()
-                                        .find(|(_, p)| **p == peer)
-                                        .map(|(addr, _)| *addr)
-                                    {
-                                        let address = SocketAddr::new(addr.ip(), port);
-                                        node.peers.learn_from(address, addr);
-                                    }
-                                }
-                                Message::Addresses(vec![])
-                            }
-                            Message::Notice(ids) => {
-                                let mut notices =
-                                    handle.notices.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some((addr, _)) = connected.iter().find(|(_, p)| **p == peer)
-                                {
-                                    let entries = notices.entry(*addr).or_default();
-                                    for id in ids {
-                                        if entries.len() < 64 {
-                                            entries.insert(id);
-                                        }
-                                    }
-                                }
-                                Message::Ack
-                            }
-                            _ => return Err(Error::Invalid("control request")),
-                        })
-                    })();
-                    match reply {
-                        Ok(message) => {
-                            let response = Packet::new(message, request.ticket);
-                            let _ = swarm
-                                .behaviour_mut()
-                                .control
-                                .send_response(channel, response);
-                        }
-                        Err(Error::Capacity(_)) => {
-                            let response = Packet::new(Message::Busy, request.ticket);
-                            let _ = swarm
-                                .behaviour_mut()
-                                .control
-                                .send_response(channel, response);
-                        }
-                        Err(_error) => {
-                            disconnect(swarm, peer);
-                        }
-                    }
-                }
-            }
-        },
-        rpc::Event::OutboundFailure {
-            peer,
-            request_id,
-            error,
-            connection_id,
-        } if live.get(&peer) == Some(&connection_id) => {
-            if matches!(&error, rpc::OutboundFailure::Io(error) if super::codec::is_remote_protocol_error(error))
-            {
-                swarm
-                    .behaviour_mut()
-                    .admission
-                    .ban_connection(connection_id);
-            }
-            if let Some(flight) = flights.remove(&request_id) {
-                if let Some(send) = flight.response {
-                    let _ = send.try_send(Err(Error::Io(io::Error::other(format!(
-                        "pool RPC: {error}"
-                    )))));
-                }
-            }
-            if flights
-                .values()
-                .any(|flight| flight.peer == peer && flight.connection == connection_id)
-                || swarm.is_connected(&peer)
-            {
-                disconnect(swarm, peer);
-            }
-        }
-        rpc::Event::InboundFailure {
-            peer,
-            error: rpc::InboundFailure::Io(error),
-            connection_id,
-            ..
-        } if live.get(&peer) == Some(&connection_id)
-            && (super::codec::is_remote_protocol_error(&error)
-                || super::codec::is_incompatible_version(&error)) =>
-        {
-            if super::codec::is_remote_protocol_error(&error) {
-                swarm
-                    .behaviour_mut()
-                    .admission
-                    .ban_connection(connection_id);
-            }
-            disconnect(swarm, peer);
-        }
-        _ => {}
+impl Frame {
+    fn new(kind: u8, id: u32, message: impl Into<Option<Message>>) -> Self {
+        Self { kind, id, message: message.into(), deadline: None, _slots: None }
     }
+}
+
+struct Flight {
+    request: Message,
+    ceiling: usize,
+    reply: oneshot::Sender<Result<Packet>>,
+}
+
+struct Connection {
+    id: ConnectionId,
+    address: SocketAddr,
+    inbound: bool,
+    control: mpsc::Sender<Frame>,
+    bulk: mpsc::Sender<Frame>,
+    serving: Arc<Semaphore>,
+    pending: Mutex<BTreeMap<u32, Flight>>,
+    next_request: AtomicU32,
+    closed: AtomicBool,
+    close: Notify,
+    inbox: Mutex<NoticeInbox>,
+    notice: Arc<Notify>,
+}
+
+struct Pending<'a>(&'a Connection, u32);
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        guard(&self.0.pending).remove(&self.1);
+    }
+}
+
+impl Connection {
+    async fn request(&self, message: Message) -> Result<Packet> {
+        let ceiling = message.response_ceiling()?;
+        if message.request_size()? > CONTROL {
+            return Err(Error::Capacity("pool request frame"));
+        }
+        let bulk = message.is_bulk();
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let (reply, receive) = oneshot::channel();
+        {
+            let mut pending = guard(&self.pending);
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            if pending.contains_key(&id)
+                || pending.values().filter(|f| f.request.is_bulk() == bulk).count()
+                    >= if bulk { 2 } else { 16 }
+            {
+                return Err(Error::Capacity("peer requests"));
+            }
+            pending.insert(id, Flight { request: message.clone(), ceiling, reply });
+        }
+        let _pending = Pending(self, id);
+        let duration = if bulk { bulk_timeout(ceiling) } else { CONTROL_TIMEOUT };
+        let deadline = Instant::now() + duration;
+        let mut frame = Frame::new(if bulk { BULK_REQ } else { CONTROL_REQ }, id, message);
+        frame.deadline = Some(deadline);
+        timeout_at(deadline, async {
+            self.control.send(frame).await.map_err(|_| Error::Cancelled)?;
+            receive.await.map_err(|_| Error::Cancelled)?
+        })
+        .await
+        .map_err(|_| Error::PoolRpcTimeout)?
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        guard(&self.pending).clear();
+        self.notice.notify_waiters();
+        self.close.notify_one();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Handle {
+    runtime: tokio::runtime::Handle,
+    server: Arc<Server>,
+    connections: Arc<Mutex<BTreeMap<ConnectionId, Arc<Connection>>>>,
+    pub(super) inbound: Arc<Mutex<BTreeMap<SocketAddr, ConnectionId>>>,
+    outbound_slots: Arc<Semaphore>,
+    pub(crate) connected: Arc<AtomicUsize>,
+}
+
+impl Handle {
+    fn connection(
+        &self,
+        address: SocketAddr,
+        pinned: Option<ConnectionId>,
+    ) -> Option<Arc<Connection>> {
+        let connections = guard(&self.connections);
+        match pinned {
+            Some(id) => connections.get(&id).filter(|peer| peer.address == address),
+            None => connections.values().find(|peer| !peer.inbound && peer.address == address),
+        }
+        .filter(|peer| !peer.closed.load(Ordering::Acquire))
+        .cloned()
+    }
+
+    pub(super) fn dialed_generation(&self, address: SocketAddr) -> Option<ConnectionId> {
+        self.connection(normalize(address), None).map(|peer| peer.id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn listen_port(&self) -> u16 {
+        self.server.listen_port
+    }
+
+    pub(super) fn inbound_generation(&self, address: SocketAddr) -> Option<ConnectionId> {
+        guard(&self.inbound).get(&normalize(address)).copied()
+    }
+
+    pub(super) fn has_connection(&self, address: SocketAddr, id: ConnectionId) -> bool {
+        self.connection(normalize(address), Some(id)).is_some()
+    }
+
+    pub(super) fn disconnect(&self, address: SocketAddr, id: ConnectionId) {
+        let mut connections = guard(&self.connections);
+        if connections.get(&id).is_some_and(|peer| peer.address == normalize(address)) {
+            self.remove_locked(&mut connections, id);
+        }
+    }
+
+    pub(super) async fn promote(
+        &self,
+        candidate: (SocketAddr, ConnectionId),
+        previous: Option<(SocketAddr, ConnectionId, Arc<AtomicBool>)>,
+    ) -> bool {
+        let mut connections = guard(&self.connections);
+        let (address, id) = candidate;
+        if !connections.get(&id).is_some_and(|peer| {
+            !peer.inbound
+                && peer.address == normalize(address)
+                && !peer.closed.load(Ordering::Acquire)
+        }) || self.server.bans.contains(address.ip())
+        {
+            return false;
+        }
+        if let Some((address, id, stop)) = previous {
+            if let Some(peer) =
+                connections.get(&id).filter(|peer| peer.address == normalize(address))
+            {
+                let pending = guard(&peer.pending);
+                if pending.values().any(|flight| flight.request.is_bulk()) {
+                    return false;
+                }
+                peer.closed.store(true, Ordering::Release);
+                drop(pending);
+                self.remove_locked(&mut connections, id);
+            }
+            stop.store(true, Ordering::Release);
+            self.wake_stopped();
+        }
+        true
+    }
+
+    fn remove_locked(
+        &self,
+        connections: &mut BTreeMap<ConnectionId, Arc<Connection>>,
+        id: ConnectionId,
+    ) {
+        if let Some(peer) = connections.remove(&id) {
+            peer.close();
+            if peer.inbound {
+                guard(&self.inbound).remove(&peer.address);
+            }
+            self.connected.fetch_sub(1, Ordering::Release);
+            log::debug!(
+                "{} peer {} disconnected",
+                if peer.inbound { "inbound" } else { "outbound" },
+                peer.address,
+            );
+        }
+    }
+
+    pub(super) fn notices(&self, id: Option<ConnectionId>) -> (Vec<Id>, Option<PushedShare>) {
+        let connections = guard(&self.connections);
+        id.and_then(|id| connections.get(&id)).map_or_else(Default::default, |peer| {
+            let mut inbox = guard(&peer.inbox);
+            (std::mem::take(&mut inbox.tips), inbox.pushed.take())
+        })
+    }
+
+    pub(super) fn wake_stopped(&self) {
+        self.server.shutdown.notify_waiters();
+    }
+
+    pub(super) fn is_stopped(&self) -> bool {
+        self.server.stop.load(Ordering::Acquire)
+    }
+
+    async fn stopped(&self, stop: &AtomicBool) {
+        loop {
+            let shutdown = self.server.shutdown.notified();
+            tokio::pin!(shutdown);
+            shutdown.as_mut().enable();
+            if self.server.stop.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+                return;
+            }
+            shutdown.await;
+        }
+    }
+
+    pub(super) async fn wait_for_notice_async(
+        &self,
+        id: Option<ConnectionId>,
+        stop: &AtomicBool,
+        duration: Duration,
+    ) -> bool {
+        let peer = id.and_then(|id| guard(&self.connections).get(&id).cloned());
+        let wait = async {
+            let Some(peer) = peer else {
+                return std::future::pending().await;
+            };
+            loop {
+                let arrival = peer.notice.notified();
+                tokio::pin!(arrival);
+                arrival.as_mut().enable();
+                if peer.closed.load(Ordering::Acquire) {
+                    return false;
+                }
+                if !guard(&peer.inbox).tips.is_empty() {
+                    return true;
+                }
+                arrival.await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = self.stopped(stop) => false,
+            result = timeout(duration, wait) => !duration.is_zero() && result.unwrap_or(false),
+        }
+    }
+
+    pub(super) async fn request_async(
+        &self,
+        address: SocketAddr,
+        pinned: Option<ConnectionId>,
+        message: Message,
+        lifetime: &Arc<()>,
+        stop: &AtomicBool,
+    ) -> Result<Packet> {
+        let address = normalize(address);
+        if self.server.bans.contains(address.ip()) {
+            return Err(Error::Capacity("peer IP banned"));
+        }
+        tokio::select! {
+            biased;
+            _ = self.stopped(stop) => Err(Error::Cancelled),
+            result = async {
+                let peer = match self.connection(address, pinned) {
+                    Some(peer) => peer,
+                    None if pinned.is_none() => self.dial_on_demand(address, Arc::downgrade(lifetime)).await?,
+                    None => return Err(Error::Cancelled),
+                };
+                peer.request(message).await
+            } => result,
+        }
+    }
+
+    async fn dial_on_demand(
+        &self,
+        address: SocketAddr,
+        owner: Weak<()>,
+    ) -> Result<Arc<Connection>> {
+        let (mut reply, receive) = oneshot::channel();
+        let handle = self.clone();
+        // The socket belongs to the transport runtime even when the caller's
+        // RPC runtime is short-lived.
+        self.runtime.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = reply.closed() => return,
+                result = timeout(DIAL_TIMEOUT, handle.connect(address, owner)) => result,
+            };
+            let _ = reply.send(result.map_err(|_| Error::PoolRpcTimeout).and_then(|result| result));
+        });
+        receive.await.map_err(|_| Error::Cancelled)?
+    }
+
+    async fn connect(&self, address: SocketAddr, owner: Weak<()>) -> Result<Arc<Connection>> {
+        let gate = {
+            let mut dialing = guard(&self.server.dialing);
+            dialing.retain(|_, entry| entry.strong_count() > 0);
+            dialing.entry(address).or_default().upgrade().unwrap_or_else(|| {
+                let gate = Arc::new(tokio::sync::Mutex::new(()));
+                dialing.insert(address, Arc::downgrade(&gate));
+                gate
+            })
+        };
+        let _dial = gate.lock().await;
+        if let Some(peer) = self.connection(address, None) {
+            return Ok(peer);
+        }
+        let slot = self
+            .outbound_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Capacity("outbound pool connections"))?;
+        let socket = dial(address, self.server.pool_id, self.server.node_id).await?;
+        if owner.strong_count() == 0 {
+            return Err(Error::Cancelled);
+        }
+        Ok(self.attach(socket, address, false, slot))
+    }
+
+    #[cfg(test)]
+    pub(super) fn request(
+        &self,
+        address: SocketAddr,
+        pinned: Option<ConnectionId>,
+        message: Message,
+        lifetime: &Arc<()>,
+        stop: &AtomicBool,
+    ) -> Result<Packet> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(self.request_async(address, pinned, message, lifetime, stop))
+    }
+}
+
+type DialGate = Weak<tokio::sync::Mutex<()>>;
+
+struct Server {
+    pool_id: Id,
+    node_id: NodeId,
+    peers: peers::SharedBook,
+    bans: IpBans,
+    listen_port: u16,
+    data: Serving,
+    heads_wake: Arc<Notify>,
+    stop: Arc<AtomicBool>,
+    shutdown: Notify,
+    chain_type: grin_core::global::ChainTypes,
+    serving: Arc<Semaphore>,
+    dialing: Mutex<BTreeMap<SocketAddr, DialGate>>,
+}
+
+#[cfg(test)]
+pub(super) fn start(
+    addresses: &[SocketAddr],
+    node: Arc<Mutex<Node>>,
+    stop: Arc<AtomicBool>,
+    max_inbound: usize,
+) -> Result<(Handle, std::thread::JoinHandle<Result<()>>)> {
+    let kind = super::chain_type(&node)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(4)
+        .build()?;
+    let (handle, workers) = start_on(runtime.handle(), addresses, node, stop, max_inbound)?;
+    let worker = std::thread::spawn(move || {
+        grin_core::global::set_local_chain_type(kind);
+        runtime.block_on(async {
+            for worker in workers {
+                worker.await.map_err(|_| Error::Invalid("pool listener panicked"))?;
+            }
+            Ok(())
+        })
+    });
+    Ok((handle, worker))
+}
+
+pub(super) fn start_on(
+    runtime: &tokio::runtime::Handle,
+    addresses: &[SocketAddr],
+    node: Arc<Mutex<Node>>,
+    stop: Arc<AtomicBool>,
+    max_inbound: usize,
+) -> Result<(Handle, Vec<tokio::task::JoinHandle<()>>)> {
+    if addresses.is_empty() {
+        return Err(Error::Invalid("pool listener address is required"));
+    }
+    let listeners = addresses.iter().copied().map(bind).collect::<io::Result<Vec<_>>>()?;
+    let listen_port = listeners[0].local_addr()?.port();
+    let listeners = {
+        let _runtime = runtime.enter();
+        listeners.into_iter().map(TcpListener::from_std).collect::<io::Result<Vec<_>>>()?
+    };
+    // Tests host several independent nodes in one process.
+    #[cfg(not(test))]
+    static NODE_ID: std::sync::LazyLock<NodeId> = std::sync::LazyLock::new(rand::random);
+    #[cfg(test)]
+    let node_id = rand::random();
+    #[cfg(not(test))]
+    let node_id = *NODE_ID;
+
+    let node = lock(&node)?;
+    let server = Arc::new(Server {
+        pool_id: node.profile.pool_id,
+        node_id,
+        peers: node.peers.clone(),
+        bans: node.peers.read().unwrap_or_else(|e| e.into_inner()).bans.clone(),
+        listen_port,
+        data: Serving::new(&node),
+        heads_wake: node.heads_wake.clone(),
+        stop,
+        shutdown: Notify::new(),
+        chain_type: node.profile.network,
+        serving: Arc::new(Semaphore::new(4)),
+        dialing: Mutex::default(),
+    });
+    let handle = Handle {
+        runtime: runtime.clone(),
+        server,
+        connections: Arc::default(),
+        inbound: Arc::default(),
+        connected: node.connected.clone(),
+        outbound_slots: Arc::new(Semaphore::new(super::OUTBOUND_PEERS + super::OUTBOUND_PENDING)),
+    };
+    drop(node);
+    let server = handle.server.clone();
+    runtime.spawn(async move {
+        let mut syncing = server.data.native_sync.is_syncing();
+        // Grin's sync state has no notification API. Recheck it here so a
+        // published head can be sent when the listener becomes ready again.
+        while !server.stop.load(Ordering::Acquire) {
+            sleep(Duration::from_millis(25)).await;
+            let was_syncing = std::mem::replace(&mut syncing, server.data.native_sync.is_syncing());
+            if was_syncing && !syncing {
+                server.heads_wake.notify_waiters();
+            }
+        }
+        server.shutdown.notify_waiters();
+    });
+    let admitted = Arc::new(Mutex::new(BTreeSet::new()));
+    let cap = max_inbound.min(super::INBOUND_PEERS);
+    let workers = listeners
+        .into_iter()
+        .map(|listener| {
+            runtime.spawn(handle.clone().accept(listener, admitted.clone(), cap))
+        })
+        .collect();
+    Ok((handle, workers))
+}
+
+fn bind(address: SocketAddr) -> io::Result<std::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP))?;
+    if address.is_ipv6() {
+        // A separate IPv4 listener may share this port.
+        socket.set_only_v6(true)?;
+    }
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(128)?;
+    Ok(socket.into())
+}
+
+struct Admission(Arc<Mutex<BTreeSet<SocketAddr>>>, SocketAddr);
+impl Drop for Admission {
+    fn drop(&mut self) {
+        guard(&self.0).remove(&self.1);
+    }
+}
+
+struct Registration(Handle, Arc<Connection>);
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.0.remove_locked(&mut guard(&self.0.connections), self.1.id);
+    }
+}
+
+impl Handle {
+    async fn accept(
+        self,
+        listener: TcpListener,
+        admitted: Arc<Mutex<BTreeSet<SocketAddr>>>,
+        cap: usize,
+    ) {
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = self.stopped(&self.server.stop) => break,
+                result = listener.accept() => result,
+            };
+            let Ok((mut socket, address)) = accepted else {
+                sleep(Duration::from_millis(25)).await;
+                continue;
+            };
+            let address = normalize(address);
+            let ip = address.ip();
+            if self.server.bans.contains(ip) || socket.set_nodelay(true).is_err() {
+                continue;
+            }
+            {
+                let mut active = guard(&admitted);
+                if active.len() >= cap
+                    || (!ip.is_loopback()
+                        && (active.iter().filter(|addr| addr.ip() == ip).count() >= 2
+                            || active
+                                .iter()
+                                .filter(|&&addr| peers::route(addr) == peers::route(address))
+                                .count()
+                                >= 4))
+                {
+                    continue;
+                }
+                if !active.insert(address) {
+                    continue;
+                }
+            }
+            let slot = Admission(admitted.clone(), address);
+            let handle = self.clone();
+            tokio::spawn(async move {
+                let result = timeout(
+                    HANDSHAKE_TIMEOUT,
+                    handshake(&mut socket, &handle.server.pool_id, handle.server.node_id),
+                )
+                .await;
+                if !matches!(result, Ok(Ok(()))) {
+                    handle.server.bans.record_protocol_violation(ip, "handshake failure");
+                } else if !handle.server.bans.contains(ip) {
+                    handle.attach(socket, address, true, slot);
+                }
+            });
+        }
+    }
+
+    fn attach(
+        &self,
+        socket: TcpStream,
+        address: SocketAddr,
+        inbound: bool,
+        slot: impl Send + 'static,
+    ) -> Arc<Connection> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = ConnectionId(NEXT.fetch_add(1, Ordering::Relaxed));
+        let (control, control_rx) = mpsc::channel(16);
+        let (bulk, bulk_rx) = mpsc::channel(4);
+        let peer = Arc::new(Connection {
+            id,
+            address,
+            inbound,
+            control,
+            bulk,
+            serving: Arc::new(Semaphore::new(2)),
+            pending: Mutex::default(),
+            next_request: AtomicU32::default(),
+            closed: AtomicBool::default(),
+            close: Notify::new(),
+            inbox: Mutex::default(),
+            notice: Arc::default(),
+        });
+        {
+            let mut connections = guard(&self.connections);
+            connections.insert(id, peer.clone());
+            if inbound {
+                guard(&self.inbound).insert(address, id);
+            }
+            self.connected.fetch_add(1, Ordering::Release);
+            log::debug!(
+                "{} peer {address} connected",
+                if inbound { "inbound" } else { "outbound" },
+            );
+        }
+        let registration = Registration(self.clone(), peer.clone());
+        self.runtime.spawn(async move {
+            let (handle, peer) = (&registration.0, &registration.1);
+            let (read, mut write) = socket.into_split();
+            tokio::select! {
+                biased;
+                _ = peer.close.notified() => {},
+                _ = writer(&mut write, control_rx, bulk_rx) => {},
+                result = handle.reader(peer, read) => {
+                    if let Err(Error::Invalid(reason)) = result {
+                        handle.server.bans.record_protocol_violation(address.ip(), reason);
+                    }
+                },
+                _ = handle.gossip(peer) => {},
+                _ = handle.broadcast(peer) => {},
+                _ = keepalive(peer) => {},
+            }
+            drop(registration);
+            drop(slot);
+        });
+        peer
+    }
+
+    async fn reader(&self, peer: &Connection, mut read: OwnedReadHalf) -> Result<()> {
+        loop {
+            let mut header = [0; 9];
+            timeout(IDLE, read.read_exact(&mut header))
+                .await
+                .map_err(|_| Error::PoolRpcTimeout)??;
+            let len = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+            let id = u32::from_be_bytes(header[4..8].try_into().unwrap());
+            let kind = header[8];
+            match kind {
+                PING | PONG if len == 0 => {
+                    if kind == PING {
+                        queue(&peer.control, Frame::new(PONG, id, None))?;
+                    }
+                    continue;
+                }
+                BULK_RESP if len > 0 && len <= wire::FRAME => {}
+                CONTROL_REQ | CONTROL_RESP | BULK_REQ if len > 0 && len <= CONTROL => {}
+                _ => return Err(Error::Invalid("pool frame header")),
+            }
+            if matches!(kind, BULK_RESP | CONTROL_RESP)
+                && guard(&peer.pending).get(&id).is_some_and(|flight| {
+                    (kind == BULK_RESP) != flight.request.is_bulk() || len > flight.ceiling
+                })
+            {
+                return Err(Error::Invalid("pool response lane or length"));
+            }
+            let mut payload = vec![0; len];
+            timeout(
+                if kind == BULK_RESP { bulk_timeout(len) } else { CONTROL_TIMEOUT },
+                read.read_exact(&mut payload),
+            )
+            .await
+            .map_err(|_| Error::PoolRpcTimeout)??;
+            let message =
+                Message::decode(&payload).map_err(|_| Error::Invalid("pool message decode"))?;
+            match kind {
+                BULK_RESP | CONTROL_RESP => {
+                    if let Some(flight) = guard(&peer.pending).remove(&id) {
+                        if !flight.request.accepts_tag(payload[0])
+                            || message.validate_reply(&flight.request).is_err()
+                        {
+                            let _ = flight.reply.send(Err(Error::Invalid("pool response")));
+                            return Err(Error::Invalid("pool response"));
+                        }
+                        let _ = flight.reply.send(Ok(Packet { message, origin: Some(peer.id) }));
+                    }
+                }
+                BULK_REQ if message.is_bulk() && message.response_ceiling().is_ok() => {
+                    self.serve(peer, id, message)?
+                }
+                CONTROL_REQ if !message.is_bulk() => {
+                    let reply = self.control_reply(peer, message)?;
+                    queue(&peer.control, Frame::new(CONTROL_RESP, id, reply))?;
+                }
+                _ => return Err(Error::Invalid("pool request lane")),
+            }
+        }
+    }
+
+    fn control_reply(&self, peer: &Connection, message: Message) -> Result<Message> {
+        let (tips, pushed) = match message {
+            Message::Notice(tips) => (tips, None),
+            Message::SharePush { tips, core, finder, reward_append } => {
+                (tips, Some(PushedShare { core, finder, reward_append }))
+            }
+            Message::Heads => {
+                return Ok(self.server.data.heads().map_or(Message::Busy, Message::Tips));
+            }
+            Message::Peers(port) => return Ok(self.peer_addresses(peer, port)),
+            _ => return Err(Error::Invalid("pool control request")),
+        };
+        if guard(&peer.inbox).record(tips, pushed, Instant::now()) {
+            peer.notice.notify_one();
+        }
+        Ok(Message::Ack)
+    }
+
+    fn peer_addresses(&self, peer: &Connection, port: u16) -> Message {
+        let mut addresses = if peer.inbound && port != 0 {
+            let mut book = match self.server.peers.try_write() {
+                Ok(book) => book,
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(TryLockError::WouldBlock) => return Message::Busy,
+            };
+            book.learn_from(SocketAddr::new(peer.address.ip(), port), peer.address);
+            book.addresses()
+        } else {
+            let book = match self.server.peers.try_read() {
+                Ok(book) => book,
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(TryLockError::WouldBlock) => return Message::Busy,
+            };
+            book.addresses()
+        };
+        addresses.retain(|address| *address != peer.address);
+        Message::Addresses(addresses)
+    }
+
+    fn serve(&self, peer: &Connection, id: u32, message: Message) -> Result<()> {
+        let slots = (
+            peer.serving.clone().try_acquire_owned(),
+            self.server.serving.clone().try_acquire_owned(),
+        );
+        let (Ok(local), Ok(global)) = slots else {
+            return queue(&peer.control, Frame::new(BULK_RESP, id, Message::Busy));
+        };
+        let server = self.server.clone();
+        let bulk = peer.bulk.clone();
+        let control = peer.control.clone();
+        tokio::task::spawn_blocking(move || {
+            grin_core::global::set_local_chain_type(server.chain_type);
+            if bulk.is_closed() {
+                return;
+            }
+            let message = server.data.serve_bulk(message).unwrap_or_else(|error| {
+                if !matches!(
+                    error,
+                    Error::Capacity(_)
+                        | Error::View
+                        | Error::NativeUnavailable(_)
+                        | Error::EvaluationTime
+                ) {
+                    log::warn!("object serving failed locally: {error}");
+                }
+                Message::Busy
+            });
+            let mut frame = Frame::new(BULK_RESP, id, message);
+            frame._slots = Some((local, global));
+            let _ = if matches!(frame.message, Some(Message::Busy)) { &control } else { &bulk }
+                .blocking_send(frame);
+        });
+        Ok(())
+    }
+
+    async fn gossip(&self, peer: &Connection) {
+        loop {
+            let reply = peer.request(Message::Peers(self.server.listen_port)).await;
+            let book = match self.server.peers.try_write() {
+                Ok(book) => Some(book),
+                Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            let delay = match (reply.map(Packet::message), book) {
+                (Ok(Message::Addresses(addresses)), Some(mut book)) => {
+                    for address in addresses {
+                        book.learn_from(address, peer.address);
+                    }
+                    super::peer_interval()
+                }
+                _ => Duration::from_millis(rand::random_range(2_000..=4_000)),
+            };
+            sleep(delay).await;
+        }
+    }
+
+    async fn broadcast(&self, peer: &Connection) {
+        let mut previous = Vec::new();
+        loop {
+            let published = self.server.heads_wake.notified();
+            tokio::pin!(published);
+            published.as_mut().enable();
+            let Some((heads, message)) = self.server.data.notification(&previous) else {
+                published.await;
+                continue;
+            };
+            if let Some(message) = message {
+                match peer.request(message).await {
+                    Ok(_) => {}
+                    Err(Error::Capacity(_) | Error::PoolRpcTimeout) => {
+                        sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+            }
+            previous = heads;
+        }
+    }
+}
+
+fn queue(queue: &mpsc::Sender<Frame>, frame: Frame) -> Result<()> {
+    queue.try_send(frame).map_err(|_| Error::Capacity("pool write queue"))
+}
+
+async fn keepalive(peer: &Connection) -> Result<()> {
+    loop {
+        sleep(KEEPALIVE).await;
+        queue(&peer.control, Frame::new(PING, 0, None))?;
+    }
+}
+
+async fn writer(
+    mut write: impl tokio::io::AsyncWrite + Unpin,
+    mut control: mpsc::Receiver<Frame>,
+    mut bulk: mpsc::Receiver<Frame>,
+) -> Result<()> {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            frame = control.recv() => frame,
+            frame = bulk.recv() => frame,
+        };
+        let Some(frame) = frame else {
+            return Ok(());
+        };
+        // A timed-out request can be dropped before any of its frame reaches TCP.
+        if frame.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            continue;
+        }
+        write_frame(&mut write, &frame).await?;
+    }
+}
+
+async fn write_frame(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    frame: &Frame,
+) -> Result<()> {
+    let reply = frame.message.as_ref().map(Message::reply_frame).transpose()?.flatten();
+    let payload = if reply.is_none() {
+        frame.message.as_ref().map(Message::encode).transpose()?.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let len = reply.as_ref().map_or(payload.len(), |reply| reply.len);
+    let mut header = [0; 9];
+    header[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    header[4..8].copy_from_slice(&frame.id.to_be_bytes());
+    header[8] = frame.kind;
+    let deadline = if frame.kind == BULK_RESP { bulk_timeout(len) } else { CONTROL_TIMEOUT };
+    timeout(deadline, async {
+        write.write_all(&header).await?;
+        if let Some(reply) = &reply {
+            for part in reply.parts() {
+                write.write_all(part).await?;
+            }
+        } else {
+            write.write_all(&payload).await?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| Error::PoolRpcTimeout)?
 }
 
 #[cfg(test)]
 #[path = "transport_tests.rs"]
-mod tests;
+pub(super) mod tests;

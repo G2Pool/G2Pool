@@ -1,63 +1,51 @@
 use crate::{codec::*, Error, Result};
 use std::{fmt, sync::Arc};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Kind {
-    Coupon = 2,
+    CouponPage = 2,
     Inventory = 3,
-    Registration = 4,
-    Encoding = 6,
     Transaction = 7,
     Finder = 9,
     Core = 11,
-    Authorization = 12,
-    Residual = 13,
+    RewardAppend = 12,
 }
 
 impl Kind {
     pub fn from_byte(byte: u8) -> Result<Self> {
         match byte {
-            2 => Ok(Self::Coupon),
+            2 => Ok(Self::CouponPage),
             3 => Ok(Self::Inventory),
-            4 => Ok(Self::Registration),
-            6 => Ok(Self::Encoding),
             7 => Ok(Self::Transaction),
             9 => Ok(Self::Finder),
             11 => Ok(Self::Core),
-            12 => Ok(Self::Authorization),
-            13 => Ok(Self::Residual),
+            12 => Ok(Self::RewardAppend),
             _ => Err(Error::Invalid("object kind")),
         }
     }
     pub fn domain(self) -> &'static str {
         match self {
-            Self::Coupon => "COUPON",
+            Self::CouponPage => "COUPON_PAGE",
             Self::Inventory => "INVENTORY",
-            Self::Registration => "REGISTRATION",
-            Self::Encoding => "KERNEL_ENCODING_PLAN",
             Self::Transaction => "TX_ONLY",
-            Self::Finder => "FINDER_OUTPUT",
+            Self::Finder => <Reward as Object>::DOMAIN,
             Self::Core => "WORK_CORE",
-            Self::Authorization => "WORK_AUTHORIZATION",
-            Self::Residual => "RESIDUAL_BODY",
+            Self::RewardAppend => <RewardAppend as Object>::DOMAIN,
         }
     }
-    pub fn ceiling(self) -> usize {
+    pub const fn ceiling(self) -> usize {
         match self {
-            Self::Coupon => <Coupon as Object>::MAX,
+            Self::CouponPage => <CouponPage as Object>::MAX,
             Self::Inventory => <Inventory as Object>::MAX,
-            Self::Registration => <Registration as Object>::MAX,
-            Self::Encoding => <EncodingPlan as Object>::MAX,
             Self::Transaction => <TxOnly as Object>::MAX,
-            Self::Finder => <FinderOutput as Object>::MAX,
+            Self::Finder => <Reward as Object>::MAX,
             Self::Core => <Core as Object>::MAX,
-            Self::Authorization => <WorkAuthorization as Object>::MAX,
-            Self::Residual => <Residual as Object>::MAX,
+            Self::RewardAppend => <RewardAppend as Object>::MAX,
         }
     }
     pub fn addressed_by_work(self) -> bool {
-        matches!(self, Self::Core | Self::Authorization | Self::Residual)
+        self == Self::Core
     }
 }
 pub trait StoredObject: Object {
@@ -68,11 +56,16 @@ macro_rules! stored {
         impl StoredObject for $record { const KIND: Kind=Kind::$kind; }
     )*};
 }
-stored!(Coupon=>Coupon,Inventory=>Inventory,
-    Registration=>Registration,EncodingPlan=>Encoding,
-    TxOnly=>Transaction,FinderOutput=>Finder);
+stored!(CouponPage=>CouponPage,Inventory=>Inventory,
+    TxOnly=>Transaction,Reward=>Finder,RewardAppend=>RewardAppend);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+impl Inventory {
+    pub(crate) fn page_keys(&self) -> impl Iterator<Item = Key> + '_ {
+        self.pages.iter().map(|id| Key::new(Kind::CouponPage, *id))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key {
     pub kind: Kind,
     pub id: Id,
@@ -85,15 +78,16 @@ impl Key {
         if bytes.len() > kind.ceiling() {
             return Err(Error::Invalid("object ceiling"));
         }
-        validate(kind.domain(), bytes).map_err(|error| {
-            if kind == Kind::Authorization {
-                Error::Witness("work authorization encoding")
-            } else {
-                error
+        if kind.addressed_by_work() {
+            let core: Core = decode(bytes)?;
+            if core.work_id() != id {
+                return Err(Error::Invalid("object identity"));
             }
-        })?;
-        if !kind.addressed_by_work() && hash(kind.domain(), bytes) != id {
-            return Err(Error::Invalid("object identity"));
+        } else {
+            validate(kind.domain(), bytes)?;
+            if hash(kind.domain(), bytes) != id {
+                return Err(Error::Invalid("object identity"));
+            }
         }
         Ok(Self { kind, id })
     }
@@ -118,5 +112,26 @@ pub fn unhex(input: &str) -> Result<Vec<u8>> {
 }
 
 pub trait Source {
+    /// Read canonical bytes for this routing key. Verify the content ID when
+    /// the key is content-addressed and report local integrity failures here.
     fn read(&self, key: Key) -> Result<Arc<[u8]>>;
+    /// Return the checked bytes and their storage digest for a replay certificate.
+    fn read_with_digest(&self, key: Key) -> Result<(Arc<[u8]>, Id)> {
+        let bytes = self.read(key)?;
+        let digest = crate::storage::sharechain::physical_digest(&bytes);
+        Ok((bytes, digest))
+    }
+    /// Read the exact payload recorded by a successful storage read.
+    fn read_certified(&self, key: Key, digest: Id) -> Result<Arc<[u8]>> {
+        let (bytes, actual) = self.read_with_digest(key)?;
+        if actual != digest {
+            return Err(Error::Invalid("stored object digest"));
+        }
+        Ok(bytes)
+    }
+
+    /// Check the same identity without retaining a payload copy.
+    fn check_certified(&self, key: Key, digest: Id) -> Result<usize> {
+        Ok(self.read_certified(key, digest)?.len())
+    }
 }

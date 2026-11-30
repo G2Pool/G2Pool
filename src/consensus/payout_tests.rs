@@ -10,6 +10,10 @@ fn batched_presence_visits_exactly_the_scalar_planners_queries() {
         height: 90,
         hash: [90; 32],
     };
+    let second_birth = Anchor {
+        height: 85,
+        hash: [85; 32],
+    };
     let unused_birth = Anchor {
         height: 1,
         hash: [1; 32],
@@ -20,7 +24,7 @@ fn batched_presence_visits_exactly_the_scalar_planners_queries() {
             (1..=12).map(|n| Commitment([n; 33])).collect::<Vec<_>>(),
         ),
         (
-            birth.clone(),
+            second_birth,
             (20..32).map(|n| Commitment([n; 33])).collect::<Vec<_>>(),
         ),
         (
@@ -42,35 +46,62 @@ fn batched_presence_visits_exactly_the_scalar_planners_queries() {
     }
     let mut actual = BTreeSet::new();
     let mut batches = 0;
-    prefetch_coupon_presence(&head, &rows, |anchor, commitments| {
-        assert_ne!(
-            anchor.height, 1,
-            "unused birth history must never be queried"
-        );
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|(anchor, commitments)| (anchor.clone(), commitments.iter().map(|c| c.0).collect()))
+        .collect();
+    let selected = first_unspent_coupons(&ids, |commitments| {
         batches += 1;
         for c in commitments {
-            actual.insert((anchor.height, c.0));
+            actual.insert((head.height, *c));
         }
-        Ok(commitments.iter().map(|c| is_present(anchor, *c)).collect())
+        Ok(commitments
+            .iter()
+            .map(|c| is_present(&head, Commitment(*c)))
+            .collect())
     })
     .unwrap();
+    assert_eq!(
+        selected,
+        [(&ids[1].0, 0, [20; 33]), (&ids[0].0, 1, [2; 33])]
+    );
+    actual.extend(
+        selected
+            .into_iter()
+            .map(|(anchor, _, commitment)| (anchor.height, commitment)),
+    );
     assert_eq!(actual, oracle);
     assert!(batches < oracle.len());
 }
 
 #[test]
-fn settlement_respects_the_precision_and_receipt_envelope() {
-    for c in 0..=512u16 {
-        for t in 0..=512 - c {
-            let outputs = (c + 4 * (t / 5)).count_ones() + (t % 5).count_ones();
-            let classes = usize::from(c > 0) + usize::from(t > 0);
-            assert!(outputs as usize <= output_bound(c + t, classes));
-        }
+fn owner_apportionment_conserves_units_and_rotates_rounding() {
+    fn allocate(units: u16, anchor: u8, weights: &[u128]) -> Vec<u16> {
+        let total = weights.iter().sum();
+        weights
+            .iter()
+            .copied()
+            .map(apportion(units, &[anchor; 32], total))
+            .collect()
     }
-    assert_eq!(output_bound(512, 512), 512);
-    assert_eq!(output_bound(1024, 512), 768);
-    assert_eq!(output_bound(2048, 512), 1152);
-    assert_eq!(output_bound(4096, 512), 1600);
-    assert_eq!(output_bound(8192, 512), 2080);
-    assert_eq!(output_bound(u16::MAX, 1), 16);
+
+    assert_eq!(allocate(832, 1, &[250 * 5, 250 * 5]), [416, 416]);
+    assert_eq!(allocate(9, 1, &[5; 4]), [2, 2, 3, 2]);
+    assert_eq!(allocate(9, 2, &[5; 4]), [2, 2, 2, 3]);
+    let allocations = allocate(832, 1, &[5; 2048]);
+    assert_eq!(allocations.iter().sum::<u16>(), 832);
+    assert_eq!(
+        allocations
+            .iter()
+            .map(|units| units.count_ones())
+            .sum::<u32>(),
+        832
+    );
+
+    // Adjacent accounts cover the same cumulative interval as one owner.
+    for anchor in 0..=u8::MAX {
+        let unsplit = allocate(9, anchor, &[1, 14, 2, 3]);
+        let split = allocate(9, anchor, &[1, 4, 10, 2, 3]);
+        assert_eq!(unsplit, [split[0], split[1] + split[2], split[3], split[4]]);
+    }
 }

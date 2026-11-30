@@ -1,0 +1,274 @@
+use super::super::{add_pool_rewards, binding_kernel, replay_tests::anchor};
+use super::*;
+use crate::node::{
+    tests::{native_block, native_reward_key, setup},
+    Node,
+};
+use grin_core::{
+    consensus::REWARD,
+    core::{FeeFields, HeaderVersion, KernelFeatures, Transaction},
+    global,
+    libtx::{build, reward, tx_fee, ProofBuilder},
+    pow,
+};
+use grin_keychain::BlindingFactor;
+use grin_util::secp::key::ONE_KEY;
+
+#[test]
+fn empty_transaction_proof_authenticates_every_reward_leaf() {
+    let (node, signer, _, _dir) = setup();
+    let parent = node.chain.head_header().unwrap();
+    let view = node.view().unwrap();
+    let target = view.target(&anchor(&parent)).unwrap();
+    let (_, finder_key) = native_reward_key(101);
+    let (_, coupon_key) = native_reward_key(102);
+    let (_, other_key) = native_reward_key(103);
+    let finder = signer.reward(3 * REWARD / 4, finder_key).unwrap();
+    let coupon = signer.reward(REWARD / 4, coupon_key).unwrap();
+    let other = signer.reward(REWARD / 4, other_key).unwrap();
+    let finder = (finder.output, finder.kernel);
+    let coupon = (coupon.output, coupon.kernel);
+    let tx = Transaction::empty();
+    let mut block = Block::new(&parent, &[], target.difficulty, finder).unwrap();
+    block.header.total_kernel_offset = BlindingFactor::from_secret_key(ONE_KEY);
+    let binding = binding_kernel(
+        &block.header.total_kernel_offset,
+        &parent.total_kernel_offset,
+        &tx.offset,
+    )
+    .unwrap();
+    block.body = add_pool_rewards(tx.body, binding, finder, vec![coupon]).unwrap();
+    let bitmap_root = view.finish_template(&mut block).unwrap();
+    let peaks = view.parent_peaks(&parent).unwrap();
+    let outputs = [finder.0, coupon.0];
+    let kernels = [binding, finder.1, coupon.1];
+    let proof =
+        RewardAppend::from_block(&parent, &block, &[finder, coupon], &binding, bitmap_root)
+            .unwrap();
+
+    let verify = |proof: &RewardAppend, outputs: &[Output], kernels: &[TxKernel]| {
+        proof.verify(&parent, &peaks, &block.header, outputs, kernels)
+    };
+    let rejects = |proof: &RewardAppend, outputs: &[Output], kernels: &[TxKernel]| {
+        assert!(matches!(
+            verify(proof, outputs, kernels),
+            Err(Error::CandidateRejected("reward append roots"))
+        ));
+    };
+    assert_eq!(
+        proof,
+        RewardAppend::from_block(&parent, &block, &[coupon, finder], &binding, bitmap_root)
+            .unwrap()
+    );
+    assert!(proof.hidden_outputs.0.is_empty());
+    assert_eq!(proof.hidden_kernels.0, [0, 0]);
+    verify(&proof, &outputs, &kernels).unwrap();
+    rejects(&proof, &outputs[..1], &kernels[..2]);
+    rejects(&proof, &[finder.0, other.output], &kernels);
+    assert!(RewardAppend::from_block(
+        &parent,
+        &block,
+        &[finder, (other.output, coupon.1)],
+        &binding,
+        bitmap_root
+    )
+    .is_err());
+
+    let mut changed = outputs;
+    changed[1].proof.proof[0] ^= 1;
+    rejects(&proof, &changed, &kernels);
+    assert!(RewardAppend::from_block(
+        &parent,
+        &block,
+        &[finder, (changed[1], coupon.1)],
+        &binding,
+        bitmap_root
+    )
+    .is_err());
+    let mut changed = kernels;
+    changed[2].excess = other.kernel.excess;
+    rejects(&proof, &outputs, &changed);
+    let mut changed = kernels;
+    changed[0] = changed[1];
+    rejects(&proof, &outputs, &changed);
+
+    let mut changed = proof.clone();
+    changed.output_slots.0.swap(0, 1);
+    rejects(&changed, &outputs, &kernels);
+    let mut changed = proof.clone();
+    changed.output_slots.0[1] = changed.output_slots.0[0];
+    rejects(&changed, &outputs, &kernels);
+    let mut changed = proof.clone();
+    changed.output_slots.0[1] = 2;
+    rejects(&changed, &outputs, &kernels);
+    rejects(&proof, &[finder.0, finder.0], &kernels);
+}
+
+#[test]
+fn transaction_kernel_codec_requires_complete_sorted_non_coinbase_kernels() {
+    let a = TxKernel::with_features(KernelFeatures::Plain {
+        fee: FeeFields::new(0, 1).unwrap(),
+    });
+    let b = TxKernel::with_features(KernelFeatures::HeightLocked {
+        fee: FeeFields::new(0, 2).unwrap(),
+        lock_height: 3,
+    });
+    let mut sorted = [a, b];
+    sorted.sort_unstable();
+    let encoded = encode_kernels(&sorted).unwrap();
+    assert_eq!(encoded.0.len(), 2 + 106 + MAX_NATIVE_KERNEL_BYTES);
+    let decoded: Vec<_> = decode_kernels(&encoded.0)
+        .unwrap()
+        .into_iter()
+        .map(|(_, kernel)| kernel)
+        .collect();
+    // Decoding is independent of signature validity.
+    assert_eq!(decoded, sorted);
+    assert!(decoded.iter().all(|kernel| kernel.verify().is_err()));
+    assert!(decode_kernels(&encoded.0[..encoded.0.len() - 1]).is_err());
+    let mut trailing = encoded.0.clone();
+    trailing.push(0);
+    assert!(decode_kernels(&trailing).is_err());
+
+    let invalid = |kernels: &[TxKernel]| {
+        let mut bytes = (kernels.len() as u16).to_be_bytes().to_vec();
+        for kernel in kernels {
+            ser::serialize(&mut bytes, ProtocolVersion(NATIVE_CODEC), kernel).unwrap();
+        }
+        assert!(decode_kernels(&bytes).is_err());
+    };
+    invalid(&[sorted[1], sorted[0]]);
+    invalid(&[a, a]);
+    invalid(&[TxKernel::with_features(KernelFeatures::Coinbase)]);
+}
+
+fn native_child(
+    node: &Node,
+    parent: &BlockHeader,
+    child_key: u32,
+    spend_key: Option<u32>,
+) -> (Block, RewardAppend, (Output, TxKernel), TxKernel) {
+    let (keys, reward_key) = native_reward_key(child_key);
+    let builder = ProofBuilder::new(&keys);
+    let tx = match spend_key {
+        Some(spend_key) => {
+            let (_, input) = native_reward_key(spend_key);
+            let (_, output) = native_reward_key(1_000_000 + child_key);
+            let fee = tx_fee(1, 1, 1);
+            build::transaction(
+                KernelFeatures::Plain {
+                    fee: FeeFields::new(0, fee).unwrap(),
+                },
+                &[
+                    build::coinbase_input(REWARD, input),
+                    build::output(REWARD - fee, output),
+                ],
+                &keys,
+                &builder,
+            )
+            .unwrap()
+        }
+        None => Transaction::empty(),
+    };
+    let reward = reward::output(&keys, &builder, &reward_key, tx.fee(), false).unwrap();
+    let view = node.view().unwrap();
+    let target = view.target(&anchor(parent)).unwrap();
+    let mut block = Block::new(parent, &[], target.difficulty, reward).unwrap();
+    let digest = hash("REWARD_APPEND_TEST_OFFSET", &child_key.to_be_bytes());
+    block.header.total_kernel_offset = BlindingFactor::from_slice(&scalar(digest).unwrap());
+    let binding = binding_kernel(
+        &block.header.total_kernel_offset,
+        &parent.total_kernel_offset,
+        &tx.offset,
+    )
+    .unwrap();
+    let tx_kernels = tx.kernels().to_vec();
+    block.body = add_pool_rewards(tx.body, binding, reward, Vec::new()).unwrap();
+    block.header.timestamp = parent.timestamp + chrono::Duration::seconds(60);
+    block.header.pow.secondary_scaling = target.secondary_scaling;
+    let bitmap = view.finish_template(&mut block).unwrap();
+    let proof =
+        RewardAppend::from_parts(parent, block.outputs(), &[reward.0], &tx_kernels, bitmap)
+            .unwrap();
+    assert_eq!(
+        proof,
+        RewardAppend::from_block(parent, &block, &[reward], &binding, bitmap).unwrap()
+    );
+    pow::pow_size(
+        &mut block.header,
+        target.difficulty,
+        global::proofsize(),
+        global::min_edge_bits(),
+    )
+    .unwrap();
+    (block, proof, reward, binding)
+}
+
+#[test]
+fn historical_parent_peaks_verify_spends_across_the_native_window_and_reorg() {
+    let (node, _, _, _dir) = setup();
+    let mut history = Vec::new();
+    let mut parent = node.chain.head_header().unwrap();
+    for height in 1..=25 {
+        // Spend mature, previously unspent coinbases as the chain grows.
+        let spend = (height >= 6 && height % 4 == 2).then_some(200 + height - 5);
+        let (block, proof, reward, binding) = native_child(&node, &parent, 200 + height, spend);
+        history.push((parent, block.header.clone(), proof, reward, binding));
+        parent = block.header.clone();
+        if height < 25 {
+            node.chain
+                .process_block(block, grin_chain::Options::MINE)
+                .unwrap();
+        }
+    }
+    let view = node.view().unwrap();
+    assert_eq!(view.head.height, 24);
+    for (parent, child, proof, (output, kernel), binding) in &history[4..] {
+        let peaks = view.parent_peaks(parent).unwrap();
+        proof
+            .verify(parent, &peaks, child, &[*output], &[*kernel, *binding])
+            .unwrap();
+        if !proof.hidden_outputs.0.is_empty() {
+            assert!(child.version >= HeaderVersion(3));
+            assert_eq!(proof.hidden_outputs.0.len(), 1);
+            assert_eq!(decode_kernels(&proof.hidden_kernels.0).unwrap().len(), 1);
+            let mut changed = proof.clone();
+            changed.bitmap_root[0] ^= 1;
+            assert!(matches!(
+                changed.verify(parent, &peaks, child, &[*output], &[*kernel, *binding]),
+                Err(Error::CandidateRejected("reward append roots"))
+            ));
+        }
+    }
+    let old_head = &history[24].0;
+    let common = &history[23].0;
+    let (fork, _, _, _) = native_child(&node, common, 501, None);
+    node.chain
+        .process_block(fork.clone(), grin_chain::Options::MINE)
+        .unwrap();
+    let new_head = native_block(&node, &fork.header, 502);
+    node.chain
+        .process_block(new_head, grin_chain::Options::MINE)
+        .unwrap();
+
+    assert!(view.parent_peaks(old_head).is_err());
+    let view = node.view().unwrap();
+    assert!(matches!(view.parent_peaks(old_head), Err(Error::View)));
+    let fork_peaks = view.parent_peaks(&fork.header).unwrap();
+    let (parent, child, proof, (output, kernel), binding) = &history[24];
+    assert!(matches!(
+        proof.verify(parent, &fork_peaks, child, &[*output], &[*kernel, *binding]),
+        Err(Error::CandidateRejected("reward append roots"))
+    ));
+    let (parent, child, proof, (output, kernel), binding) = &history[23];
+    let common_peaks = view.parent_peaks(parent).unwrap();
+    proof
+        .verify(
+            parent,
+            &common_peaks,
+            child,
+            &[*output],
+            &[*kernel, *binding],
+        )
+        .unwrap();
+}

@@ -3,20 +3,18 @@
 use heed::{types::Bytes, Database, Env, EnvOpenOptions, WithoutTls};
 mod budget;
 pub(crate) use budget::{SOLUTION_RECORDS, SOLUTION_RESERVE_BYTES};
-mod dependencies;
 mod routing;
 mod runtime_store;
-pub(crate) use dependencies::DependencyManifest;
+pub(crate) use runtime_store::DependencyManifest;
 pub(crate) use runtime_store::{
-    ObjectMode, Representation, RuntimeBatch, RuntimeHead, RuntimeLease, RuntimeLimits,
-    RuntimeObject, RuntimeReplacement, RuntimeRevision, RuntimeSnapshot, RuntimeStore,
-    RuntimeVariant, StoredObject,
+    RuntimeBatch, RuntimeGc, RuntimeHead, RuntimeLimits, RuntimeObject, RuntimeRevision,
+    RuntimeSnapshot, RuntimeStore, StoredObject,
 };
 use std::path::Path;
 
 pub(crate) const ACQUISITION_LIFETIME: u64 = 900;
 pub(crate) const MAX_ACQUISITIONS: usize = 8;
-pub(crate) const STORAGE_FORMAT: u32 = 1;
+pub(crate) const STORAGE_FORMAT: u32 = 3;
 pub const MIN_MAP_BYTES: usize = 1 << 30;
 pub type Id = [u8; 32];
 pub type Result<T> = std::result::Result<T, Error>;
@@ -60,6 +58,8 @@ pub enum Error {
     Stale,
     #[error("missing sharechain object")]
     Missing,
+    #[error("missing sharechain dependency {0:?}")]
+    MissingDependency(RoutingKey),
     #[error("storage quota exceeded: {0}")]
     Quota(&'static str),
 }

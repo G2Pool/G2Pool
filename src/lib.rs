@@ -1,36 +1,40 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-mod daemon;
+mod secure_file;
 mod tui;
 
 pub mod cli;
-mod codec;
-mod consensus;
-mod control;
-mod limits;
-mod mining;
-mod native;
-mod network;
-mod node;
-mod objects;
-mod pool;
-
-mod secure_file;
-mod status;
-mod storage;
-mod wallet;
+pub mod codec;
+pub mod consensus;
+pub mod control;
+pub mod daemon;
+pub mod limits;
+pub mod mining;
+pub mod native;
+pub mod network;
+pub mod node;
+pub mod objects;
+pub mod pool;
+pub mod status;
+pub mod storage;
+pub mod wallet;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const MIN_PEER_VERSION: &str = "0.1.0";
+
+pub(crate) fn unix_now_i64() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+pub(crate) fn unix_now() -> u64 {
+    unix_now_i64().max(0) as u64
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid: {0}")]
     Invalid(&'static str),
-    #[error("bad replaceable witness: {0}")]
-    Witness(&'static str),
-    #[error("required object missing: {0:?}")]
-    Missing(codec::Id),
+    #[error("candidate rejected: {0}")]
+    CandidateRejected(&'static str),
     #[error("required object unavailable: {0}")]
     Unavailable(objects::Key),
     #[error("native data unavailable: {0}")]
@@ -47,6 +51,8 @@ pub enum Error {
     EvaluationTime,
     #[error("evaluation cancelled")]
     Cancelled,
+    #[error("pool RPC timed out")]
+    PoolRpcTimeout,
     #[error("storage: {0}")]
     Storage(#[from] heed::Error),
     #[error("I/O: {0}")]
@@ -67,6 +73,18 @@ pub fn default_data_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from(".g2pool"))
 }
 
-pub fn network_data_dir(base: std::path::PathBuf, network: &str) -> std::path::PathBuf {
-    base.join(network)
+#[cfg(test)]
+fn watch_test_stop(
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::sync::watch::Receiver<bool> {
+    use std::{sync::atomic::Ordering, time::Duration};
+
+    let (tx, rx) = tokio::sync::watch::channel(stop.load(Ordering::Acquire));
+    tokio::spawn(async move {
+        while !stop.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = tx.send(true);
+    });
+    rx
 }

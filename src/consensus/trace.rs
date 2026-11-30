@@ -1,42 +1,57 @@
-use crate::{codec::Id, objects::Key};
-use std::{collections::HashSet, sync::Arc};
+use crate::{codec::Id, native::RetargetEvidence, objects::Key};
+use std::{
+    collections::HashSet,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct TraceId(u64);
+
+static NEXT_TRACE_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(super) struct Trace {
-    pub(super) target: Option<Id>,
-    pub(super) keys: Vec<Key>,
-    pub(super) children: Vec<Arc<Trace>>,
+    id: TraceId,
+    kind: TraceKind,
 }
+
+pub(super) enum TraceKind {
+    Object(Key, Id),
+    Target(Id, RetargetEvidence),
+    // Retarget evidence for a new child, starting at this parent.
+    History(Id, RetargetEvidence),
+    All(Box<[Arc<Trace>]>),
+}
+
 impl Trace {
-    pub(super) fn target(id: Id) -> Arc<Self> {
-        Arc::new(Self {
-            target: Some(id),
-            ..Self::default()
-        })
+    fn new(kind: TraceKind) -> Arc<Self> {
+        let id = TraceId(NEXT_TRACE_ID.fetch_add(1, Ordering::Relaxed));
+        Arc::new(Self { id, kind })
     }
-    pub(super) fn leaf(key: Key) -> Arc<Self> {
-        Arc::new(Self {
-            target: None,
-            keys: vec![key],
-            children: vec![],
-        })
+    pub(super) fn id(&self) -> TraceId {
+        self.id
+    }
+    pub(super) fn kind(&self) -> &TraceKind {
+        &self.kind
+    }
+    pub(super) fn leaf(key: Key, digest: Id) -> Arc<Self> {
+        Self::new(TraceKind::Object(key, digest))
+    }
+    pub(super) fn target(id: Id, evidence: RetargetEvidence) -> Arc<Self> {
+        Self::new(TraceKind::Target(id, evidence))
+    }
+    pub(super) fn history(id: Id, evidence: RetargetEvidence) -> Arc<Self> {
+        Self::new(TraceKind::History(id, evidence))
     }
     pub(super) fn join(children: impl IntoIterator<Item = Arc<Self>>) -> Arc<Self> {
         let mut seen = HashSet::new();
         let children = children
             .into_iter()
-            .filter(|child| seen.insert(Arc::as_ptr(child) as usize))
-            .collect();
-        Arc::new(Self {
-            target: None,
-            keys: vec![],
-            children,
-        })
-    }
-    pub(super) fn own_metadata(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + 2 * std::mem::size_of::<usize>()
-            + self.keys.capacity() * std::mem::size_of::<Key>()
-            + self.children.capacity() * std::mem::size_of::<Arc<Self>>()
+            .filter(|child| seen.insert(child.id()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self::new(TraceKind::All(children))
     }
 }

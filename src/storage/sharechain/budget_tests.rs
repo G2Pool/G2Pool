@@ -8,7 +8,7 @@ fn one_budget_bounds_runtime_and_auxiliary_writes_but_preserves_solution_space()
     let limits = RuntimeLimits {
         max_objects: 100,
         max_object_bytes: 1024 * 1024,
-        max_lease_keys: 100,
+        max_solution_keys: 100,
         max_head_keys: 100,
         max_heads: 1,
     };
@@ -54,9 +54,6 @@ fn one_budget_bounds_runtime_and_auxiliary_writes_but_preserves_solution_space()
                         kind: 1,
                         id: [1; 32]
                     },
-                    mode: ObjectMode::Immutable,
-                    representation: Representation::Canonical,
-                    logical_digest: crate::codec::hash("PHYSICAL_OBJECT", &bytes),
                     bytes: &bytes
                 }],
                 heads: &[RuntimeHead {
@@ -163,13 +160,12 @@ fn retirement_and_collection_progress_at_quota_without_copying_large_bodies() {
     let limits = RuntimeLimits {
         max_objects: 10,
         max_object_bytes: 4 * 1024 * 1024,
-        max_lease_keys: 10,
+        max_solution_keys: 10,
         max_head_keys: 10,
         max_heads: 2,
     };
     let runtime = db.runtime_store(limits).unwrap();
     let payload = vec![1; 3 * 1024 * 1024];
-    let digest = crate::codec::hash("PHYSICAL_OBJECT", &payload);
     let keys = [
         RoutingKey {
             kind: 1,
@@ -184,10 +180,8 @@ fn retirement_and_collection_progress_at_quota_without_copying_large_bodies() {
         .iter()
         .map(|key| RuntimeObject {
             key: *key,
-            mode: ObjectMode::Immutable,
-            representation: Representation::Canonical,
+
             bytes: &payload,
-            logical_digest: digest,
         })
         .collect();
     let heads: Vec<_> = keys
@@ -227,12 +221,12 @@ fn retirement_and_collection_progress_at_quota_without_copying_large_bodies() {
         runtime.snapshot().unwrap().heads(2).unwrap(),
         vec![(keys[1].id, vec![])]
     );
-    assert_eq!(old.object(keys[0], None).unwrap().unwrap().seen, 0);
+    assert_eq!(old.object(keys[0]).unwrap().unwrap().seen, 0);
     assert_eq!(
         runtime
             .snapshot()
             .unwrap()
-            .object(keys[0], None)
+            .object(keys[0])
             .unwrap()
             .unwrap()
             .seen,
@@ -243,70 +237,31 @@ fn retirement_and_collection_progress_at_quota_without_copying_large_bodies() {
         Err(Error::Quota(_))
     ));
     assert!(db.auxiliary_read(b"overflow").unwrap().is_none());
-    let expanded = vec![2; 4 * 1024 * 1024];
-    let mut replacement = RuntimeReplacement {
-        key: keys[1],
-        logical_digest: digest,
-        expected_digest: digest,
-        expected_representation: Representation::Canonical,
-        representation: Representation::Compact,
-        bytes: &expanded,
-    };
-    assert!(matches!(
-        runtime.apply(
-            2,
-            RuntimeBatch {
-                replacements: std::slice::from_ref(&replacement),
-                ..Default::default()
-            }
-        ),
-        Err(Error::Quota("pool database bytes"))
-    ));
     assert_eq!(
-        runtime
-            .snapshot()
-            .unwrap()
-            .object(keys[1], None)
-            .unwrap()
-            .unwrap()
-            .digest,
-        digest
-    );
-    let compact = &payload[..payload.len() - 64 * 1024];
-    replacement.bytes = compact;
-    let before_compaction = db.used_bytes().unwrap();
-    runtime
-        .apply(
-            2,
-            RuntimeBatch {
-                replacements: &[replacement],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(db.used_bytes().unwrap() < before_compaction);
-    assert!(db.used_bytes().unwrap() > db.byte_limit());
-    assert_eq!(
-        runtime.collect_keep(1000, 900, 256, &[]).unwrap().removed,
+        runtime.collect_keep(1000, 900, 256, &|_| false).unwrap().removed,
         1
     );
     assert!(runtime
         .snapshot()
         .unwrap()
-        .object(keys[0], None)
+        .object(keys[0])
         .unwrap()
         .is_none());
     assert_eq!(
         runtime
             .snapshot()
             .unwrap()
-            .object(keys[1], None)
+            .object(keys[1])
             .unwrap()
             .unwrap()
-            .bytes,
-        compact
+            .bytes
+            .as_ref(),
+        payload.as_slice()
     );
-    assert_eq!(old.object(keys[0], None).unwrap().unwrap().bytes, payload);
+    assert_eq!(
+        old.object(keys[0]).unwrap().unwrap().bytes.as_ref(),
+        payload.as_slice()
+    );
     assert!(db.used_bytes().unwrap() < db.byte_limit());
     assert!(db
         .auxiliary_read(b"aux/native/submission/pressure")

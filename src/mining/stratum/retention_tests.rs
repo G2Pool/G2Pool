@@ -1,26 +1,24 @@
 use super::*;
+
 #[test]
-fn rapid_job_turnover_preserves_the_entire_promised_interval() {
+fn rapid_job_turnover_keeps_the_latest_jobs_until_expiry() {
     let now = Instant::now();
-    let mut leases = Leases::new(Retention {
-        duration: Duration::from_secs(60),
-        bytes: 100,
-    });
-    for id in 0..50 {
-        leases
-            .insert(id, id, 2, now + Duration::from_millis(id))
-            .unwrap();
+    let policy = Retention::default();
+    let cap = policy.max_jobs as u64;
+    let lifetime = policy.duration;
+    let mut leases = Leases::new(policy);
+
+    for id in 0..=cap {
+        leases.insert(id, id, now + Duration::from_millis(id)).unwrap();
     }
-    assert_eq!(leases.get(0), Some(&0));
-    assert!(matches!(
-        leases.insert(50, 50, 2, now + Duration::from_secs(1)),
-        Err(Error::Capacity("mining job retention"))
-    ));
-    assert_eq!(leases.get(0), Some(&0));
-    leases.expire(now + Duration::from_secs(60));
+    assert_eq!(leases.entries.len(), cap as usize);
     assert_eq!(leases.get(0), None);
-    assert_eq!(leases.get(49), Some(&49));
-    leases
-        .insert(50, 50, 2, now + Duration::from_secs(60))
-        .unwrap();
+    assert_eq!(leases.get(1), Some(&1));
+    assert_eq!(leases.get(cap), Some(&cap));
+
+    leases.expire(now + lifetime + Duration::from_millis(1));
+    assert_eq!(leases.get(1), None);
+    assert_eq!(leases.get(cap), Some(&cap));
+    leases.expire(now + lifetime + Duration::from_millis(cap));
+    assert!(leases.entries.is_empty());
 }

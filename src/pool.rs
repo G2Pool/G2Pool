@@ -1,11 +1,12 @@
 use crate::{
     codec::{hash, Id},
+    network::seeds::{self, Seed},
     objects::{hex, unhex},
-    secure_file, Error, Result,
+    secure_file, Result,
 };
 use grin_core::global::ChainTypes;
 use serde::{Deserialize, Serialize};
-use std::{fs, net::SocketAddr, path::Path};
+use std::{fs, path::Path};
 
 const ALPHA_KEY: [u8; 32] = [
     0xeb, 0x18, 0x3d, 0x59, 0xb6, 0xd5, 0x2d, 0xa9, 0x42, 0x7d, 0x71, 0x5c, 0x63, 0xe1, 0x22, 0xe7,
@@ -25,8 +26,8 @@ pub struct Pool {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BootstrapPeers {
-    pub mainnet: Vec<SocketAddr>,
-    pub testnet: Vec<SocketAddr>,
+    pub mainnet: Vec<Seed>,
+    pub testnet: Vec<Seed>,
 }
 
 impl Pool {
@@ -43,29 +44,26 @@ impl Pool {
         input.extend(genesis);
         hash("POOL_ID", &input)
     }
-    pub(crate) fn key(&self) -> [u8; 32] {
-        self.key
-    }
-    pub fn peers(&self, network: ChainTypes) -> Result<Vec<SocketAddr>> {
+    pub fn peers(&self, network: ChainTypes) -> Vec<Seed> {
         if let Some(peers) = &self.bootstrap_peers {
-            return Ok(match network {
+            return match network {
                 ChainTypes::Mainnet => peers.mainnet.clone(),
                 ChainTypes::Testnet => peers.testnet.clone(),
                 _ => Vec::new(),
-            });
+            };
         }
         if self.key != ALPHA_KEY {
-            return Err(Error::Invalid("custom pool requires bootstrap_peers"));
+            return Vec::new();
         }
         let addresses: &[&str] = match network {
             ChainTypes::Mainnet => &["188.119.24.7:3417", "51.83.197.245:3417"],
             ChainTypes::Testnet => &["188.119.24.7:13417", "51.83.197.245:13417"],
             _ => &[],
         };
-        Ok(addresses
+        addresses
             .iter()
             .map(|address| address.parse().unwrap())
-            .collect())
+            .collect()
     }
     pub fn load(base: &Path, explicit: Option<&Path>) -> Result<Self> {
         let default = base.join("pool.json");
@@ -73,32 +71,15 @@ impl Pool {
         if explicit.is_none() {
             match fs::symlink_metadata(path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    fs::create_dir_all(base)?;
-                    match secure_file::publish_atomic(
-                        path,
-                        &serde_json::to_vec_pretty(&Self::alpha())?,
-                        false,
-                    ) {
-                        Ok(()) => {}
-                        Err(Error::Io(error))
-                            if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(error) => return Err(error),
-                    }
+                    return Ok(Self::alpha());
                 }
                 Ok(_) => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        let pool: Self = serde_json::from_slice(&secure_file::read_regular(path, 16384, true)?)?;
+        let pool: Self = serde_json::from_slice(&secure_file::read_regular(path, 16384, false)?)?;
         for network in [ChainTypes::Mainnet, ChainTypes::Testnet] {
-            let seeds = pool
-                .peers(network)?
-                .into_iter()
-                .map(crate::network::peers::validate_seed)
-                .collect::<Result<std::collections::BTreeSet<_>>>()?;
-            if seeds.len() > crate::network::peers::MAX_SEEDS {
-                return Err(Error::Capacity("peer seeds"));
-            }
+            seeds::validate(pool.peers(network))?;
         }
         Ok(pool)
     }

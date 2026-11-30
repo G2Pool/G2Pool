@@ -69,6 +69,20 @@ impl SharechainDb {
         Ok(())
     }
 
+    pub(crate) fn auxiliary_snapshot<T, E>(
+        &self,
+        operation: impl FnOnce(
+            &heed::RoTxn<'_, heed::WithoutTls>,
+            Database<Bytes, Bytes>,
+        ) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>
+    where
+        E: From<heed::Error>,
+    {
+        let txn = self.env.read_txn()?;
+        operation(&txn, self.runtime)
+    }
+
     pub(crate) fn auxiliary_read_prefix(
         &self,
         prefix: &[u8],

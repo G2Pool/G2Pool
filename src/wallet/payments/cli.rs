@@ -1,26 +1,22 @@
 use crate::wallet::payments::{parse_amount, MAX_SLATEPACK_BYTES};
 use anyhow::{bail, Context, Result};
-use crossterm::{
-    event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-        KeyModifiers,
-    },
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode},
-};
 use std::{
-    collections::VecDeque,
-    io::{self, BufRead, IsTerminal, Read, Write},
+    io::{self, BufRead, Read, Write},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     time::Duration,
 };
+
 pub fn run(data: &std::path::Path) -> Result<String> {
     if !crate::control::socket_path(data).is_file() {
         bail!("G2Pool daemon control socket unavailable; start the daemon first");
     }
-    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
     let signal = cancelled.clone();
-    ctrlc::set_handler(move || signal.store(true, std::sync::atomic::Ordering::Release))?;
-    let mut input = Input::default();
+    ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
+    let mut input = Input::new();
     let mut value = call(
         data,
         crate::control::Command::Withdraw { amount: None },
@@ -56,6 +52,12 @@ pub fn run(data: &std::path::Path) -> Result<String> {
     let mut response = String::new();
     loop {
         let Some(value) = input.line(&cancelled)? else {
+            if !cancelled.load(Ordering::Acquire) {
+                return Ok(
+                    "Input ended before reply Slatepack; withdrawal left pending. Run `g2pool wallet withdraw` to resume."
+                        .into(),
+                );
+            }
             let result = response_value(crate::control::call(
                 data,
                 crate::control::Command::CancelWithdrawal,
@@ -96,16 +98,16 @@ fn response_value(response: crate::control::Response) -> Result<serde_json::Valu
 fn call(
     data: &std::path::Path,
     command: crate::control::Command,
-    cancelled: &std::sync::atomic::AtomicBool,
+    cancelled: &AtomicBool,
 ) -> Result<serde_json::Value> {
     std::thread::scope(|scope| {
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let (send, receive) = mpsc::sync_channel(1);
         scope.spawn(move || {
             let _ = send.send(crate::control::call(data, command));
         });
         let mut cancellation_requested = false;
         loop {
-            if cancelled.load(std::sync::atomic::Ordering::Acquire) && !cancellation_requested {
+            if cancelled.load(Ordering::Acquire) && !cancellation_requested {
                 let result = response_value(crate::control::call(
                     data,
                     crate::control::Command::CancelWithdrawal,
@@ -117,10 +119,10 @@ fn call(
             }
             match receive.recv_timeout(Duration::from_millis(100)) {
                 Ok(response) => return response_value(response?),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
                     bail!("withdrawal connection stopped")
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
     })
@@ -132,106 +134,58 @@ fn prompt(text: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
 struct Input {
-    pending: VecDeque<char>,
+    request: mpsc::Sender<()>,
+    lines: mpsc::Receiver<Result<Option<String>>>,
 }
+
 impl Input {
-    fn line(&mut self, cancelled: &std::sync::atomic::AtomicBool) -> Result<Option<String>> {
-        if !io::stdin().is_terminal() {
-            let mut line = String::new();
-            let count = io::stdin()
-                .lock()
-                .take((MAX_SLATEPACK_BYTES + 3) as u64)
-                .read_line(&mut line)?;
-            if count > MAX_SLATEPACK_BYTES + 2 {
-                bail!("input is too large");
+    fn new() -> Self {
+        let (request, requests) = mpsc::channel();
+        let (send, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            while requests.recv().is_ok() {
+                let line = Self::read_line();
+                let done = !matches!(line, Ok(Some(_)));
+                if send.send(line).is_err() || done {
+                    break;
+                }
             }
-            if count == 0 {
-                return Ok(None);
-            }
-            let line = line.trim_end_matches(['\r', '\n']);
-            if line.len() > MAX_SLATEPACK_BYTES {
-                bail!("input is too large");
-            }
-            return Ok(Some(line.to_owned()));
-        }
-        enable_raw_mode()?;
-        let mut stdout = io::stdout();
-        if let Err(error) = execute!(stdout, EnableBracketedPaste) {
-            let _ = disable_raw_mode();
-            return Err(error.into());
-        }
-        let result = self.line_terminal(cancelled, &mut stdout);
-        let _ = execute!(stdout, DisableBracketedPaste);
-        let _ = disable_raw_mode();
-        result
+        });
+        Self { request, lines }
     }
-    fn line_terminal(
-        &mut self,
-        cancelled: &std::sync::atomic::AtomicBool,
-        stdout: &mut impl Write,
-    ) -> Result<Option<String>> {
-        use std::sync::atomic::Ordering;
+
+    fn read_line() -> Result<Option<String>> {
         let mut line = String::new();
-        loop {
-            if cancelled.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            while let Some(character) = self.pending.pop_front() {
-                if character == '\n' {
-                    stdout.write_all(b"\r\n")?;
-                    stdout.flush()?;
-                    return Ok(Some(line));
-                }
-                if character == '\r' {
-                    continue;
-                }
-                line.push(character);
-                if line.len() > MAX_SLATEPACK_BYTES {
-                    bail!("input is too large");
-                }
-                write!(stdout, "{character}")?;
-            }
-            stdout.flush()?;
-            if !event::poll(std::time::Duration::from_millis(100))? {
-                continue;
-            }
-            match event::read()? {
-                Event::Paste(text) => {
-                    self.pending.extend(text.chars());
-                }
-                Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                    KeyCode::Enter => {
-                        stdout.write_all(b"\r\n")?;
-                        stdout.flush()?;
-                        return Ok(Some(line));
-                    }
-                    KeyCode::Backspace if line.pop().is_some() => {
-                        stdout.write_all(b"\x08 \x08")?;
-                        stdout.flush()?;
-                    }
-                    KeyCode::Esc => return Ok(None),
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return Ok(None)
-                    }
-                    KeyCode::Char('d')
-                        if key.modifiers.contains(KeyModifiers::CONTROL) && line.is_empty() =>
-                    {
-                        return Ok(None)
-                    }
-                    KeyCode::Char(character) => {
-                        line.push(character);
-                        if line.len() > MAX_SLATEPACK_BYTES {
-                            bail!("input is too large");
-                        }
-                        write!(stdout, "{character}")?;
-                        stdout.flush()?;
-                    }
-                    _ => {}
-                },
-                _ => {}
+        let count = io::stdin()
+            .lock()
+            .take((MAX_SLATEPACK_BYTES + 3) as u64)
+            .read_line(&mut line)?;
+        if count > MAX_SLATEPACK_BYTES + 2 {
+            bail!("input is too large");
+        }
+        if count == 0 {
+            return Ok(None);
+        }
+        line.truncate(line.trim_end_matches(['\r', '\n']).len());
+        if line.len() > MAX_SLATEPACK_BYTES {
+            bail!("input is too large");
+        }
+        Ok(Some(line))
+    }
+
+    fn line(&mut self, cancelled: &AtomicBool) -> Result<Option<String>> {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let _ = self.request.send(());
+        while !cancelled.load(Ordering::Acquire) {
+            match self.lines.recv_timeout(Duration::from_millis(100)) {
+                Ok(line) if !cancelled.load(Ordering::Acquire) => return line,
+                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
+        Ok(None)
     }
 }

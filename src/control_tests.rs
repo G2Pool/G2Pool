@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::Ordering;
 #[test]
 fn control_frames_are_bounded_in_both_directions() {
     let mut input = std::io::Cursor::new(b"{}\nnext");
@@ -54,6 +55,26 @@ fn trickled_bytes_do_not_extend_the_request_frame_deadline() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn async_control_request_has_a_fixed_frame_deadline_and_cap() {
+    let (mut client, mut server) = tokio::io::duplex(16);
+    let read = tokio::spawn(async move { read_request(&mut server).await });
+    client.write_all(b"{").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    client.write_all(b"\"token\":").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(matches!(
+        read.await.unwrap(),
+        Err(crate::Error::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+    ));
+
+    let oversized = vec![b' '; MAX_FRAME + 1];
+    assert!(matches!(
+        read_request(&mut oversized.as_slice()).await,
+        Err(crate::Error::Invalid("control frame"))
+    ));
+}
+
 #[test]
 fn control_requests_are_authenticated_and_endpoint_is_removed_on_shutdown() {
     let dir = tempfile::tempdir().unwrap();
@@ -82,7 +103,12 @@ fn control_requests_are_authenticated_and_endpoint_is_removed_on_shutdown() {
     let response = call(dir.path(), Command::Status).unwrap();
     assert!(matches!(response.result, ResponseResult::Ok { value } if value["running"] == true));
     let mut endpoint = read_endpoint(&socket_path(dir.path())).unwrap();
-    endpoint.token = "bad token".into();
+    let changed = if endpoint.token.starts_with('0') {
+        "1"
+    } else {
+        "0"
+    };
+    endpoint.token.replace_range(..1, changed);
     crate::secure_file::publish_atomic(
         &socket_path(dir.path()),
         &serde_json::to_vec(&endpoint).unwrap(),

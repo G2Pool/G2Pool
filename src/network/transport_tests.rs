@@ -1,119 +1,481 @@
 use super::*;
+use std::thread;
+use crate::{
+    network::head_notification,
+    objects::{Key, Kind},
+};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
-async fn listen(swarm: &mut Swarm<Behaviour>) -> Multiaddr {
-    swarm
-        .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+struct TestServer {
+    address: SocketAddr,
+    handle: Handle,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<Result<()>>>,
+    _dir: tempfile::TempDir,
+}
+
+impl TestServer {
+    fn new(ip: IpAddr) -> Self {
+        let (node, _, _, dir) = crate::node::tests::setup();
+        let address = vacant(ip);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (handle, worker) =
+            start(&[address], Arc::new(Mutex::new(node)), stop.clone(), 8).unwrap();
+        Self {
+            address,
+            handle,
+            stop,
+            worker: Some(worker),
+            _dir: dir,
+        }
+    }
+
+    fn loopback() -> Self {
+        Self::new(Ipv4Addr::LOCALHOST.into())
+    }
+
+    fn pool(&self) -> Id {
+        self.handle.server.pool_id
+    }
+
+    fn bans(&self) -> &IpBans {
+        &self.handle.server.bans
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.worker.take().unwrap().join().unwrap().unwrap();
+    }
+}
+
+fn vacant(ip: IpAddr) -> SocketAddr {
+    std::net::TcpListener::bind((ip, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+fn local_ip() -> IpAddr {
+    // UDP connect selects a local interface without sending a packet.
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket
+        .connect("192.0.2.15:9")
+        .ok()
+        .and_then(|_| socket.local_addr().ok())
+        .map_or(Ipv4Addr::LOCALHOST.into(), |address| address.ip())
+}
+
+async fn closed(socket: &mut TcpStream) {
+    let mut buffer = [0; 1024];
+    timeout(Duration::from_secs(8), async {
+        loop {
+            match socket.read(&mut buffer).await {
+                Ok(0) => return,
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => return,
+                result => {
+                    result.unwrap();
+                }
+            }
+        }
+    })
+    .await
+    .expect("socket remained open");
+}
+
+async fn raw_client(server: &TestServer) -> TcpStream {
+    let node_id = rand::random();
+    let mut socket = TcpStream::connect(server.address).await.unwrap();
+    socket.write_all(&greeting(&server.pool(), node_id)).await.unwrap();
+    let mut reply = [0; 52];
+    socket.read_exact(&mut reply).await.unwrap();
+    assert_eq!(
+        reply,
+        greeting(&server.pool(), server.handle.server.node_id)
+    );
+    let source = socket.local_addr().unwrap();
+    timeout(Duration::from_secs(3), async {
+        while server.handle.inbound_generation(source).is_none() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    socket
+}
+
+#[tokio::test]
+async fn handshake_validates_pool_and_rejects_self_dials() {
+    let server = TestServer::loopback();
+    let mut wrong = TcpStream::connect(server.address).await.unwrap();
+    let mut other = server.pool();
+    other[0] ^= 1;
+    wrong.write_all(&greeting(&other, rand::random())).await.unwrap();
+    closed(&mut wrong).await;
+    let result = server
+        .handle
+        .request_async(
+            server.address,
+            None,
+            Message::Heads,
+            &Arc::new(()),
+            &server.stop,
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Invalid("handshake failure"))));
+    assert_eq!(server.bans().pending_violations(server.address.ip()), 2);
+    let _valid = raw_client(&server).await;
+    assert!(server.handle.dialed_generation(server.address).is_none());
+}
+
+#[tokio::test]
+async fn handshake_timeout_after_malformed_greetings_triggers_ip_ban() {
+    let server = TestServer::new(local_ip());
+    for count in [1, 2] {
+        let mut socket = TcpStream::connect(server.address).await.unwrap();
+        let mut invalid = greeting(&server.pool(), rand::random());
+        invalid[0] ^= 1;
+        socket.write_all(&invalid).await.unwrap();
+        closed(&mut socket).await;
+        assert_eq!(server.bans().pending_violations(server.address.ip()), count);
+    }
+
+    let mut stalled = TcpStream::connect(server.address).await.unwrap();
+    let mut hello = [0; 52];
+    stalled.read_exact(&mut hello).await.unwrap();
+    closed(&mut stalled).await;
+    assert_eq!(server.bans().pending_violations(server.address.ip()), 0);
+
+    let ip = server.address.ip();
+    assert_eq!(server.bans().contains(ip), !ip.is_loopback());
+    if !ip.is_loopback() {
+        let mut socket = TcpStream::connect(server.address).await.unwrap();
+        assert_eq!(socket.read(&mut hello).await.unwrap(), 0);
+    }
+    assert_eq!(server.handle.connected.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn oversized_or_malformed_frames_close_and_count_toward_ip_ban() {
+    let server = TestServer::new(local_ip());
+    for (kind, len, bytes, count) in [
+        (BULK_RESP, u32::MAX, &[][..], 1),
+        (CONTROL_REQ, 1, &[0xff][..], 2),
+        (0xff, 0, &[][..], 0),
+    ] {
+        let mut socket = raw_client(&server).await;
+        let mut header = [0; 9];
+        header[..4].copy_from_slice(&len.to_be_bytes());
+        header[8] = kind;
+        socket.write_all(&header).await.unwrap();
+        socket.write_all(bytes).await.unwrap();
+        // Only the oversized header was sent, so waiting for the body fails this test.
+        closed(&mut socket).await;
+        assert_eq!(server.bans().pending_violations(server.address.ip()), count);
+    }
+    assert_eq!(
+        server.bans().contains(server.address.ip()),
+        !server.address.ip().is_loopback()
+    );
+}
+
+#[tokio::test]
+async fn bidirectional_control_and_bulk_rpcs_share_one_connection() {
+    let left = TestServer::loopback();
+    let right = TestServer::loopback();
+    let owner = Arc::new(());
+    let first = left
+        .handle
+        .request_async(right.address, None, Message::Peers(0), &owner, &left.stop)
+        .await
         .unwrap();
-    loop {
-        if let SwarmEvent::NewListenAddr { address, .. } = swarm.select_next_some().await {
-            return address;
+    assert_eq!(first.origin, left.handle.dialed_generation(right.address));
+    assert!(matches!(first.message(), Message::Addresses(_)));
+
+    let (source, id) = guard(&right.handle.inbound)
+        .first_key_value()
+        .map(|(&address, &id)| (address, id))
+        .unwrap();
+    let key = Key::new(Kind::Core, [41; 32]);
+    let (forward, backward) = tokio::join!(
+        left.handle.request_async(
+            right.address,
+            None,
+            Message::Get(vec![key]),
+            &owner,
+            &left.stop
+        ),
+        right.handle.request_async(
+            source,
+            Some(id),
+            Message::Get(vec![key]),
+            &owner,
+            &right.stop
+        ),
+    );
+    assert_eq!(backward.as_ref().unwrap().origin, Some(id));
+    for response in [forward, backward] {
+        assert!(
+            matches!(response.unwrap().message(), Message::Reply { missing, .. } if missing == [key])
+        );
+    }
+    right.handle.disconnect(source, id);
+    assert_eq!(right.handle.inbound_generation(source), None);
+    timeout(Duration::from_secs(3), async {
+        while left.handle.dialed_generation(right.address).is_some() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        right
+            .handle
+            .request_async(source, Some(id), Message::Heads, &owner, &right.stop)
+            .await,
+        Err(Error::Cancelled)
+    ));
+}
+
+#[tokio::test]
+async fn queued_control_preempts_bulk_replies() {
+    let (control, control_rx) = mpsc::channel(16);
+    let (bulk, bulk_rx) = mpsc::channel(4);
+    let (write, mut read) = tokio::io::duplex(256);
+    bulk.try_send(Frame::new(BULK_RESP, 42, Message::Busy))
+        .ok()
+        .unwrap();
+    control
+        .try_send(Frame::new(CONTROL_RESP, 43, Message::Ack))
+        .ok()
+        .unwrap();
+    control.try_send(Frame::new(PING, 0, None)).ok().unwrap();
+    let task = tokio::spawn(writer(write, control_rx, bulk_rx));
+    assert_eq!(read_frame(&mut read).await, (CONTROL_RESP, 43, vec![9]));
+    assert_eq!(read_frame(&mut read).await, (PING, 0, vec![]));
+    assert_eq!(read_frame(&mut read).await, (BULK_RESP, 42, vec![10]));
+    drop(control);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn writer_discards_expired_queued_requests() {
+    let (control, control_rx) = mpsc::channel(2);
+    let (_bulk, bulk_rx) = mpsc::channel(1);
+    let (write, mut read) = tokio::io::duplex(32);
+    let mut expired = Frame::new(CONTROL_REQ, 1, Message::Heads);
+    expired.deadline = Some(Instant::now() + CONTROL_TIMEOUT);
+    assert!(control.try_send(expired).is_ok());
+
+    tokio::time::advance(CONTROL_TIMEOUT).await;
+    let mut live = Frame::new(CONTROL_REQ, 2, Message::Heads);
+    live.deadline = Some(Instant::now() + CONTROL_TIMEOUT);
+    assert!(control.try_send(live).is_ok());
+    drop(control);
+
+    writer(write, control_rx, bulk_rx).await.unwrap();
+    assert_eq!(read_frame(&mut read).await, (CONTROL_REQ, 2, vec![0]));
+    assert_eq!(read.read(&mut [0; 1]).await.unwrap(), 0);
+}
+
+async fn read_frame(read: &mut (impl tokio::io::AsyncRead + Unpin)) -> (u8, u32, Vec<u8>) {
+    let len = read.read_u32().await.unwrap() as usize;
+    let id = read.read_u32().await.unwrap();
+    let kind = read.read_u8().await.unwrap();
+    let mut body = vec![0; len];
+    read.read_exact(&mut body).await.unwrap();
+    (kind, id, body)
+}
+
+#[tokio::test]
+async fn caller_timeout_and_abandonment_remove_pending_requests() {
+    let server = TestServer::loopback();
+    let mut socket = raw_client(&server).await;
+    let id = *guard(&server.handle.inbound).values().next().unwrap();
+    let peer = guard(&server.handle.connections)[&id].clone();
+
+    // Answer the automatic discovery request before measuring caller flights.
+    let (kind, id, _) = read_frame(&mut socket).await;
+    assert_eq!(kind, CONTROL_REQ);
+    write_frame(
+        &mut socket,
+        &Frame::new(CONTROL_RESP, id, Message::Addresses(vec![])),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !guard(&peer.pending).is_empty() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let request = tokio::spawn({
+        let peer = peer.clone();
+        async move { peer.request(Message::Heads).await }
+    });
+    assert_eq!(read_frame(&mut socket).await.2, vec![0]);
+    assert_eq!(guard(&peer.pending).len(), 1);
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert!(guard(&peer.pending).is_empty());
+
+    tokio::time::pause();
+    let request = tokio::spawn({
+        let peer = peer.clone();
+        async move { peer.request(Message::Heads).await }
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(guard(&peer.pending).len(), 1);
+    tokio::time::advance(CONTROL_TIMEOUT).await;
+    assert!(matches!(request.await.unwrap(), Err(Error::PoolRpcTimeout)));
+    assert!(guard(&peer.pending).is_empty());
+}
+
+#[tokio::test]
+async fn abandoning_a_dial_releases_the_socket() {
+    let server = TestServer::loopback();
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = target.local_addr().unwrap();
+    let handle = server.handle.clone();
+    let stop = server.stop.clone();
+    let request = tokio::spawn(async move {
+        handle
+            .request_async(address, None, Message::Heads, &Arc::new(()), &stop)
+            .await
+    });
+    let (mut socket, _) = target.accept().await.unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    closed(&mut socket).await;
+    assert!(server.handle.dialed_generation(address).is_none());
+}
+
+#[test]
+fn failed_bind_releases_earlier_listeners() {
+    let (node, _, _, _dir) = crate::node::tests::setup();
+    let node = Arc::new(Mutex::new(node));
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let first = vacant(Ipv4Addr::LOCALHOST.into());
+    let result = start(
+        &[first, occupied.local_addr().unwrap()],
+        node,
+        Arc::default(),
+        8,
+    );
+    assert!(matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::AddrInUse));
+    std::net::TcpListener::bind(first).unwrap();
+}
+
+#[test]
+fn ipv4_and_ipv6_wildcard_listeners_can_share_a_port() {
+    let ipv6 = match bind("[::]:0".parse().unwrap()) {
+        Ok(listener) => listener,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+            ) =>
+        {
+            return
+        }
+        Err(error) => panic!("binding IPv6 listener: {error}"),
+    };
+    let port = ipv6.local_addr().unwrap().port();
+    bind(SocketAddr::from(([0, 0, 0, 0], port))).unwrap();
+}
+
+#[tokio::test]
+async fn notice_and_share_push_share_throttle_and_wake_waiter() {
+    let server = TestServer::loopback();
+    let mut socket = raw_client(&server).await;
+    let generation = guard(&server.handle.inbound)
+        .values()
+        .next()
+        .copied()
+        .unwrap();
+    let message = wire::tests::share_push_fixture(0, 0);
+    let send = async {
+        for n in 0..12u32 {
+            let request = if n == 9 || n == 11 {
+                message.clone()
+            } else {
+                Message::Notice(vec![[n as u8; 32]])
+            };
+            let id = 200 + n;
+            write_frame(&mut socket, &Frame::new(CONTROL_REQ, id, request))
+                .await
+                .unwrap();
+            loop {
+                if read_frame(&mut socket).await == (CONTROL_RESP, id, vec![9]) {
+                    break;
+                }
+            }
+        }
+    };
+    let (woke, ()) = tokio::join!(
+        server
+            .handle
+            .wait_for_notice_async(Some(generation), &server.stop, Duration::from_secs(2)),
+        send
+    );
+    assert!(woke);
+    let (tips, pushed) = server.handle.notices(Some(generation));
+    assert_eq!(tips, vec![pushed.unwrap().core.key.id]);
+    assert_eq!(
+        guard(&guard(&server.handle.connections)[&generation].inbox)
+            .accepted
+            .len(),
+        10
+    );
+}
+
+#[test]
+fn notice_windows_roll_at_each_boundary() {
+    let now = Instant::now();
+    for (seconds, limit, spacing_ms) in [(1, 10, 0), (60, 60, 200), (600, 180, 2_000)] {
+        let mut inbox = NoticeInbox::default();
+        for i in 0..limit {
+            assert!(inbox.record(
+                vec![[i as u8; 32]],
+                None,
+                now + Duration::from_millis(i * spacing_ms)
+            ));
+        }
+        let deadline = now + Duration::from_secs(seconds);
+        assert!(!inbox.record(vec![[254; 32]], None, deadline - Duration::from_nanos(1)));
+        assert_eq!(inbox.tips, vec![[(limit - 1) as u8; 32]]);
+        assert!(inbox.record(vec![[255; 32]], None, deadline));
+    }
+}
+
+#[test]
+fn head_notification_falls_back_when_bundle_exceeds_control_limit() {
+    for (outputs, compact) in [(0, true), (128, false)] {
+        let Message::SharePush {
+            tips,
+            core,
+            finder,
+            reward_append,
+        } = wire::tests::share_push_fixture(outputs, 16)
+        else {
+            unreachable!()
+        };
+        let source = [core, finder, reward_append];
+        let message = head_notification(tips.clone(), |key, cap| {
+            let object = source.iter().find(|object| object.key == key).unwrap();
+            if object.bytes.len() > cap {
+                return Err(Error::Capacity("test source frame"));
+            }
+            Ok(object.bytes.clone())
+        });
+        if compact {
+            assert!(matches!(message, Message::SharePush { tips: got, .. } if got == tips));
+        } else {
+            assert!(matches!(message, Message::Notice(got) if got == tips));
         }
     }
 }
-#[tokio::test]
-async fn pool_keys_and_native_network_identity_are_checked_before_requests() {
-    for (pool_id, key) in [([2; 32], [7; 32]), ([1; 32], [8; 32])] {
-        tokio::time::timeout(Duration::from_secs(15), async {
-            let mut a = swarm([1; 32], [7; 32], Budgets::default(), 2, super::super::bans::IpBans::default()).unwrap();
-            let mut b = swarm(pool_id, key, Budgets::default(), 2, super::super::bans::IpBans::default()).unwrap();
-            let address = listen(&mut b).await;
-            a.dial(address).unwrap();
-            loop { tokio::select! {
-                event = a.select_next_some() => match event {
-                    SwarmEvent::ConnectionEstablished { .. } => panic!("different pool connected"),
-                    SwarmEvent::OutgoingConnectionError { .. } => break,
-                    _ => {},
-                },
-                event = b.select_next_some() => assert!(!matches!(event, SwarmEvent::ConnectionEstablished { .. })),
-            } }
-        }).await.unwrap();
-    }
-}
-#[tokio::test]
-async fn pool_transport_is_bidirectional_and_payload_ticket_survives_delivery() {
-    tokio::time::timeout(Duration::from_secs(45),async {
-        let budgets=Budgets::default();let mut a=swarm([1;32],[7;32],budgets.clone(),2,super::super::bans::IpBans::default()).unwrap();let mut b=swarm([1;32],[7;32],Budgets::default(),2,super::super::bans::IpBans::default()).unwrap();
-        let aa=listen(&mut a).await;let ba=listen(&mut b).await;
-        a.dial(libp2p::swarm::dial_opts::DialOpts::unknown_peer_id().address(ba).allocate_new_port().build()).unwrap();
-        b.dial(libp2p::swarm::dial_opts::DialOpts::unknown_peer_id().address(aa).allocate_new_port().build()).unwrap();let aid=*a.local_peer_id();let bid=*b.local_peer_id();
-        let settle=tokio::time::sleep(Duration::from_millis(300));tokio::pin!(settle);
-        loop{tokio::select!{_= &mut settle=>break,_=a.select_next_some()=>{},_=b.select_next_some()=>{}}}
-        assert!(a.is_connected(&bid));assert!(b.is_connected(&aid));
-        assert_eq!(a.network_info().connection_counters().num_established(),1);assert_eq!(b.network_info().connection_counters().num_established(),1);
-        let object=crate::storage::Object::content(&crate::codec::TxOnly{native:crate::codec::Blob(vec![41; 8*1024*1024-128])}).unwrap();
-        let key=object.key;let missing=crate::objects::Key::new(crate::objects::Kind::Coupon,[2;32]);
-        let get=Message::Get(vec![key,missing]);let reservation=(get.response_ceiling().unwrap()+ENVELOPE)*6;
-        let ticket=budgets.receive.reserve(reservation).unwrap();
-        a.behaviour_mut().bulk.send_request(&bid,Request{message:get,ticket});
-        b.behaviour_mut().control.send_request(&aid,Request{message:Message::Heads,ticket:budgets.control.reserve(CONTROL*6).unwrap()});
-        let mut response=None;let mut control_done=false;
-        while response.is_none()||!control_done{tokio::select!{
-            e=a.select_next_some()=> match e {
-                SwarmEvent::Behaviour(BehaviourEvent::Bulk(rpc::Event::OutboundFailure{error,..})) | SwarmEvent::Behaviour(BehaviourEvent::Control(rpc::Event::OutboundFailure{error,..}))=>panic!("A RPC failed: {error}"),
-                SwarmEvent::ConnectionClosed{cause,..}=>panic!("A lost settled link: {cause:?}"),
-                SwarmEvent::Behaviour(BehaviourEvent::Bulk(rpc::Event::InboundFailure{error,..})) | SwarmEvent::Behaviour(BehaviourEvent::Control(rpc::Event::InboundFailure{error,..}))=>panic!("A inbound failed: {error}"),
-                SwarmEvent::Behaviour(BehaviourEvent::Control(rpc::Event::Message{message:rpc::Message::Request{channel,request,..},..}))=>{a.behaviour_mut().control.send_response(channel,Packet::new(Message::Tips(vec![[7;32]]),request.ticket)).unwrap();},
-                SwarmEvent::Behaviour(BehaviourEvent::Bulk(rpc::Event::Message{message:rpc::Message::Response{response:packet,..},..}))=>response=Some(packet),_=>{}
-            },
-            e=b.select_next_some()=>match e {
-                SwarmEvent::Behaviour(BehaviourEvent::Bulk(rpc::Event::OutboundFailure{error,..})) | SwarmEvent::Behaviour(BehaviourEvent::Control(rpc::Event::OutboundFailure{error,..}))=>panic!("B RPC failed: {error}"),
-                SwarmEvent::ConnectionClosed{cause,..}=>panic!("B lost settled link: {cause:?}"),
-                SwarmEvent::Behaviour(BehaviourEvent::Bulk(rpc::Event::InboundFailure{error,..})) | SwarmEvent::Behaviour(BehaviourEvent::Control(rpc::Event::InboundFailure{error,..}))=>panic!("B inbound failed: {error}"),
-                SwarmEvent::Behaviour(BehaviourEvent::Bulk(rpc::Event::Message{message:rpc::Message::Request{channel,..},..}))=>{
-                    let ticket=budgets.serve.reserve(reservation).unwrap();
-                    b.behaviour_mut().bulk.send_response(channel,Packet::new(Message::Reply{objects:vec![object.clone()],missing:vec![missing],deferred:vec![]},ticket)).unwrap();
-                },
-                SwarmEvent::Behaviour(BehaviourEvent::Control(rpc::Event::Message{message:rpc::Message::Response{response,..},..}))=>{assert!(matches!(response.message(),Message::Tips(ids) if ids==vec![[7;32]]));control_done=true;},_=>{}
-            }
-        }}
-        let packet=response.unwrap();
-        assert_eq!(budgets.receive.used(),reservation);
-        if let (Message::Reply {objects: first,..}, Message::Reply {objects: second,..}) = (packet.message(),packet.message()) {
-            assert!(Arc::ptr_eq(&first[0].bytes, &second[0].bytes), "reading a packet twice must share its decoded payload");
-        } else { panic!("wrong reply"); }
-        match packet.message(){Message::Reply{objects,missing:absent,..}=>{assert_eq!(objects[0].bytes,object.bytes);assert_eq!(absent,vec![missing]);},_=>panic!("wrong reply")}
-        drop(packet);assert_eq!(budgets.receive.used(),0);
-    }).await.unwrap();
-}
-#[tokio::test]
-async fn codec_rejects_wrong_role_and_oversize_before_body_allocation() {
-    use rpc::Codec as _;
-    let budgets = Budgets::default();
-    for (length, tag) in [(16 * 1024 * 1024, 1), (128, 3), (2051, 1)] {
-        let mut codec = Codec {
-            budgets: budgets.clone(),
-            bulk: false,
-            expected: Some(Request {
-                message: Message::Heads,
-                ticket: budgets.control.reserve(4096).unwrap(),
-            }),
-        };
-        let mut wire = ((length + 2 + crate::VERSION.len() + crate::MIN_PEER_VERSION.len()) as u32)
-            .to_be_bytes()
-            .to_vec();
-        wire.push(crate::VERSION.len() as u8);
-        wire.extend(crate::VERSION.as_bytes());
-        wire.push(crate::MIN_PEER_VERSION.len() as u8);
-        wire.extend(crate::MIN_PEER_VERSION.as_bytes());
-        wire.push(tag);
-        assert!(codec
-            .read_response(
-                &StreamProtocol::new("/test"),
-                &mut libp2p::futures::io::Cursor::new(wire)
-            )
-            .await
-            .is_err());
-        assert_eq!(budgets.control.used(), 0);
-    }
-    let codec = Codec {
-        budgets: budgets.clone(),
-        bulk: false,
-        expected: Some(Request {
-            message: Message::Heads,
-            ticket: budgets.control.reserve(4096).unwrap(),
-        }),
-    };
-    assert!(codec.clone().expected.is_none());
-    drop(codec);
-    assert_eq!(budgets.control.used(), 0);
-}
+

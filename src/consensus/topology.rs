@@ -6,14 +6,14 @@ impl<S: Source> Validator<'_, '_, S> {
         match &core.job.parent {
             Parent::Root(a) => {
                 if a != &core.job.anchor {
-                    return Err(Error::Invalid("root anchor"));
+                    return Err(Error::CandidateRejected("root anchor"));
                 }
                 Ok(None)
             }
             Parent::Receipt(id) => {
                 let p = self.work(*id)?;
                 if p.job.anchor.height > core.job.anchor.height || p.id == core.id {
-                    return Err(Error::Invalid("primary edge"));
+                    return Err(Error::CandidateRejected("primary edge"));
                 }
                 Ok(Some(p))
             }
@@ -24,7 +24,30 @@ impl<S: Source> Validator<'_, '_, S> {
             return Ok(vec![]);
         }
         if core.job.uncles.0.len() > usize::from(self.view.profile.max_uncles) {
-            return Err(Error::Invalid("too many uncles"));
+            return Err(Error::CandidateRejected("too many uncles"));
+        }
+        if let Some(frame) = self
+            .facts
+            .branch()
+            .and_then(|branch| branch.frame(&core.id))
+            .filter(|frame| {
+                frame.checked_at <= self.view.now
+                    && frame.uncle_depth == self.view.profile.uncle_depth
+            })
+            .cloned()
+        {
+            self.require(&frame.trace)?;
+            return frame
+                .uncles
+                .iter()
+                .map(|uncle| {
+                    self.facts
+                        .work
+                        .get(&uncle.id)
+                        .cloned()
+                        .ok_or(Error::Invalid("missing verified uncle"))
+                })
+                .collect();
         }
         let mut ancestors = Vec::new();
         let mut cursor = self.parent(core)?;
@@ -36,7 +59,7 @@ impl<S: Source> Validator<'_, '_, S> {
                 None => break,
             };
             if !ids.insert(ancestor.id) {
-                return Err(Error::Invalid("support cycle"));
+                return Err(Error::CandidateRejected("support cycle"));
             }
             cursor = if ancestors.len() + 1 < depth {
                 self.parent(&ancestor)?
@@ -47,121 +70,72 @@ impl<S: Source> Validator<'_, '_, S> {
         }
         let mut uncles = Vec::new();
         for id in &core.job.uncles.0 {
-            let u = self.work(*id)?;
+            let u = self.load_uncle(core, *id, Self::work)?;
             if u.id == core.id
                 || ancestors
                     .iter()
                     .any(|a| a.id == u.id || a.job.uncles.0.contains(id))
             {
-                return Err(Error::Invalid("recent duplicate uncle"));
+                return Err(Error::CandidateRejected("recent duplicate uncle"));
             }
             if !ancestors
                 .iter()
-                .any(|a| a.job.parent == u.job.parent && a.job.anchor == u.job.anchor)
+                .any(|a| a.job.matches_uncle(&u.job, core.job.anchor.height))
             {
-                return Err(Error::Invalid("uncle sibling relation"));
+                return Err(Error::CandidateRejected("uncle sibling relation"));
             }
             uncles.push(u);
         }
         Ok(uncles)
     }
-    pub(super) fn contributions_bounded(
+    pub(super) fn payout_contributions(
         &mut self,
         parent: &Parent,
         anchor: u64,
-        limit: Option<usize>,
-        work_limit: Option<u128>,
-        primary_limit: Option<usize>,
+        mut slots: usize,
+        work_limit: u128,
     ) -> Result<Vec<(Arc<Work>, u8)>> {
-        if let Parent::Receipt(tip) = parent {
-            let reusable = self.facts.topology.as_ref().is_some_and(|ledger| {
-                ledger.height == anchor
-                    && ledger
-                        .frames
-                        .front()
-                        .is_some_and(|frame| frame.id() == *tip)
-            });
-            if reusable {
-                let low = self.view.profile.finance_low(anchor);
-                let limits = ledger::WindowLimits {
-                    primary_limit: primary_limit.unwrap_or(usize::MAX),
-                    receipt_limit: limit.unwrap_or(usize::MAX),
-                    work_limit,
-                };
-                let selected =
-                    Arc::make_mut(self.facts.topology.as_mut().unwrap()).window_ids(low, limits)?;
-                let selected: BTreeSet<_> = selected.into_iter().collect();
-                let ledger = self.facts.topology.as_ref().unwrap().clone();
-                let mut out = Vec::new();
-                for frame in &ledger.frames {
-                    self.require(&frame.financial_trace)?;
-                    for entry in frame.contributions() {
-                        if selected.contains(&entry.id) {
-                            out.push((self.work(entry.id)?, entry.class));
-                            if out.len() == selected.len() {
-                                return Ok(out);
-                            }
-                        }
-                    }
-                }
-                if let Some(boundary) = ledger.boundary {
-                    self.work(boundary)?;
-                }
-                return Ok(out);
-            }
-        }
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut primary = BTreeSet::new();
         let mut total_work = 0u128;
-        let mut primary_count = 0usize;
-        let mut cursor = match parent {
-            Parent::Root(a) => {
-                self.view.anchor(a)?;
-                return Ok(out);
-            }
-            Parent::Receipt(id) => Some(self.work(*id)?),
-        };
+        let mut cursor = parent.clone();
         let low = self.view.profile.finance_low(anchor);
         let mut previous = anchor;
-        while let Some(core) = cursor {
-            self.budget.check()?;
-            if !primary.insert(core.id) || core.job.anchor.height > previous {
-                return Err(Error::Invalid("spine cycle/regression"));
+        while slots > 0 {
+            let core = match cursor {
+                Parent::Root(anchor) => {
+                    self.view.anchor(&anchor)?;
+                    break;
+                }
+                Parent::Receipt(id) => self.work(id)?,
+            };
+            let height = core.job.anchor.height;
+            if height > previous {
+                return Err(Error::CandidateRejected("spine cycle/regression"));
             }
-            if primary_limit.is_some_and(|limit| primary_count == limit) {
+            if height < low {
                 break;
             }
-            primary_count += 1;
-            previous = core.job.anchor.height;
-            if previous < low {
-                break;
-            }
-            let mut candidates = vec![(core.clone(), 0)];
-            candidates.extend(self.uncles(&core)?.into_iter().map(|u| (u, 1)));
-            for (item, class) in candidates {
+            previous = height;
+            let uncles = self.uncles(&core)?;
+            let candidates = std::iter::once((core.clone(), 0))
+                .chain(uncles.into_iter().map(|uncle| (uncle, 1)));
+            for (item, class) in candidates.take(slots) {
                 if !seen.insert(item.id) {
-                    return Err(Error::Invalid("duplicate contribution"));
+                    return Err(Error::CandidateRejected("duplicate contribution"));
                 }
-                if item.job.anchor.height < low {
+                slots -= 1;
+                let next_work = total_work + u128::from(item.job.difficulty);
+                if item.job.anchor.height < low || (class == 1 && next_work > work_limit) {
                     continue;
                 }
-                if class == 1
-                    && work_limit.is_some_and(|limit| {
-                        total_work.saturating_add(u128::from(item.job.difficulty)) > limit
-                    })
-                {
-                    continue;
-                }
-                total_work = total_work
-                    .checked_add(u128::from(item.job.difficulty))
-                    .ok_or(Error::Invalid("window work overflow"))?;
+                total_work = next_work;
                 out.push((item, class));
-                if limit == Some(out.len()) || work_limit.is_some_and(|limit| total_work >= limit) {
+                if total_work >= work_limit {
                     return Ok(out);
                 }
             }
-            cursor = self.parent(&core)?;
+            cursor = core.job.parent.clone();
         }
         Ok(out)
     }
@@ -174,10 +148,8 @@ impl<S: Source> Validator<'_, '_, S> {
         if let Some(value) = self.facts.historical.get(&key) {
             return Ok(*value);
         }
-        self.budget.query()?;
-        let value = self.view.unspent(anchor, c)?;
-        self.facts.historical.insert(key, value);
-        Ok(value)
+        self.historical_unspent_points([(anchor, c)])?;
+        Ok(self.facts.historical[&key])
     }
 
     pub(super) fn historical_unspent_many(
@@ -185,116 +157,145 @@ impl<S: Source> Validator<'_, '_, S> {
         anchor: &Anchor,
         commitments: &[secp::pedersen::Commitment],
     ) -> Result<()> {
-        const BATCH: usize = 256;
-        let missing: Vec<_> = commitments
-            .iter()
-            .copied()
-            .filter(|commitment| {
+        self.historical_unspent_points(commitments.iter().copied().map(|key| (anchor, key)))
+    }
+
+    pub(super) fn historical_unspent_points<'p>(
+        &mut self,
+        points: impl IntoIterator<Item = (&'p Anchor, secp::pedersen::Commitment)>,
+    ) -> Result<()> {
+        let mut missing: Vec<_> = points
+            .into_iter()
+            .filter(|(anchor, key)| {
                 !self
                     .facts
                     .historical
-                    .contains_key(&(anchor.height, anchor.hash, commitment.0))
+                    .contains_key(&(anchor.height, anchor.hash, key.0))
             })
             .collect();
-        for chunk in missing.chunks(BATCH) {
-            for _ in chunk {
-                self.budget.query()?;
-            }
-            let values = self.view.unspent_many(anchor, chunk)?;
-            if values.len() != chunk.len() {
-                return Err(Error::Invalid("historical output result shape"));
-            }
-            for (commitment, value) in chunk.iter().zip(values) {
-                self.facts
-                    .historical
-                    .insert((anchor.height, anchor.hash, commitment.0), value);
-            }
+        missing.sort_unstable_by_key(|(anchor, key)| (anchor.height, anchor.hash, key.0));
+        missing.dedup();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        self.budget.check()?;
+        // Rewind native history once for the whole group of missing points.
+        let first = missing[0].0;
+        let values = if first == missing.last().unwrap().0 {
+            let keys: Vec<_> = missing.iter().map(|(_, key)| *key).collect();
+            self.view
+                .unspent_groups(&[(first, &keys)], &mut self.facts.output_history)?
+        } else {
+            let groups: Vec<_> = missing
+                .iter()
+                .map(|(anchor, key)| (*anchor, std::slice::from_ref(key)))
+                .collect();
+            self.view.unspent_groups(&groups, &mut self.facts.output_history)?
+        };
+        if values.len() != missing.len() {
+            return Err(Error::Invalid("historical output result shape"));
+        }
+        for ((anchor, key), value) in missing.iter().zip(values) {
+            self.facts
+                .historical
+                .insert((anchor.height, anchor.hash, key.0), value);
+        }
+        self.budget.check()
+    }
+    fn check_inventory_anchor(&mut self, anchor: &Anchor) -> Result<()> {
+        let key = (anchor.height, anchor.hash);
+        if !self.checked_inventory_anchors.contains(&key) {
+            self.view.anchor(anchor)?;
+            self.checked_inventory_anchors.insert(key);
         }
         Ok(())
     }
-    pub(super) fn registration(
-        &mut self,
-        work: &Work,
-    ) -> Result<(Arc<Registration>, Arc<Inventory>)> {
-        if let Some(facts) = self
+
+    pub(super) fn inventory(&mut self, work: &Work) -> Result<Arc<CheckedInventory>> {
+        let job = work.job();
+        let inventory = job.inventory;
+        self.check_inventory_anchor(&job.anchor)?;
+        if let Some(known) = self.facts.catalogues.get(&inventory).cloned() {
+            self.inventory_context(job, &known.inventory)?;
+            self.require(&known.trace)?;
+            return Ok(known);
+        }
+        let inv: Inventory = self.object(inventory)?;
+        self.inventory_context(job, &inv)?;
+        let rows = usize::from(self.view.profile.coupon_rows());
+        if self
             .facts
-            .registrations
-            .get(&work.job.registration)
-            .cloned()
+            .catalogue_scan
+            .as_ref()
+            .is_none_or(|scan| scan.inventory != inventory)
         {
-            let RegistrationFacts {
-                registration: r,
-                inventory: inv,
-                trace,
-            } = facts;
-            if r.fields.owner != work.job.account || r.fields.birth != work.job.anchor {
-                return Err(Error::Invalid("registration relation"));
-            }
-            self.require(&trace)?;
-            return Ok((r, inv));
+            self.facts.catalogue_scan = Some(CatalogueScan {
+                inventory,
+                pages: inv.pages.into(),
+                next: 0,
+                commitments: BTreeSet::new(),
+                excesses: BTreeSet::new(),
+            });
         }
-        let mark = self.traces.len();
-        let r: Registration = self.object(work.job.registration)?;
-        if r.fields.pool_id != self.view.profile.pool_id
-            || r.fields.owner != work.job.account
-            || r.fields.birth != work.job.anchor
-        {
-            return Err(Error::Invalid("registration relation"));
-        }
-        self.view.anchor(&r.fields.birth)?;
-        let public = native::public_key(r.fields.owner)?;
-        if !native::signature_valid(r.signature, id(&r.fields)?, &public) {
-            return Err(Error::Invalid("registration signature"));
-        }
-        let inv: Inventory = self.object(r.fields.inventory)?;
-        if inv.owner != r.fields.owner {
-            return Err(Error::Invalid("inventory context"));
-        }
-        let base = (self.view.profile.unit_budget.ilog2() + 1) as usize;
-        if inv.rows.0.len() != base + 3 {
-            return Err(Error::Invalid("inventory row count"));
-        }
-        let mut cs = BTreeSet::new();
-        let mut es = BTreeSet::new();
-        for (index, row) in inv.rows.0.iter().enumerate() {
+        loop {
             self.budget.check()?;
-            let (family, level) = if index < base {
-                (0, index)
-            } else {
-                (1, index - base)
-            };
-            if row.family != family
-                || row.row as usize != level
-                || row.coupon_ids.0.len() != crate::codec::COUPON_LEAVES_PER_ROW
-            {
-                return Err(Error::Invalid("inventory matrix"));
+            let next = self.facts.catalogue_scan.as_ref().unwrap().next;
+            if next == inv.pages.len() {
+                break;
             }
-            for id in &row.coupon_ids.0 {
-                let material = self.coupon(*id)?;
-                if !cs.insert(material.output.commitment().0)
-                    || !es.insert(material.kernel.excess.0)
-                {
-                    return Err(Error::Invalid("inventory C/E uniqueness"));
+            let key = Key::new(Kind::CouponPage, inv.pages[next]);
+            let points = self.coupon_page_points(key)?;
+            // Promotion still needs the exact payload of every page,
+            // including pages whose points came from a warm cache.
+            self.acquired.insert(key);
+            if points.len() != rows {
+                return Err(Error::CandidateRejected("inventory page width"));
+            }
+            let scan = self.facts.catalogue_scan.as_mut().unwrap();
+            for &(commitment, excess) in points.iter() {
+                if !scan.commitments.insert(commitment) || !scan.excesses.insert(excess) {
+                    return Err(Error::CandidateRejected("inventory C/E uniqueness"));
                 }
             }
+            scan.next += 1;
         }
-
-        let facts = (Arc::new(r), Arc::new(inv));
-        let trace = Trace::join(self.traces[mark..].iter().cloned());
-        self.traces.truncate(mark);
-        self.traces.push(trace.clone());
-        let registration = RegistrationFacts {
-            registration: facts.0.clone(),
-            inventory: facts.1.clone(),
+        self.facts.catalogue_scan = None;
+        let trace = self.facts.leaves[&Key::new(Kind::Inventory, inventory)].clone();
+        let checked = Arc::new(CheckedInventory {
+            inventory: inv,
             trace,
-        };
-        self.facts.registration_bytes = self
-            .facts
-            .registration_bytes
-            .saturating_add(registration.bytes());
-        self.facts
-            .registrations
-            .insert(work.job.registration, registration);
-        Ok(facts)
+        });
+        self.facts.catalogues.insert(inventory, checked.clone());
+        Ok(checked)
+    }
+
+    fn inventory_context(&mut self, job: &Job, inventory: &Inventory) -> Result<()> {
+        if inventory.owner != job.account
+            || !self
+                .view
+                .profile
+                .coupon_epoch_valid(inventory.epoch.height, job.anchor.height)
+        {
+            return Err(Error::CandidateRejected("inventory context"));
+        }
+        self.check_inventory_anchor(&inventory.epoch)
+    }
+
+    fn coupon_page_points(&mut self, key: Key) -> Result<Arc<[(Point, Point)]>> {
+        if let Some(points) = self.facts.coupon_pages.get(&key.id) {
+            return Ok(points.clone());
+        }
+        let bytes = self.source.read(key)?;
+        self.budget.check()?;
+        let points = CouponPage::encoded_coupons(&bytes)?
+            .into_iter()
+            .map(|coupon| {
+                let (output, kernel) = native::reward_bytes(coupon.output, coupon.kernel)
+                    .map_err(native::candidate_data_error)?;
+                Ok((output.commitment().0, kernel.excess.0))
+            })
+            .collect::<Result<Arc<[_]>>>()?;
+        self.facts.coupon_pages.insert(key.id, points.clone());
+        Ok(points)
     }
 }

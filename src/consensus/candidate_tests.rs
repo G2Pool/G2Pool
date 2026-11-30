@@ -1,0 +1,282 @@
+use super::*;
+use crate::storage::Object;
+
+#[test]
+fn wrong_native_counts_are_rejected_before_charging_full_validation() {
+    use crate::node::tests::{mine_template, prepare_template, setup};
+    use grin_core::core::pmmr::{insertion_to_pmmr_index, n_leaves};
+
+    let (mut node, signer, payments, _dir) = setup();
+    let mut template =
+        prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
+    let size = &mut template.block.header.output_mmr_size;
+    *size = insertion_to_pmmr_index(n_leaves(*size) + 1);
+    let (tip, objects) = mine_template(&mut template);
+    let staged = node.prepare_stage(objects).unwrap().run().unwrap();
+    node.finish_stage(staged).unwrap();
+
+    let view = node.view().unwrap();
+    let mut validator =
+        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+    assert!(matches!(
+        validator.full_check(tip),
+        Err(Error::CandidateRejected("reward append roots"))
+    ));
+}
+
+#[test]
+fn native_winner_rejects_a_transaction_offset_that_changes_the_proved_body() {
+    use crate::node::tests::{
+        mine_winning_template, prepare_template, rebind_template, setup_with_difficulty,
+    };
+    use grin_keychain::BlindingFactor;
+    use grin_util::secp::key::ONE_KEY;
+
+    let (mut node, signer, payments, _dir) = setup_with_difficulty(Some(10_240));
+    let mut template =
+        prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
+    let transaction = Transaction {
+        offset: BlindingFactor::from_secret_key(ONE_KEY),
+        ..Transaction::empty()
+    };
+    let object = Object::content(&TxOnly {
+        native: Blob(native::native_bytes(&transaction).unwrap()),
+    })
+    .unwrap();
+    template.material.retain(|object| object.key.kind != Kind::Transaction);
+    template.job.transaction_only = object.key.id;
+    template.material.push(object);
+    rebind_template(&node, &signer, &mut template);
+    let (tip, objects) = mine_winning_template(&mut template);
+    let staged = node.prepare_stage(objects).unwrap().run().unwrap();
+    node.finish_stage(staged).unwrap();
+
+    let view = node.view().unwrap();
+    let mut validator =
+        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+    assert!(matches!(
+        validator.full_check(tip),
+        Err(Error::CandidateRejected("transaction offset"))
+    ));
+}
+
+#[test]
+fn losing_share_rejects_inflated_finder_fees_without_matching_hidden_kernels() {
+    use crate::node::tests::{
+        mine_template, native_reward_key, prepare_template, setup_with_difficulty,
+    };
+    use grin_core::core::Transaction;
+
+    let (mut node, signer, payments, _dir) = setup_with_difficulty(Some(10_240));
+    let mut template =
+        prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
+    let original_proof: RewardAppend = decode(
+        &template
+            .material
+            .iter()
+            .find(|object| object.key.kind == Kind::RewardAppend)
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    let bitmap = Hash::from_vec(&original_proof.bitmap_root);
+    let (_, key) = native_reward_key(96_500);
+    let inflated_value = template.job.finder_value + 1_000;
+    let inflated = signer.reward(inflated_value, key).unwrap();
+    let finder_obj = Object::content(&Reward {
+        output: Blob(native::native_bytes(&inflated.output).unwrap()),
+        kernel: Blob(native::native_bytes(&inflated.kernel).unwrap()),
+    })
+    .unwrap();
+    let view = node.view().unwrap();
+    let parent = view.anchor(&template.job.anchor).unwrap();
+    let peaks = view.parent_peaks(&parent).unwrap();
+    let proof = RewardAppend::from_parts(
+        &parent,
+        &[inflated.output],
+        &[inflated.output],
+        &[],
+        bitmap,
+    )
+    .unwrap();
+    let proof_obj = Object::content(&proof).unwrap();
+
+    template.material.retain(|object| {
+        !matches!(object.key.kind, Kind::Finder | Kind::RewardAppend)
+    });
+    template.job.finder_value = inflated_value;
+    template.job.finder_reward = finder_obj.key.id;
+    template.job.reward_append = proof_obj.key.id;
+    template.material.push(finder_obj);
+    template.material.push(proof_obj);
+    template.job_signature = signer.sign_job(&template.job).unwrap();
+    let offset = BlindingFactor::from_slice(
+        &template.job.offset(&template.job_signature).unwrap(),
+    );
+    let binding = native::binding_kernel(
+        &offset,
+        &parent.total_kernel_offset,
+        &BlindingFactor::from_slice(&template.job.tx_offset),
+    )
+    .unwrap();
+    template.block.header.total_kernel_offset = offset;
+    proof.apply_roots_for_test(
+        &parent,
+        &peaks,
+        &mut template.block.header,
+        &[inflated.output],
+        &[inflated.kernel, binding],
+    );
+
+    let (tip, objects) = mine_template(&mut template);
+    let staged = node.prepare_stage(objects).unwrap().run().unwrap();
+    node.finish_stage(staged).unwrap();
+
+    let view = node.view().unwrap();
+    let mut validator =
+        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+    assert!(matches!(
+        validator.full_check(tip),
+        Err(Error::CandidateRejected("finder allocation"))
+    ));
+}
+
+#[test]
+fn losing_share_rejects_a_revealed_kernel_locked_past_its_height() {
+    use crate::node::tests::{mine_losing_template, prepare_template, setup_with_difficulty};
+    use grin_core::core::{
+        pmmr::{insertion_to_pmmr_index, n_leaves},
+        FeeFields, KernelFeatures,
+    };
+    use grin_util::secp::{key::ONE_KEY, ContextFlag, Secp256k1};
+
+    let (mut node, signer, payments, _dir) = setup_with_difficulty(Some(10_240));
+    let mut template =
+        prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
+    let view = node.view().unwrap();
+    let parent = view.anchor(&template.job.anchor).unwrap();
+    let peaks = view.parent_peaks(&parent).unwrap();
+    let old_append = template
+        .material
+        .iter_mut()
+        .find(|object| object.key.kind == Kind::RewardAppend)
+        .unwrap();
+    let previous: RewardAppend = decode(&old_append.bytes).unwrap();
+    let hidden = native::sign_kernel(
+        &Secp256k1::with_caps(ContextFlag::Commit),
+        ONE_KEY,
+        KernelFeatures::HeightLocked {
+            fee: FeeFields::zero(),
+            lock_height: template.block.header.height + 1,
+        },
+        None,
+    )
+    .unwrap();
+    let outputs = template.block.outputs().to_vec();
+    let proof = RewardAppend::from_parts(
+        &parent,
+        &outputs,
+        &outputs,
+        &[hidden],
+        Hash::from_vec(&previous.bitmap_root),
+    )
+    .unwrap();
+    *old_append = Object::content(&proof).unwrap();
+    template.job.reward_append = old_append.key.id;
+    template.job_signature = signer.sign_job(&template.job).unwrap();
+    let offset = BlindingFactor::from_slice(&template.job.offset(&template.job_signature).unwrap());
+    let binding =
+        native::binding_kernel(&offset, &parent.total_kernel_offset, &BlindingFactor::zero())
+            .unwrap();
+    let mut expected_kernels: Vec<_> = template
+        .block
+        .kernels()
+        .iter()
+        .copied()
+        .filter(TxKernel::is_coinbase)
+        .collect();
+    expected_kernels.push(binding);
+    let header = &mut template.block.header;
+    header.total_kernel_offset = offset;
+    header.kernel_mmr_size = insertion_to_pmmr_index(n_leaves(header.kernel_mmr_size) + 1);
+    proof.apply_roots_for_test(&parent, &peaks, header, &outputs, &expected_kernels);
+    let (tip, objects) = mine_losing_template(&mut template);
+    let staged = node.prepare_stage(objects).unwrap().run().unwrap();
+    node.finish_stage(staged).unwrap();
+
+    let view = node.view().unwrap();
+    let mut validator =
+        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+    assert!(matches!(
+        validator.full_check(tip),
+        Err(Error::CandidateRejected("kernel lock height"))
+    ));
+}
+
+#[test]
+fn mined_template_preserves_grin_kernels_with_shared_excess() {
+    use crate::node::tests::{
+        mine_winning_template, native_block, native_reward_key, prepare_template, setup,
+    };
+    use grin_core::{
+        core::{transaction::aggregate, FeeFields, KernelFeatures, Weighting},
+        libtx::{build, tx_fee, ProofBuilder},
+    };
+    use grin_keychain::BlindingFactor;
+    use grin_util::secp::key::ONE_KEY;
+
+    let (mut node, signer, payments, _dir) = setup();
+    let funding = 96_000;
+    for child in funding..funding + 5 {
+        let block = native_block(&node, &node.chain.head_header().unwrap(), child);
+        node.chain
+            .process_block(block, grin_chain::Options::MINE)
+            .unwrap();
+    }
+    let subsidy = node.profile.subsidy;
+    let spend = |index| {
+        let (keys, input) = native_reward_key(funding + index);
+        let (_, output) = native_reward_key(funding + 10 + index);
+        let builder = ProofBuilder::new(&keys);
+        let fee = tx_fee(1, 1, 1) + u64::from(index);
+        let kernel = crate::wallet::kernel(
+            ONE_KEY,
+            KernelFeatures::Plain {
+                fee: FeeFields::new(0, fee).unwrap(),
+            },
+        )
+        .unwrap();
+        let transfer = [
+            build::coinbase_input(subsidy, input),
+            build::output(subsidy - fee, output),
+        ];
+        build::transaction_with_kernel(
+            &transfer,
+            kernel,
+            BlindingFactor::from_secret_key(ONE_KEY),
+            &keys,
+            &builder,
+        )
+        .unwrap()
+    };
+    let tx = aggregate(&[spend(0), spend(1)]).unwrap();
+    tx.validate(Weighting::AsTransaction).unwrap();
+    let kernels: [TxKernel; 2] = tx.kernels().try_into().unwrap();
+    assert_eq!(kernels[0].excess, kernels[1].excess);
+    assert_ne!(kernels[0], kernels[1]);
+    let mut template = prepare_template(&mut node, &signer, &payments, tx).unwrap();
+    let (tip, objects) = mine_winning_template(&mut template);
+    let staged = node.prepare_stage(objects).unwrap().run().unwrap();
+    node.finish_stage(staged).unwrap();
+    let view = node.view().unwrap();
+    let mut validator =
+        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+    let reconstructed = validator.full_check(tip).unwrap().expect("native winner");
+    assert!(kernels
+        .iter()
+        .all(|kernel| reconstructed.kernels().contains(kernel)));
+    assert_eq!(
+        native::native_bytes(&reconstructed).unwrap(),
+        native::native_bytes(&template.block).unwrap()
+    );
+}

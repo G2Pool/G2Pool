@@ -1,28 +1,55 @@
 use super::*;
 
 pub const NATIVE_CODEC: u32 = 1000;
-const BOOTSTRAP_MAX_AGE_SECONDS: u64 = 4 * 60;
-const ALTERNATIVE_MAX_AGE_SECONDS: u64 = 20 * 60;
-pub(crate) const MAX_ANCHOR_TIMESTAMP_DEVIATION: u64 = 3 * 60 * 60;
+pub(crate) const IDLE_RETARGET_BLOCKS: u64 = 6;
+pub(super) const MAX_PAYOUT_RECEIPTS: usize = 2048;
 
-pub fn payout_precision(receipts: usize, reserved_weight: u64) -> Result<u16> {
-    let mut best = None;
-    for bits in 0..=15 {
-        let units = 1u16 << bits;
-        let outputs = crate::consensus::output_bound(units, receipts) as u64;
-        let weight = outputs * (consensus::OUTPUT_WEIGHT + consensus::KERNEL_WEIGHT)
-            + consensus::OUTPUT_WEIGHT
-            + 2 * consensus::KERNEL_WEIGHT;
-        if weight <= reserved_weight {
-            best = Some(units);
-        } else {
-            break;
-        }
+const PAYOUT_OUTPUT_WEIGHT: u64 = consensus::OUTPUT_WEIGHT + consensus::KERNEL_WEIGHT;
+const PAYOUT_OVERHEAD_WEIGHT: u64 = consensus::OUTPUT_WEIGHT + 2 * consensus::KERNEL_WEIGHT;
+
+// Grin 5.5.2 allows four times its compact message estimate. Compact
+// blocks carry full coinbase pairs and a short ID for every other kernel.
+const COMPACT_BLOCK_LIMIT: u64 =
+    4 * (consensus::MAX_BLOCK_WEIGHT / consensus::OUTPUT_WEIGHT * 708 / 10);
+const PUBLIC_PAYOUT_RESERVATION: u64 = {
+    use grin_util::secp::constants::{
+        AGG_SIGNATURE_SIZE, MAX_PROOF_SIZE, PEDERSEN_COMMITMENT_SIZE,
+    };
+
+    // The compact body has three counts. Its header also carries a nonce.
+    let fixed_bytes = MAX_SHARE_HEADER_BYTES as u64 + 4 * 8;
+    let pair_bytes = (2 + 2 * PEDERSEN_COMMITMENT_SIZE + 8 + MAX_PROOF_SIZE + AGG_SIGNATURE_SIZE)
+        as u64;
+    // Spending weight on a reward pair displaces this many short-ID bytes
+    // from a block otherwise filled with plain kernels.
+    let short_id_bytes = grin_core::core::id::SHORT_ID_SIZE as u64;
+    let kernel_bytes_per_weight = short_id_bytes / consensus::KERNEL_WEIGHT;
+    assert!(short_id_bytes.is_multiple_of(consensus::KERNEL_WEIGHT));
+    let kernel_only_bytes = consensus::MAX_BLOCK_WEIGHT * kernel_bytes_per_weight;
+    let extra_per_pair = pair_bytes - PAYOUT_OUTPUT_WEIGHT * kernel_bytes_per_weight;
+    let pairs = (COMPACT_BLOCK_LIMIT - fixed_bytes - kernel_only_bytes) / extra_per_pair;
+    pairs * PAYOUT_OUTPUT_WEIGHT + consensus::KERNEL_WEIGHT
+};
+
+fn payout_reservation(network: global::ChainTypes) -> u64 {
+    match network {
+        global::ChainTypes::Mainnet | global::ChainTypes::Testnet => PUBLIC_PAYOUT_RESERVATION,
+        _ => global::TESTING_MAX_BLOCK_WEIGHT,
     }
-    best.ok_or(Error::Invalid("native payout reservation too small"))
 }
 
-#[derive(Debug, Clone)]
+pub fn payout_precision(reserved_weight: u64) -> Result<u16> {
+    let units = reserved_weight
+        .checked_sub(PAYOUT_OVERHEAD_WEIGHT)
+        .ok_or(Error::Invalid("native payout reservation too small"))?
+        / PAYOUT_OUTPUT_WEIGHT;
+    u16::try_from(units)
+        .ok()
+        .filter(|units| *units > 0)
+        .ok_or(Error::Invalid("native payout precision"))
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
     pub pool_id: Id,
     pub network: global::ChainTypes,
@@ -32,8 +59,13 @@ pub struct Profile {
     pub unit_budget: u16,
     pub share_divisor: u64,
     pub share_target_seconds: u16,
-    pub share_window: u32,
+    pub(crate) retarget_receipts: usize,
+    pub(crate) payout_receipts: usize,
     pub lifetime: u64,
+    #[cfg(test)]
+    pub(crate) fixture_score_receipts: Option<usize>,
+    #[cfg(test)]
+    fixture_maturity: Option<u64>,
     pub uncle_depth: u8,
     pub max_uncles: u8,
     pub future_seconds: u32,
@@ -42,18 +74,23 @@ pub struct Profile {
 }
 impl Profile {
     pub fn new(genesis: Id, kind: global::ChainTypes, pool: &crate::pool::Pool) -> Self {
-        let (receipts, share_window, lifetime, edge_bits, proof_size) = match kind {
-            global::ChainTypes::Mainnet | global::ChainTypes::Testnet => (512, 2160, 2160, 32, 42),
-            global::ChainTypes::AutomatedTesting => (8, 3, 3, 10, 8),
-            global::ChainTypes::UserTesting => (8, 3, 3, 15, 42),
-        };
-        let weight = if matches!(
-            kind,
-            global::ChainTypes::Mainnet | global::ChainTypes::Testnet
-        ) {
-            consensus::MAX_BLOCK_WEIGHT / 2
-        } else {
-            global::TESTING_MAX_BLOCK_WEIGHT
+        let (retarget_receipts, payout_receipts, lifetime, edge_bits, proof_size) = match kind {
+            global::ChainTypes::Mainnet | global::ChainTypes::Testnet => {
+                // Reserve six nominal hours of maturity for inventory reuse.
+                (
+                    2160,
+                    MAX_PAYOUT_RECEIPTS,
+                    consensus::COINBASE_MATURITY - 360,
+                    MAINNET_POOL_EDGE_BITS,
+                    consensus::PROOFSIZE as u16,
+                )
+            }
+            global::ChainTypes::AutomatedTesting => {
+                (3, 3, 3, 10, global::AUTOMATED_TESTING_PROOF_SIZE as u16)
+            }
+            global::ChainTypes::UserTesting => {
+                (3, 3, 3, 15, global::USER_TESTING_PROOF_SIZE as u16)
+            }
         };
         Self {
             pool_id: pool.id(genesis),
@@ -61,33 +98,31 @@ impl Profile {
             genesis,
             subsidy: 60_000_000_000,
             finder_floor: 1,
-            unit_budget: payout_precision(receipts, weight)
+            unit_budget: payout_precision(payout_reservation(kind))
                 .expect("supported native payout reservation"),
-            share_divisor: 512,
+            share_divisor: 4_096,
             share_target_seconds: 10,
-            share_window,
+            retarget_receipts,
+            payout_receipts,
             lifetime,
+            #[cfg(test)]
+            fixture_score_receipts: None,
+            #[cfg(test)]
+            fixture_maturity: None,
             uncle_depth: 8,
-            max_uncles: 8,
+            max_uncles: MAX_JOB_UNCLES as u8,
             future_seconds: 300,
             edge_bits,
             proof_size,
         }
     }
-    pub fn work_window_limit(&self) -> usize {
-        self.share_window as usize
+    pub fn receipt_window(&self) -> usize {
+        self.payout_receipts
     }
-    pub fn bootstrap_age(&self) -> u64 {
-        BOOTSTRAP_MAX_AGE_SECONDS.div_ceil(consensus::BLOCK_TIME_SEC)
-    }
-    pub fn alternative_age(&self) -> u64 {
-        ALTERNATIVE_MAX_AGE_SECONDS.div_ceil(consensus::BLOCK_TIME_SEC)
-    }
-    pub fn window_seconds(&self) -> u64 {
-        u64::from(self.share_window) * u64::from(self.share_target_seconds)
-    }
-    pub fn anchor_window(&self) -> u64 {
-        (4 * self.window_seconds()).div_ceil(consensus::BLOCK_TIME_SEC)
+    #[cfg(test)]
+    pub(crate) fn set_receipt_windows(&mut self, receipts: usize) {
+        self.retarget_receipts = receipts;
+        self.payout_receipts = receipts.min(MAX_PAYOUT_RECEIPTS);
     }
     pub fn payout_work_limit(&self, network_difficulty: u64) -> Result<u128> {
         u128::from(network_difficulty)
@@ -95,21 +130,60 @@ impl Profile {
             .ok_or(Error::Invalid("payout work window overflow"))
     }
     pub fn payout_weight_reservation(&self) -> u64 {
-        if matches!(
-            self.network,
-            global::ChainTypes::Mainnet | global::ChainTypes::Testnet
-        ) {
-            consensus::MAX_BLOCK_WEIGHT / 2
-        } else {
-            global::max_block_weight()
-        }
+        payout_reservation(self.network)
     }
     pub fn finance_low(&self, anchor: u64) -> u64 {
         anchor.saturating_sub(self.lifetime - 1)
     }
+    fn coinbase_maturity(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(maturity) = self.fixture_maturity {
+            return maturity;
+        }
+        match self.network {
+            global::ChainTypes::AutomatedTesting => global::AUTOMATED_TESTING_COINBASE_MATURITY,
+            global::ChainTypes::UserTesting => global::USER_TESTING_COINBASE_MATURITY,
+            _ => consensus::COINBASE_MATURITY,
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn extend_finance_fixture(&mut self, lifetime: u64) {
+        // Fixtures that never spend pool rewards can exercise longer receipt
+        // histories than the testing networks' real three-block maturity.
+        self.fixture_maturity = None;
+        self.fixture_maturity = Some(lifetime.saturating_add(self.coinbase_maturity()));
+        self.lifetime = lifetime;
+    }
+    pub fn required_native_history(&self) -> u64 {
+        // The oldest job and its oldest allocated receipt each contribute at
+        // most one finance window. The latter determines the birth UTXO check.
+        self.lifetime.saturating_sub(1).saturating_mul(2)
+    }
+    pub fn coupon_epoch_valid(&self, epoch: u64, birth: u64) -> bool {
+        // Reserve the receipt's entire finance horizon before maturity.
+        self.lifetime != 0
+            && birth
+                .checked_sub(epoch)
+                .zip(self.coinbase_maturity().checked_sub(self.lifetime))
+                .is_some_and(|(age, allowed)| age <= allowed)
+    }
     pub fn work_low(&self, anchor: u64) -> u64 {
+        const SCORE_ANCHORS: u64 = 64;
         self.finance_low(anchor)
-            .max(anchor.saturating_sub(self.anchor_window()))
+            .max(anchor.saturating_sub(SCORE_ANCHORS - 1))
+    }
+    pub(crate) fn score_weight(offset: u64) -> u128 {
+        const SCORE_TAPER_ANCHORS: u64 = 16;
+        u128::from(offset)
+            .saturating_add(1)
+            .min(u128::from(SCORE_TAPER_ANCHORS))
+    }
+    pub(crate) fn score_receipt_limit(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limit) = self.fixture_score_receipts {
+            return limit;
+        }
+        8_192
     }
     pub fn assigned(&self, network: u64, height: u64) -> Result<u64> {
         if network == 0 {
@@ -126,17 +200,27 @@ impl Profile {
         height: u64,
         history: &[(u64, u128)],
         target_seconds: u64,
+        starting_target: Option<u64>,
     ) -> Result<u64> {
+        let graph = consensus::graph_weight(height, self.edge_bits);
         if target_seconds == 0 || history.len() < 2 {
-            return self.assigned(network, height);
+            return match starting_target {
+                Some(seed) => Ok(seed.max(graph)),
+                None => self.assigned(network, height),
+            };
         }
         let cut = history.len().div_ceil(10);
         let low_index = cut - 1;
         let high_index = history.len() - cut;
-        let mut timestamps: Vec<u64> = history.iter().map(|(timestamp, _)| *timestamp).collect();
-        timestamps.sort_unstable();
-        let first = timestamps[low_index];
-        let last = timestamps[high_index];
+        let (first, last) = if history.is_sorted_by_key(|(timestamp, _)| *timestamp) {
+            (history[low_index].0, history[high_index].0)
+        } else {
+            let mut timestamps: Vec<u64> = history.iter().map(|(time, _)| *time).collect();
+            let (_, first, upper) = timestamps.select_nth_unstable(low_index);
+            // The upper partition starts at rank `cut`.
+            let last = upper.select_nth_unstable(high_index - cut).1;
+            (*first, *last)
+        };
         let delta_index = high_index.saturating_sub(low_index).max(1) as u64;
         let delta_t = last.saturating_sub(first).max(delta_index);
         let (low_work, high_work) = history
@@ -151,56 +235,47 @@ impl Profile {
         let work = high_work
             .checked_sub(low_work)
             .ok_or(Error::Invalid("share work regression"))?;
-        let expected = u128::from(target_seconds)
+        let scaled_work = u128::from(target_seconds)
             .checked_mul(work)
-            .and_then(|value| value.checked_div(u128::from(delta_t)))
             .ok_or(Error::Invalid("share retarget overflow"))?;
-        let graph = u128::from(consensus::graph_weight(height, self.edge_bits));
-        Ok(expected.max(graph).min(u128::from(u64::MAX)) as u64)
-    }
-    pub fn allocation_budget(&self, fees: u64, output_slots: usize) -> Result<u16> {
-        let precision = self.unit_budget;
-        let reward = self
-            .subsidy
-            .checked_add(fees)
-            .ok_or(Error::Invalid("reward overflow"))?;
-        let face = 5 * self.q();
-        let value_budget = (reward - self.finder_floor) / face;
-        let max_catalogue = u32::from(precision) * 2 - 1;
-        let mut high = value_budget.min(u64::from(max_catalogue)) as u16;
-        if high == 0 {
-            return Ok(0);
-        }
-        let fits = |units: u16| {
-            let outputs = crate::consensus::output_bound(units, output_slots) as u64;
-            outputs * (consensus::OUTPUT_WEIGHT + consensus::KERNEL_WEIGHT)
-                + consensus::OUTPUT_WEIGHT
-                + 2 * consensus::KERNEL_WEIGHT
-                <= self.payout_weight_reservation()
-        };
-        let mut low = precision.min(high);
-        if !fits(low) {
-            low = 1;
-        }
-        while low < high {
-            let middle = low + (high - low).div_ceil(2);
-            if fits(middle) {
-                low = middle;
-            } else {
-                high = middle - 1;
+        let elapsed = u128::from(delta_t);
+        let expected = scaled_work / elapsed;
+        let expected = match starting_target.map(u128::from) {
+            Some(seed) if expected > seed => {
+                // Four target intervals at the first assigned difficulty
+                // restrain upward estimates from very short samples.
+                seed + (scaled_work - seed * elapsed) / (elapsed + 4 * u128::from(target_seconds))
             }
+            _ => expected,
+        };
+        Ok(expected.max(u128::from(graph)).min(u128::from(u64::MAX)) as u64)
+    }
+    pub fn payout_units(&self) -> Result<u16> {
+        if self.unit_budget > payout_precision(self.payout_weight_reservation())?
+            || self.payout_unit() == 0
+        {
+            return Err(Error::Invalid("native payout precision"));
         }
-        Ok(low)
+        Ok(self.unit_budget)
     }
-    pub fn q(&self) -> u64 {
-        (self.subsidy - self.finder_floor) / (5 * self.unit_budget as u64)
+    pub fn payout_unit(&self) -> u64 {
+        self.subsidy
+            .checked_sub(self.finder_floor)
+            .and_then(|reward| reward.checked_div(u64::from(self.unit_budget)))
+            .unwrap_or(0)
     }
-    pub fn face(&self, family: u8, row: u8) -> Result<u64> {
-        let max_base = self.unit_budget.ilog2() as u8;
-        if (family == 0 && row > max_base) || (family == 1 && row > 2) || family > 1 {
+    pub fn coupon_rows(&self) -> u8 {
+        self.unit_budget
+            .checked_ilog2()
+            .map_or(0, |bits| bits as u8 + 1)
+    }
+    pub fn face(&self, row: u8) -> Result<u64> {
+        let unit = self.payout_unit();
+        if row >= self.coupon_rows() || unit == 0 {
             return Err(Error::Invalid("denomination row"));
         }
-        Ok(self.q() * (if family == 0 { 5 } else { 4 }) * (1u64 << row))
+        unit.checked_mul(1u64 << row)
+            .ok_or(Error::Invalid("denomination overflow"))
     }
 }
 

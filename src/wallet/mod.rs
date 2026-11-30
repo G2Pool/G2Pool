@@ -1,11 +1,15 @@
 pub mod payments;
 
+pub(crate) fn dir(data: &std::path::Path) -> std::path::PathBuf {
+    data.join("wallet")
+}
 pub(crate) fn seed_path(data: &std::path::Path) -> std::path::PathBuf {
-    data.join("payments/wallet_data/wallet.seed")
+    dir(data).join("wallet_data/wallet.seed")
 }
 pub(crate) fn exists(data: &std::path::Path) -> Result<bool> {
-    for directory in [data.join("payments"), data.join("payments/wallet_data")] {
-        match std::fs::symlink_metadata(&directory) {
+    let wallet = dir(data);
+    for directory in [&wallet, &wallet.join("wallet_data")] {
+        match std::fs::symlink_metadata(directory) {
             Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
                 return Err(Error::Invalid("wallet directory must be a real directory"))
             }
@@ -41,24 +45,139 @@ pub struct Signer {
     account_secret: secp::key::SecretKey,
     account: Point,
 }
+#[derive(Clone)]
 pub struct Reward {
     pub output: Output,
     pub kernel: TxKernel,
     pub path: Identifier,
 }
-pub(crate) struct RegistrationPlan {
-    pub id: Id,
+pub(crate) struct CataloguePlan {
+    pub inventory: Id,
     pub previous: Option<Vec<u8>>,
     pub bytes: Vec<u8>,
     pub objects: Vec<Object>,
+    pub(crate) reserved_rewards: Option<payments::RewardReservation>,
 }
-impl RegistrationPlan {
+/// Owned wallet work. The source snapshot must be released before materializing
+/// the requested proofs; a draft is never a publishable registration.
+pub(crate) struct CatalogueDraft {
+    owner: Point,
+    stored_floor: Option<u32>,
+    recovered_floor: Option<u32>,
+    work: CatalogueWork,
+}
+enum CatalogueWork {
+    Existing(Vec<u8>),
+    Generate(Box<CatalogueGeneration>),
+}
+struct CatalogueGeneration {
+    previous: Option<Vec<u8>>,
+    restore_pages: bool,
+    pool_id: Id,
+    birth: Anchor,
+    revision: u64,
+    inventory: Inventory,
+    pages: Vec<CouponPage>,
+    replacements: Vec<(usize, usize, u64)>,
+}
+impl CatalogueDraft {
+    pub(crate) fn materialize<C: grin_wallet_libwallet::NodeClient + 'static>(
+        self,
+        signer: &Signer,
+        payments: &payments::Payments<C>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<CataloguePlan> {
+        if signer.account != self.owner {
+            return Err(Error::Invalid("registration draft owner"));
+        }
+        check()?;
+        if let Some(floor) = self.stored_floor.max(self.recovered_floor) {
+            payments.preserve_catalogue_derivation(self.owner, floor, self.recovered_floor)?;
+        }
+        let generation = match self.work {
+            CatalogueWork::Existing(bytes) => {
+                let mut plan = CataloguePlan::existing(bytes)?;
+                if self.stored_floor.is_none() || payments.catalogue_recovery_pending() {
+                    plan.reserved_rewards = Some(
+                        payments
+                            .hold_unpublished_rewards(Vec::new(), payments.catalogue_next_child()?),
+                    );
+                }
+                return Ok(plan);
+            }
+            CatalogueWork::Generate(generation) => generation,
+        };
+        let CatalogueGeneration {
+            previous,
+            restore_pages,
+            pool_id,
+            birth,
+            revision,
+            mut inventory,
+            mut pages,
+            replacements,
+        } = *generation;
+        // Grin proofs commit amounts and wallet keys. Coupon authorization
+        // binds them to the epoch only when the catalogue is assembled.
+        let amounts: Vec<_> = replacements.iter().map(|&(_, _, value)| value).collect();
+        let mut rewards =
+            payments.prepare_unpublished_rewards(signer, &amounts, &mut check)?;
+        let mut changed = std::collections::BTreeSet::new();
+        for ((page, index, value), (_, reward)) in replacements.into_iter().zip(rewards.iter()) {
+            let coupon = signer.coupon(reward, pool_id, &inventory.epoch, value)?;
+            let coupons = &mut pages[page].coupons.0;
+            if index == coupons.len() {
+                coupons.push(coupon);
+            } else {
+                coupons[index] = coupon;
+            }
+            changed.insert(page);
+        }
+        check()?;
+        if restore_pages {
+            // This store has no wallet record pinning the recovered pages.
+            // Publish the whole catalogue atomically with that record.
+            changed.extend(0..pages.len());
+        }
+        let mut objects = Vec::with_capacity(changed.len() + 1);
+        for page in changed {
+            let object = Object::content(&pages[page])?;
+            inventory.pages[page] = object.key.id;
+            objects.push(object);
+        }
+        let descriptor = Object::content(&inventory)?;
+        let iid = descriptor.key.id;
+        let bytes = encode(&WalletCatalogue {
+            pool_id,
+            owner: signer.account,
+            birth,
+            revision,
+            inventory: iid,
+        })?;
+        if previous.is_none() || !objects.is_empty() {
+            objects.push(descriptor);
+        }
+        let next_child = payments.catalogue_next_child()?;
+        let reserved_rewards = Some(
+            payments.hold_unpublished_rewards(rewards.drain(..amounts.len()).collect(), next_child),
+        );
+        Ok(CataloguePlan {
+            inventory: iid,
+            previous,
+            bytes,
+            objects,
+            reserved_rewards,
+        })
+    }
+}
+impl CataloguePlan {
     fn existing(bytes: Vec<u8>) -> Result<Self> {
         Ok(Self {
-            id: id(&decode::<Registration>(&bytes)?)?,
+            inventory: decode::<WalletCatalogue>(&bytes)?.inventory,
             previous: Some(bytes.clone()),
             bytes,
             objects: Vec::new(),
+            reserved_rewards: None,
         })
     }
 }
@@ -75,31 +194,102 @@ pub fn sign(secret: &secp::key::SecretKey, message: Id) -> Result<Sig> {
         .map_err(|_| Error::Invalid("signature width"))
 }
 pub fn kernel(secret: secp::key::SecretKey, features: KernelFeatures) -> Result<TxKernel> {
-    let handle = static_secp_instance();
-    let secp = handle.lock();
-    let excess = secp
-        .commit(0, secret.clone())
-        .map_err(|_| Error::Invalid("kernel excess"))?;
-    let public = excess
-        .to_pubkey(&secp)
-        .map_err(|_| Error::Invalid("kernel public"))?;
-    let signature = aggsig::sign_single(
-        &secp,
-        &features
-            .kernel_sig_msg()
-            .map_err(|_| Error::Invalid("kernel message"))?,
-        &secret,
-        None,
-        Some(&public),
-    )
-    .map_err(|_| Error::Invalid("kernel signing"))?;
-    Ok(TxKernel {
-        features,
-        excess,
-        excess_sig: signature,
-    })
+    native::sign_kernel(&static_secp_instance().lock(), secret, features, None)
 }
 impl Signer {
+    pub(crate) fn resume_catalogue_allocator<C: grin_wallet_libwallet::NodeClient + 'static>(
+        &self,
+        store: &Store,
+        payments: &payments::Payments<C>,
+        wallet_existed: bool,
+    ) -> Result<()> {
+        if let Some(bytes) = store.wallet_catalogue()? {
+            let registration: WalletCatalogue = decode(&bytes)?;
+            if registration.owner != self.account {
+                return Err(Error::Invalid("wallet catalogue owner"));
+            }
+            let mut floor = store.wallet_derivation_floor()?;
+            if floor.is_none() {
+                let rewind = (|| {
+                    let inventory =
+                        decode(&store.read(Key::new(Kind::Inventory, registration.inventory))?)?;
+                    self.rewind_catalogue_floor(store, &inventory)
+                })();
+                match rewind {
+                    Ok(rewound) => floor = Some(rewound),
+                    Err(Error::Unavailable(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(floor) = floor {
+                payments.preserve_catalogue_derivation(self.account, floor, None)?;
+                return Ok(());
+            }
+        }
+        if wallet_existed {
+            // Verified pool history can recover a catalogue even if the local store was lost.
+            payments.wait_for_catalogue_recovery();
+        }
+        Ok(())
+    }
+
+    fn rewind_catalogue_floor(&self, store: &Store, inventory: &Inventory) -> Result<u32> {
+        let parent = ExtKeychain::derive_key_id(2, 0, 0, 0, 0);
+        let builder = proof::ProofBuilder::new(&self.keychain);
+        let mut floor = 0;
+        for key in inventory.page_keys() {
+            let page: CouponPage = decode(&store.read(key)?)?;
+            for coupon in &page.coupons.0 {
+                let (output, _) = native::reward(coupon)?;
+                // An unpublished coupon is invisible to the SDK's UTXO scan.
+                let info = proof::rewind(
+                    self.keychain.secp(),
+                    &builder,
+                    output.commitment(),
+                    None,
+                    output.proof,
+                )
+                .map_err(|_| Error::Invalid("coupon rangeproof rewind"))?;
+                if let Some((_, path, _)) = info.filter(|(_, path, _)| path.parent_path() == parent)
+                {
+                    let next = path
+                        .to_path()
+                        .last_path_index()
+                        .checked_add(1)
+                        .ok_or(Error::Capacity("wallet derivation"))?;
+                    floor = floor.max(next);
+                }
+            }
+        }
+        Ok(floor)
+    }
+
+    pub(crate) fn catalogue_rewards_needed<C: grin_wallet_libwallet::NodeClient + 'static>(
+        &self,
+        payments: &payments::Payments<C>,
+        profile: &native::Profile,
+    ) -> Result<bool> {
+        // Both the registration draft and refill request use at most one
+        // catalogue of the daemon's fixed denominations.
+        Ok(payments.unpublished_rewards(self.account)?.len()
+            < usize::from(profile.coupon_rows()) * COUPON_LEAVES_PER_ROW)
+    }
+
+    pub(crate) fn prepare_catalogue_rewards<C: grin_wallet_libwallet::NodeClient + 'static>(
+        &self,
+        payments: &payments::Payments<C>,
+        profile: &native::Profile,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        let amounts = (0..profile.coupon_rows())
+            .map(|row| profile.face(row))
+            .collect::<Result<Vec<_>>>()?
+            .repeat(COUPON_LEAVES_PER_ROW);
+        drop(payments.prepare_unpublished_rewards(self, &amounts, check)?);
+        Ok(())
+    }
+
     pub(crate) fn from_keychain(keychain: ExtKeychain) -> Result<Self> {
         let account_secret = keychain
             .derive_key(
@@ -123,10 +313,11 @@ impl Signer {
     pub fn account(&self) -> Point {
         self.account
     }
-    pub fn authorize(&self, work_id: Id) -> Result<WorkAuthorization> {
-        let fields = WorkAuthMessage { work_id };
-        let signature = sign(&self.account_secret, id(&fields)?)?;
-        Ok(WorkAuthorization { fields, signature })
+    pub(crate) fn sign_job(&self, job: &Job) -> Result<Sig> {
+        if job.account != self.account {
+            return Err(Error::Invalid("job signer account"));
+        }
+        sign(&self.account_secret, id(job)?)
     }
     pub(crate) fn reward(&self, value: u64, path: Identifier) -> Result<Reward> {
         let switch = SwitchCommitmentType::Regular;
@@ -156,13 +347,7 @@ impl Signer {
         };
         Ok(reward)
     }
-    fn coupon<C: grin_wallet_libwallet::NodeClient + 'static>(
-        &self,
-        payments: &payments::Payments<C>,
-        pool_id: Id,
-        value: u64,
-    ) -> Result<Object> {
-        let reward = payments.reward(self, value)?;
+    fn coupon(&self, reward: &Reward, pool_id: Id, epoch: &Anchor, value: u64) -> Result<Coupon> {
         let secret = self
             .keychain
             .derive_key(value, &reward.path, SwitchCommitmentType::Regular)
@@ -174,185 +359,144 @@ impl Signer {
         let fields = CouponAuth {
             pool_id,
             owner: self.account,
+            epoch: epoch.clone(),
             reward_id: id(&reward)?,
         };
-        let coupon = Coupon {
+        Ok(Coupon {
             reward,
             owner_auth: sign(&secret, id(&fields)?)?,
-        };
-        let bytes = encode(&coupon)?;
-        let cid = id(&coupon)?;
-        Object::new(Key::new(Kind::Coupon, cid), bytes)
+        })
     }
-    pub(crate) fn registration_for_transaction<C: grin_wallet_libwallet::NodeClient + 'static>(
+    pub(crate) fn plan_catalogue(
         &self,
         store: &Store,
         view: &View<'_>,
-        payments: &payments::Payments<C>,
-        transaction_inputs: &[secp::pedersen::Commitment],
-    ) -> Result<RegistrationPlan> {
-        let previous_bytes = store.wallet_registration()?;
+        recovered: Option<WalletCatalogue>,
+    ) -> Result<CatalogueDraft> {
+        let previous_bytes = store.wallet_catalogue()?;
+        let stored_floor = store.wallet_derivation_floor()?;
+        let mut recovered_floor = None;
         let previous = previous_bytes
             .as_deref()
-            .map(decode::<Registration>)
-            .transpose()?;
-        let mut objects = Vec::new();
-        let mut coupon = |value| -> Result<Id> {
-            let object = self.coupon(payments, view.profile.pool_id, value)?;
-            let id = object.key.id;
-            objects.push(object);
-            Ok(id)
-        };
+            .map(decode::<WalletCatalogue>)
+            .transpose()?
+            .or(recovered);
+        let mut replacements = Vec::new();
         let mut revision = 0;
         let mut inventory = None;
         if let Some(previous) = &previous {
-            if previous.fields.pool_id == view.profile.pool_id
-                && previous.fields.owner == self.account
-                && view.anchor(&previous.fields.birth).is_ok()
-                && view.head.height
-                    < previous
-                        .fields
-                        .birth
-                        .height
-                        .saturating_add(view.profile.lifetime)
-            {
-                let bytes = store.read(Key::new(Kind::Inventory, previous.fields.inventory))?;
-                inventory = Some(decode::<Inventory>(&bytes)?);
-                if previous.fields.birth == view.head {
-                    revision = previous.fields.revision;
+            if previous.pool_id == view.profile.pool_id && previous.owner == self.account {
+                let bytes = store.read(Key::new(Kind::Inventory, previous.inventory))?;
+                let candidate: Inventory = decode(&bytes)?;
+                // A reorg can displace the last preparation anchor while
+                // leaving the coupon epoch on the canonical chain.
+                if view
+                    .profile
+                    .coupon_epoch_valid(candidate.epoch.height, view.head.height)
+                {
+                    match view.anchor(&candidate.epoch) {
+                        Ok(_) => {
+                            if previous_bytes.is_none() || stored_floor.is_none() {
+                                recovered_floor =
+                                    Some(self.rewind_catalogue_floor(store, &candidate)?);
+                            }
+                            inventory = Some(candidate);
+                        }
+                        Err(Error::View) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                if previous.birth == view.head {
+                    revision = previous.revision;
                 }
             }
         }
-        let mut changed = false;
-        let mut inv = inventory.unwrap_or_else(|| Inventory {
-            owner: self.account,
-            rows: List(vec![]),
-        });
-        let base = view.profile.unit_budget.ilog2() + 1;
-        if inv.rows.0.is_empty() {
-            for (family, count) in [(0, base), (1, 3)] {
-                for row in 0..count {
-                    let value = view.profile.face(family, row as u8)?;
-                    let mut ids = Vec::new();
-                    for _ in 0..crate::codec::COUPON_LEAVES_PER_ROW {
-                        ids.push(coupon(value)?);
-                    }
-                    inv.rows.0.push(InventoryRow {
-                        family,
-                        row: row as u8,
-                        coupon_ids: List(ids),
-                    });
-                }
-            }
-            changed = true;
-        } else {
+        let rows = view.profile.coupon_rows();
+        let pages;
+        let inventory = if let Some(inventory) = inventory {
             let same_head = previous
                 .as_ref()
-                .is_some_and(|registration| registration.fields.birth == view.head);
-            if same_head && transaction_inputs.is_empty() {
-                return RegistrationPlan::existing(previous_bytes.ok_or(Error::View)?);
+                .is_some_and(|registration| registration.birth == view.head);
+            // The previous registration already refreshed every present coupon at
+            // this exact native anchor. Pending transactions do not change its UTXOs.
+            if same_head && previous_bytes.is_some() {
+                return Ok(CatalogueDraft {
+                    owner: self.account,
+                    stored_floor,
+                    recovered_floor,
+                    work: CatalogueWork::Existing(previous_bytes.ok_or(Error::View)?),
+                });
             }
-            let mut commitments = Vec::new();
-            for row in &inv.rows.0 {
-                for cid in &row.coupon_ids.0 {
-                    let coupon: Coupon = decode(&store.read(Key::new(Kind::Coupon, *cid))?)?;
-                    commitments.push(native::reward(&coupon)?.0.commitment());
-                }
-            }
-            if same_head
-                && transaction_inputs
-                    .iter()
-                    .all(|input| !commitments.contains(input))
+            pages = inventory
+                .page_keys()
+                .map(|key| decode::<CouponPage>(&store.read(key)?))
+                .collect::<Result<Vec<_>>>()?;
+            if pages
+                .iter()
+                .any(|page| page.coupons.0.len() != usize::from(rows))
             {
-                return RegistrationPlan::existing(previous_bytes.ok_or(Error::View)?);
+                return Err(Error::Invalid("wallet inventory page shape"));
             }
-            let presence = view.unspent_many(&view.head, &commitments)?;
-            let mut presence = presence.into_iter();
-            for row in &mut inv.rows.0 {
-                for cid in &mut row.coupon_ids.0 {
+            let commitments = pages
+                .iter()
+                .flat_map(|page| &page.coupons.0)
+                .map(|coupon| Ok(native::reward(coupon)?.0.commitment()))
+                .collect::<Result<Vec<_>>>()?;
+            let mut presence = view.unspent_many(&view.head, &commitments)?.into_iter();
+            for index in 0..pages.len() {
+                for row in 0..rows {
                     if presence
                         .next()
                         .ok_or(Error::Invalid("wallet presence shape"))?
                     {
-                        *cid = coupon(view.profile.face(row.family, row.row)?)?;
-                        changed = true;
+                        replacements.push((index, usize::from(row), view.profile.face(row)?));
                     }
                 }
             }
-        }
-        if changed
-            && previous
-                .as_ref()
-                .is_some_and(|r| r.fields.birth == view.head)
-        {
+            inventory
+        } else {
+            let count = COUPON_LEAVES_PER_ROW;
+            pages = vec![
+                CouponPage {
+                    coupons: List(vec![])
+                };
+                count
+            ];
+            for index in 0..count {
+                for row in 0..rows {
+                    replacements.push((index, usize::from(row), view.profile.face(row)?));
+                }
+            }
+            Inventory {
+                owner: self.account,
+                epoch: view.head.clone(),
+                pages: [[0; 32]; COUPON_LEAVES_PER_ROW],
+            }
+        };
+        if !replacements.is_empty() && previous.as_ref().is_some_and(|r| r.birth == view.head) {
             revision = revision
                 .checked_add(1)
                 .ok_or(Error::Capacity("registration revision"))?;
         }
         view.check()?;
-        let iid = id(&inv)?;
-        let fields = RegistrationAuth {
-            pool_id: view.profile.pool_id,
+        Ok(CatalogueDraft {
             owner: self.account,
-            inventory: iid,
-            birth: view.head.clone(),
-            revision,
-        };
-        let registration = if let Some(previous) = previous.filter(|r| r.fields == fields) {
-            previous
-        } else {
-            Registration {
-                signature: sign(&self.account_secret, id(&fields)?)?,
-                fields,
-            }
-        };
-        let bytes = encode(&registration)?;
-        let rid = id(&registration)?;
-        objects.extend([
-            Object::new(Key::new(Kind::Inventory, iid), encode(&inv)?)?,
-            Object::new(Key::new(Kind::Registration, rid), bytes.clone())?,
-        ]);
-        Ok(RegistrationPlan {
-            id: rid,
-            previous: previous_bytes,
-            bytes,
-            objects,
+            stored_floor,
+            recovered_floor,
+            work: CatalogueWork::Generate(Box::new(CatalogueGeneration {
+                restore_pages: previous_bytes.is_none() && previous.is_some(),
+                previous: previous_bytes,
+                pool_id: view.profile.pool_id,
+                birth: view.head.clone(),
+                revision,
+                inventory,
+                pages,
+                replacements,
+            })),
         })
     }
-    pub fn aggregate(&self, outputs: &[Output]) -> Result<TxKernel> {
-        if outputs.len() < 2 {
-            return Err(Error::Invalid("aggregate arity"));
-        }
-        let builder = proof::ProofBuilder::new(&self.keychain);
-        let mut secrets = Vec::new();
-        for output in outputs {
-            let (value, path, switch) = proof::rewind(
-                self.keychain.secp(),
-                &builder,
-                output.commitment(),
-                None,
-                output.proof,
-            )
-            .map_err(|_| Error::Invalid("aggregate rewind"))?
-            .ok_or(Error::Invalid("aggregate owner"))?;
-            if self
-                .keychain
-                .commit(value, &path, switch)
-                .map_err(|_| Error::Invalid("aggregate commitment"))?
-                != output.commitment()
-            {
-                return Err(Error::Invalid("aggregate ownership"));
-            }
-            secrets.push(
-                self.keychain
-                    .derive_key(value, &path, switch)
-                    .map_err(|_| Error::Invalid("aggregate key"))?,
-            );
-        }
-        let summed = static_secp_instance()
-            .lock()
-            .blind_sum(secrets, vec![])
-            .map_err(|_| Error::Invalid("aggregate zero"))?;
-        kernel(summed, KernelFeatures::Coinbase)
-    }
 }
+
+#[cfg(test)]
+#[path = "mod_tests.rs"]
+mod tests;

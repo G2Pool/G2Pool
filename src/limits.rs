@@ -6,91 +6,61 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub(crate) struct WorkSlots {
-    active: std::sync::atomic::AtomicUsize,
-    limit: usize,
+pub(crate) struct PeerWork {
+    reserved: Arc<Semaphore>,
+    shared: Arc<Semaphore>,
 }
-pub(crate) struct WorkPermit(Arc<WorkSlots>);
-impl WorkSlots {
-    pub(crate) fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self {
-            active: std::sync::atomic::AtomicUsize::new(0),
-            limit,
-        })
+impl PeerWork {
+    pub(crate) fn new() -> Self {
+        Self {
+            reserved: Arc::new(Semaphore::new(1)),
+            shared: Arc::new(Semaphore::new(1)),
+        }
     }
-    pub(crate) fn acquire(self: &Arc<Self>) -> Option<WorkPermit> {
-        self.active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < self.limit).then(|| active + 1)
-            })
+    pub(crate) fn acquire(&self) -> Option<OwnedSemaphorePermit> {
+        self.reserved
+            .clone()
+            .try_acquire_owned()
             .ok()
-            .map(|_| WorkPermit(self.clone()))
+            .or_else(|| self.acquire_probe())
     }
-}
-impl Drop for WorkPermit {
-    fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::AcqRel);
+    pub(crate) fn acquire_probe(&self) -> Option<OwnedSemaphorePermit> {
+        self.shared.clone().try_acquire_owned().ok()
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct Limits {
-    pub bytes: usize,
-    pub facts: usize,
-    pub work: usize,
-    pub full_jobs: usize,
-    pub native_queries: usize,
     pub duration: Duration,
 }
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            bytes: 256 * 1024 * 1024,
-            facts: 1_000_000,
-            work: 100_000,
-            full_jobs: 100_000,
-            native_queries: 1_000_000,
             duration: Duration::from_secs(30),
         }
     }
 }
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Cost {
-    pub bytes: usize,
-    pub facts: usize,
-    pub work: usize,
-    pub full_jobs: usize,
-    pub native_queries: usize,
-}
-fn charge(counter: &mut usize, limit: usize, reason: &'static str) -> Result<()> {
-    let next = counter
-        .checked_add(1)
-        .filter(|next| *next <= limit)
-        .ok_or(Error::Capacity(reason))?;
-    *counter = next;
-    Ok(())
-}
+
 pub struct Budget {
-    limits: Limits,
+    duration: Duration,
     deadline: Instant,
     cancel: Arc<AtomicBool>,
-    pub cost: Cost,
 }
 impl Budget {
     pub fn new(limits: Limits, cancel: Arc<AtomicBool>) -> Self {
-        Self {
-            deadline: Instant::now()
-                .checked_add(limits.duration)
-                .unwrap_or_else(Instant::now),
-            limits,
+        let mut budget = Self {
+            duration: limits.duration,
+            deadline: Instant::now(),
             cancel,
-            cost: Cost::default(),
-        }
+        };
+        budget.resume();
+        budget
     }
     pub(crate) fn resume(&mut self) {
         self.deadline = Instant::now()
-            .checked_add(self.limits.duration)
+            .checked_add(self.duration)
             .unwrap_or_else(Instant::now);
     }
     pub fn check(&self) -> Result<()> {
@@ -101,41 +71,5 @@ impl Budget {
             return Err(Error::EvaluationTime);
         }
         Ok(())
-    }
-    pub fn object(&mut self, bytes: usize) -> Result<()> {
-        self.check()?;
-        self.cost.bytes = self
-            .cost
-            .bytes
-            .checked_add(bytes)
-            .ok_or(Error::Capacity("evaluation bytes"))?;
-        charge(&mut self.cost.facts, self.limits.facts, "evaluation facts")?;
-        if self.cost.bytes > self.limits.bytes {
-            return Err(Error::Capacity("evaluation material"));
-        }
-        Ok(())
-    }
-    pub(crate) fn retained(&self, bytes: usize) -> Result<()> {
-        self.check()?;
-        if bytes > self.limits.bytes {
-            return Err(Error::Capacity("evaluation cache"));
-        }
-        Ok(())
-    }
-    pub fn work(&mut self) -> Result<()> {
-        self.check()?;
-        charge(&mut self.cost.work, self.limits.work, "work checks")
-    }
-    pub fn full(&mut self) -> Result<()> {
-        self.check()?;
-        charge(&mut self.cost.full_jobs, self.limits.full_jobs, "full jobs")
-    }
-    pub fn query(&mut self) -> Result<()> {
-        self.check()?;
-        charge(
-            &mut self.cost.native_queries,
-            self.limits.native_queries,
-            "native queries",
-        )
     }
 }

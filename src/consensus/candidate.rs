@@ -1,183 +1,142 @@
 use super::*;
-use grin_core::core::{Block, KernelFeatures, Transaction, TxKernel, Weighting};
-use grin_util::{secp, static_secp_instance};
+use grin_core::core::{hash::Hash, Block, BlockHeader, Transaction};
+use grin_keychain::BlindingFactor;
+
+pub(super) struct AppendParent {
+    header: BlockHeader,
+    peaks: native::ParentPeaks,
+}
 
 impl<S: Source> Validator<'_, '_, S> {
-    pub fn full_check(&mut self, id: Id) -> Result<Block> {
+    fn append_parent(&mut self, anchor: &Anchor) -> Result<Arc<AppendParent>> {
+        let key = (anchor.height, anchor.hash);
+        if let Some(cached) = self.facts.parent_peaks.get(&key) {
+            return Ok(cached.clone());
+        }
+        self.budget.check()?;
+        let header = self.view.anchor(anchor)?;
+        let peaks = self.view.parent_peaks(&header)?;
+        let parent = Arc::new(AppendParent { header, peaks });
+        self.facts.parent_peaks.insert(key, parent.clone());
+        Ok(parent)
+    }
+
+    fn check_finder(&mut self, work: &Work, minimum: u64) -> Result<(Output, TxKernel)> {
+        let reward: Reward = self.object(work.job.finder_reward)?;
+        let (finder, kernel) = native::reward_bytes(&reward.output.0, &reward.kernel.0)
+            .map_err(native::candidate_data_error)?;
+        if !finder.is_coinbase() || !kernel.is_coinbase() {
+            return Err(Error::CandidateRejected("finder reward features"));
+        }
+        if work.job.finder_value < minimum {
+            return Err(Error::CandidateRejected("finder allocation"));
+        }
+        let key = (work.job.finder_reward, work.job.finder_value);
+        if !self.facts.finder_rewards.contains_key(&key) {
+            self.budget.check()?;
+            if !native::coupon_amount_valid(&finder, &kernel, work.job.finder_value)
+                .map_err(native::candidate_data_error)?
+                || !native::output_proof_valid(&finder)
+                || !native::kernel_signature_valid(
+                    &kernel,
+                    &native::commitment_key(kernel.excess).map_err(native::candidate_data_error)?,
+                )
+            {
+                return Err(Error::CandidateRejected("finder reward"));
+            }
+            self.facts.finder_rewards.insert(key, ());
+        }
+        Ok((finder, kernel))
+    }
+    pub fn full_check(&mut self, id: Id) -> Result<Option<Block>> {
         let work = self.work(id)?;
         self.parent(&work)?;
-        if work.job.uncles.0.len() > usize::from(self.view.profile.max_uncles) {
-            return Err(Error::Invalid("too many uncles"));
-        }
         self.uncles(&work)?;
-        self.registration(&work)?;
-        let tx_object: TxOnly = self.object(work.job.transaction_only)?;
-        let tx: Transaction = native::parse(&tx_object.native.0)?;
-        if tx.outputs().iter().any(|o| o.is_coinbase())
-            || tx.kernels().iter().any(|k| k.is_coinbase())
+        self.inventory(&work)?;
+        let settlement = self.settlement_for(&work)?;
+        let finder = self.check_finder(&work, settlement.finder)?;
+        let parent = self.append_parent(&work.job.anchor)?;
+        let counts = native::appended_counts(&work.header, &parent.header)?;
+        let binding = native::binding_kernel(
+            &work.header.total_kernel_offset,
+            &parent.header.total_kernel_offset,
+            &BlindingFactor::from_slice(&work.job.tx_offset),
+        )
+        .map_err(native::candidate_data_error)?;
+        let proof: RewardAppend = self.object(work.job.reward_append)?;
+        let expected: Vec<_> = std::iter::once(finder)
+            .chain(settlement.coupons.iter().copied())
+            .collect();
+        let (outputs, mut kernels): (Vec<_>, Vec<_>) = expected.iter().copied().unzip();
+        kernels.push(binding);
+        let hidden_fees = proof.verify(
+            &parent.header,
+            &parent.peaks,
+            &work.header,
+            &outputs,
+            &kernels,
+        )?;
+        if settlement
+            .finder_with_fees(hidden_fees)
+            .map_err(native::candidate_data_error)?
+            != work.job.finder_value
         {
-            return Err(Error::Invalid("transaction-only coinbase"));
+            return Err(Error::CandidateRejected("finder allocation"));
         }
-        let output: FinderOutput = self.object(work.job.finder_output)?;
-        let residual: Residual = decode(&self.read(Key::new(Kind::Residual, id))?)?;
-        let encoding: EncodingPlan = self.object(work.job.kernel_encoding_plan)?;
-        if tx != Transaction::empty() {
-            tx.validate(Weighting::AsBlock)
-                .map_err(|_| Error::Invalid("transaction validation"))?;
+        if !work.meets_native_target() {
+            self.budget.check()?;
+            return Ok(None);
         }
-        let fees = tx.fee();
-        let financial = self.plan(&work.job.parent, &work.job.anchor, fees)?;
-        if financial.record.finder != work.job.finder_value {
-            return Err(Error::Invalid("finder allocation"));
-        }
-        let finder: grin_core::core::Output = native::parse(&output.output.0)?;
-        if finder.commitment().0 != work.job.finder_commitment
-            || !finder.is_coinbase()
-            || financial
-                .coupons
-                .iter()
-                .any(|(_, o, _)| o.commitment() == finder.commitment())
-        {
-            return Err(Error::Invalid("finder output"));
-        }
-        let finder_kernel: TxKernel = native::parse(&residual.finder_kernel.0)?;
-        if !finder_kernel.is_coinbase() {
-            return Err(Error::Invalid("finder kernel features"));
-        }
-        let handle = static_secp_instance();
-        let secp = handle.lock();
-        let expected_finder = secp
-            .commit_sum(
-                vec![finder.commitment()],
-                vec![secp
-                    .commit_value(work.job.finder_value)
-                    .map_err(|_| Error::Invalid("finder value"))?],
-            )
-            .map_err(|_| Error::Invalid("finder sum"))?;
-        if finder_kernel.excess != expected_finder {
-            return Err(Error::Invalid("finder kernel excess"));
-        }
-        drop(secp);
-        if encoding
-            .entries
-            .0
-            .windows(2)
-            .any(|w| w[0].account >= w[1].account)
-        {
-            return Err(Error::Invalid("encoding order"));
-        }
-        let mut groups: BTreeMap<Point, Vec<TxKernel>> = BTreeMap::new();
-        for (owner, _, k) in &financial.coupons {
-            groups.entry(*owner).or_default().push(*k);
-        }
-        if encoding.entries.0.len() != groups.len() {
-            return Err(Error::Invalid("encoding coverage"));
-        }
-        let mut kernels = Vec::new();
-        let mut aggregate_index = 0;
-        for entry in &encoding.entries.0 {
-            let group = groups
-                .remove(&entry.account)
-                .ok_or(Error::Invalid("encoding owner"))?;
-            match &entry.encoding {
-                Encoding::Individual => kernels.extend(group),
-                Encoding::Aggregate(cid) => {
-                    if group.len() < 2 {
-                        return Err(Error::Invalid("single-output aggregation"));
-                    }
-                    let bytes = residual
-                        .aggregate_kernels
-                        .0
-                        .get(aggregate_index)
-                        .ok_or(Error::Invalid("missing aggregate"))?;
-                    aggregate_index += 1;
-                    let object = Kernel {
-                        native: bytes.clone(),
-                    };
-                    if crate::codec::id(&object)? != *cid {
-                        return Err(Error::Invalid("aggregate CID"));
-                    }
-                    let k: TxKernel = native::parse(&bytes.0)?;
-                    let excess = static_secp_instance()
-                        .lock()
-                        .commit_sum(group.iter().map(|k| k.excess).collect(), vec![])
-                        .map_err(|_| Error::Invalid("aggregate zero"))?;
-                    if !k.is_coinbase() || k.excess != excess || k.verify().is_err() {
-                        return Err(Error::Invalid("aggregate signature/excess"));
-                    }
-                    kernels.push(k);
-                }
-            }
-        }
-        if aggregate_index != residual.aggregate_kernels.0.len() {
-            return Err(Error::Invalid("extra aggregate"));
-        }
-        let parent = self.view.anchor(&work.job.anchor)?;
-        let binding: TxKernel = native::parse(&residual.binding_kernel.0)?;
-        let m = scalar(crate::codec::id(&work.job)?)?;
-        let handle = static_secp_instance();
-        let secp = handle.lock();
-        let m = secp::key::SecretKey::from_slice(&secp, &m).unwrap();
-        let mut subtract = Vec::new();
-        for factor in [&parent.total_kernel_offset, &tx.offset] {
-            if !factor.is_zero() {
-                subtract.push(
-                    factor
-                        .secret_key(&secp)
-                        .map_err(|_| Error::Invalid("offset scalar"))?,
-                );
-            }
-        }
-        let beta = secp
-            .blind_sum(vec![m], subtract)
-            .map_err(|_| Error::Invalid("zero beta"))?;
-        if beta.as_ref() == [0; 32] {
-            return Err(Error::Invalid("zero beta"));
-        }
-        let negative = secp
-            .blind_sum(vec![], vec![beta])
-            .map_err(|_| Error::Invalid("binding negation"))?;
-        let expected = secp
-            .commit(0, negative)
-            .map_err(|_| Error::Invalid("binding commitment"))?;
-        drop(secp);
-        if binding.features
-            != (KernelFeatures::Plain {
-                fee: grin_core::core::FeeFields::zero(),
-            })
-            || binding.excess != expected
-            || binding.verify().is_err()
-        {
-            return Err(Error::Invalid("binding kernel"));
-        }
-        let mut excesses = BTreeSet::new();
-        for k in kernels
-            .iter()
-            .chain([&finder_kernel, &binding])
-            .chain(tx.kernels())
-        {
-            if !excesses.insert(k.excess.0) {
-                return Err(Error::Invalid("job kernel collision"));
-            }
-        }
-        let mut block = Block {
-            header: work.header.clone(),
-            body: tx
-                .body
-                .clone()
-                .with_output(finder)
-                .with_kernel(finder_kernel)
-                .with_kernel(binding),
-        };
-        for (_, output, _) in financial.coupons {
-            block.body = block.body.with_output(output);
-        }
-        for kernel in kernels {
-            block.body = block.body.with_kernel(kernel);
-        }
-        self.budget.full()?;
-        self.view.candidate(&block)?;
 
-        Ok(block)
+        let bitmap = Hash::from_vec(&proof.bitmap_root);
+        if let Some(canonical) = self.view.canonical_candidate(&work.header)? {
+            if RewardAppend::from_block(&parent.header, &canonical, &expected, &binding, bitmap)?
+                != proof
+            {
+                return Err(Error::CandidateRejected("canonical native rewards"));
+            }
+            self.budget.check()?;
+            return Ok(None);
+        }
+
+        let tx_key = Key::new(Kind::Transaction, work.job.transaction_only);
+        let tx_bytes = self.read(tx_key)?;
+        let tx: Transaction = TxOnly::payload(&tx_bytes)
+            .and_then(native::parse)
+            .map_err(native::candidate_data_error)?;
+        if tx.offset.as_ref() != work.job.tx_offset {
+            return Err(Error::CandidateRejected("transaction offset"));
+        }
+        if settlement
+            .finder_with_fees(tx.fee())
+            .map_err(native::candidate_data_error)?
+            != work.job.finder_value
+        {
+            return Err(Error::CandidateRejected("finder allocation"));
+        }
+        let reward_pairs = expected.len() as u64;
+        if counts
+            != (
+                tx.outputs().len() as u64 + reward_pairs,
+                tx.kernels().len() as u64 + reward_pairs + 1,
+            )
+        {
+            return Err(Error::CandidateRejected("native sizes"));
+        }
+        self.budget.check()?;
+        let block = Block {
+            header: work.header.clone(),
+            body: native::add_pool_rewards(tx.body, binding, finder, settlement.coupons)?,
+        };
+        if RewardAppend::from_block(&parent.header, &block, &expected, &binding, bitmap)? != proof {
+            return Err(Error::CandidateRejected("reward append roots"));
+        }
+        self.budget.check()?;
+        self.view.candidate(&block)?;
+        Ok(Some(block))
     }
 }
+
+#[cfg(test)]
+#[path = "candidate_tests.rs"]
+mod tests;
