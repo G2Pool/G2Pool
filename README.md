@@ -8,7 +8,9 @@
 
 G2Pool is a non-custodial, peer-to-peer mining pool for Grin, heavily inspired by [Monero P2Pool](https://github.com/SChernykh/p2pool).
 
-Unlike Monero P2Pool, Grin cannot pay contributors through a simple address list. G2Pool prepares payout coupons in each job. When a proof wins, the complete payout construction is already part of the Grin block, so there is no payout coordination after the win.
+Unlike Monero P2Pool, Grin cannot pay contributors through a simple address list. Every G2Pool miner pre-signs payout coupons in advance so that when any miner finds a Grin block, the complete coinbase payout construction is already part of the block with no payout coordination after the win.
+
+Each G2Pool node embeds a Grin node and Grin wallet in one binary.
 
 ## How to use
 
@@ -18,28 +20,35 @@ Install:
 cargo install --path . --locked
 ```
 
-Start a mainnet instance:
+Start on mainnet:
 
 ```sh
 g2pool
 ```
 
-Point the miners on this machine at the local Stratum listener:
+Point miners on this machine at the local Stratum listener (no pool account or Grin address required):
 
 ```text
 127.0.0.1:3420
 ```
 
-G2Pool peers listen on `3417` for mainnet and `13417` for testnet by default. Make them reachable if you want it to accept inbound peers.
+To accept miners from other machines, bind Stratum to a non-loopback address (for example `0.0.0.0:3420` for all interfaces, or a specific IP):
 
-Check the daemon status:
+```sh
+g2pool --stratum-listen 0.0.0.0:3420
+```
+
+G2Pool peers listen on `3417` for mainnet and `13417` for testnet by default (embedded Grin P2P uses `3418` / `13418`). Forward `3417` and `3418` if you want to accept inbound peers.
+
+Check status, back up your 24-word wallet recovery phrase, or withdraw mature rewards via Slatepack:
 
 ```sh
 g2pool status
+g2pool wallet mnemonic
+g2pool wallet withdraw
 ```
 
-Withdraw your accumulated reward:
+## Documentation
 
-```sh
-g2pool withdraw
-```
+- [How G2Pool works](docs/architecture.md): an end-to-end walkthrough of sharechains, Mimblewimble payout coupons, binding kernels, compact losing-share verification, uncles, fair rounding, fork choice, and how a node runs.
+- [Operator and miner guide](docs/guide.md): installation, using the terminal UI, connecting miners and ASICs, understanding payouts, wallet backups and Slatepack withdrawals, networking, and custom pools.
