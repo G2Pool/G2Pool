@@ -479,3 +479,16 @@ fn head_notification_falls_back_when_bundle_exceeds_control_limit() {
     }
 }
 
+pub(in crate::network) fn wan_notice_rejections() -> usize {
+    let now = Instant::now();
+    let mut inbox = NoticeInbox::default();
+    (0..40)
+        .filter(|&n| {
+            !inbox.record(
+                vec![[n as u8; 32]],
+                None,
+                now + Duration::from_millis(n * 20),
+            )
+        })
+        .count()
+}

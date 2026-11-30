@@ -515,6 +515,13 @@ fn peer_runtime(kind: grin_core::global::ChainTypes) -> std::io::Result<tokio::r
         .build()
 }
 
+#[cfg(test)]
+pub(crate) fn maintain(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>) -> Result<()> {
+    let kind = chain_type(&node)?;
+    grin_core::global::set_local_chain_type(kind);
+    peer_runtime(kind)?.block_on(maintain_async(node, stop))
+}
+
 pub(crate) async fn maintain_async(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>) -> Result<()> {
     let mut connections = Connections::new(node, Instant::now())?;
     let mut interval = tokio::time::interval(Duration::from_millis(100));

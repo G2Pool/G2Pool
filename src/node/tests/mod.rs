@@ -21,11 +21,16 @@ mod fork_choice_tests;
 mod pressure_tests;
 mod recovery_tests;
 
+pub(crate) use admission_tests::speculative_tip_screening_precedes_peer_work_and_acquisition_pins;
 
 pub(crate) fn synchronized() -> Arc<grin_chain::SyncState> {
     let state = Arc::new(grin_chain::SyncState::new());
     state.reset();
     state
+}
+
+pub(crate) fn assert_waiting_index_consistent(node: &Node) {
+    node.assert_waiting_index_consistent();
 }
 
 pub(crate) fn setup() -> (

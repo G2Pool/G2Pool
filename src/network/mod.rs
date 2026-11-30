@@ -5,6 +5,8 @@ pub mod peers;
 pub(crate) mod seeds;
 pub(crate) mod transport;
 mod wire;
+#[cfg(test)]
+mod wan_sim_tests;
 use crate::{
     codec::{decode, Anchor, Core, Id, Job},
     consensus::EvaluationProgress,
