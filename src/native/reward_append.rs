@@ -1,11 +1,11 @@
-use super::{appended_counts, hash_bytes, profile::NATIVE_CODEC};
+use super::{appended_counts, hash_bytes, nrd_lookbacks, profile::NATIVE_CODEC, NrdLookback};
 use crate::{codec::*, Error, Result};
 use grin_chain::types::OutputRoots;
 use grin_core::{
     core::{
         hash::{Hash, Hashed, ZERO_HASH},
         pmmr::{insertion_to_pmmr_index, n_leaves},
-        Block, BlockHeader, HeaderVersion, KernelFeatures, Output, TxKernel,
+        Block, BlockHeader, KernelFeatures, Output, TxKernel,
     },
     ser::{self, DeserializationMode, PMMRIndexHashable, ProtocolVersion},
 };
@@ -15,6 +15,11 @@ pub(crate) struct ParentPeaks {
     pub(super) outputs: Vec<Hash>,
     pub(super) rangeproofs: Vec<Hash>,
     pub(super) kernels: Vec<Hash>,
+}
+
+pub(crate) struct VerifiedAppend {
+    pub(crate) hidden_fees: u64,
+    pub(crate) nrd_lookbacks: Vec<NrdLookback>,
 }
 
 pub(super) fn bag_peaks(size: u64, peaks: &[Hash]) -> Hash {
@@ -266,7 +271,7 @@ impl RewardAppend {
         child: &BlockHeader,
         expected_outputs: &[Output],
         expected_kernels: &[TxKernel],
-    ) -> Result<u64> {
+    ) -> Result<VerifiedAppend> {
         let (outputs, kernels) = appended_counts(child, parent)?;
         let hidden_count = Self::kernel_count(&self.hidden_kernels.0).map_err(|_| rejected())?;
         if expected_kernels.len() != expected_outputs.len() + 1
@@ -275,21 +280,16 @@ impl RewardAppend {
             return Err(rejected());
         }
         let mut kernel_leaves = decode_kernels(&self.hidden_kernels.0)?;
-        // Losing shares never reach Grin's block validation. Grin's decoder
-        // checks the NRD feature flag and relative height range, while block
-        // validation also checks kernel locks, activation, and NRD excesses.
-        let mut nrd_excesses = BTreeSet::new();
+        let nrd_lookbacks = nrd_lookbacks(
+            kernel_leaves.iter().map(|(_, kernel)| kernel),
+            child.version,
+        )
+        .ok_or(Error::CandidateRejected("NRD kernel"))?;
         let hidden_fees = kernel_leaves.iter().try_fold(0u64, |acc, (_, kernel)| {
-            match kernel.features {
-                KernelFeatures::HeightLocked { lock_height, .. } if lock_height > child.height => {
+            if let KernelFeatures::HeightLocked { lock_height, .. } = kernel.features {
+                if lock_height > child.height {
                     return Err(Error::CandidateRejected("kernel lock height"));
                 }
-                KernelFeatures::NoRecentDuplicate { .. }
-                    if child.version < HeaderVersion(4) || !nrd_excesses.insert(kernel.excess) =>
-                {
-                    return Err(Error::CandidateRejected("NRD kernel"));
-                }
-                _ => {}
             }
             acc.checked_add(hidden_kernel_fee(kernel))
                 .ok_or_else(rejected)
@@ -338,7 +338,10 @@ impl RewardAppend {
         {
             return Err(rejected());
         }
-        Ok(hidden_fees)
+        Ok(VerifiedAppend {
+            hidden_fees,
+            nrd_lookbacks,
+        })
     }
 
     #[cfg(test)]

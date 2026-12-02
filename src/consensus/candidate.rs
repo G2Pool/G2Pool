@@ -69,7 +69,7 @@ impl<S: Source> Validator<'_, '_, S> {
             .collect();
         let (outputs, mut kernels): (Vec<_>, Vec<_>) = expected.iter().copied().unzip();
         kernels.push(binding);
-        let hidden_fees = proof.verify(
+        let append = proof.verify(
             &parent.header,
             &parent.peaks,
             &work.header,
@@ -77,7 +77,7 @@ impl<S: Source> Validator<'_, '_, S> {
             &kernels,
         )?;
         if settlement
-            .finder_with_fees(hidden_fees)
+            .finder_with_fees(append.hidden_fees)
             .map_err(native::candidate_data_error)?
             != work.job.finder_value
         {
@@ -85,6 +85,15 @@ impl<S: Source> Validator<'_, '_, S> {
         }
         if !work.meets_native_target() {
             self.budget.check()?;
+            if !append.nrd_lookbacks.is_empty()
+                && self.view.has_nrd_conflict(
+                    Some(&parent.header),
+                    &append.nrd_lookbacks,
+                    Some(&self.budget),
+                )?
+            {
+                return Err(Error::CandidateRejected("NRD kernel"));
+            }
             return Ok(None);
         }
 
