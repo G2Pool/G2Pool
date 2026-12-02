@@ -1,4 +1,4 @@
-use super::render::{amount, field};
+use super::render::{aligned_field, amount, wrapped_line_count};
 use crate::wallet::payments::{parse_amount, Phase, Withdrawal, WorkerAction, MAX_SLATEPACK_BYTES};
 use crossterm::{
     clipboard::CopyToClipboard,
@@ -8,7 +8,7 @@ use crossterm::{
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Style},
-    text::Line,
+    text::{Line, Text},
     widgets::{Block, Padding, Paragraph, Wrap},
     Frame,
 };
@@ -25,6 +25,7 @@ pub(super) struct Panel {
     pub busy: bool,
     message: Option<Line<'static>>,
     show_offer: bool,
+    offer_scroll: u16,
 }
 
 impl Panel {
@@ -32,8 +33,31 @@ impl Panel {
         self.editor.is_some() && !self.busy
     }
 
+    pub fn captures_navigation(
+        &self,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+        pending: Option<&Withdrawal>,
+    ) -> bool {
+        self.show_offer
+            && pending.is_some()
+            && !self.editing()
+            && !self.busy
+            && !modifiers.contains(KeyModifiers::SHIFT)
+            && matches!(
+                code,
+                KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End
+            )
+    }
+
     pub fn complete(&mut self, result: anyhow::Result<serde_json::Value>) {
         self.busy = false;
+        self.offer_scroll = 0;
         match result {
             Ok(value) => {
                 self.editor = None;
@@ -64,6 +88,7 @@ impl Panel {
         if key.is_some_and(|key| key.code == KeyCode::Esc) {
             self.editor = None;
             self.show_offer = false;
+            self.offer_scroll = 0;
             self.message = None;
             return None;
         }
@@ -149,6 +174,7 @@ impl Panel {
                 input.set_cursor_line_style(Style::default());
                 self.editor = Some(Editor::Reply(input));
                 self.show_offer = false;
+                self.offer_scroll = 0;
                 self.message = None;
             }
             Some(KeyCode::Char('c')) if pending.is_some() => {
@@ -167,7 +193,23 @@ impl Panel {
                     },
                 );
             }
-            Some(KeyCode::Char('v')) if pending.is_some() => self.show_offer = !self.show_offer,
+            Some(KeyCode::Char('v')) if pending.is_some() => {
+                self.show_offer = !self.show_offer;
+                self.offer_scroll = 0;
+            }
+            Some(code)
+                if key.is_some_and(|key| self.captures_navigation(code, key.modifiers, pending)) =>
+            {
+                match code {
+                    KeyCode::Up => self.offer_scroll = self.offer_scroll.saturating_sub(1),
+                    KeyCode::Down => self.offer_scroll = self.offer_scroll.saturating_add(1),
+                    KeyCode::PageUp => self.offer_scroll = self.offer_scroll.saturating_sub(10),
+                    KeyCode::PageDown => self.offer_scroll = self.offer_scroll.saturating_add(10),
+                    KeyCode::Home => self.offer_scroll = 0,
+                    KeyCode::End => self.offer_scroll = u16::MAX,
+                    _ => {}
+                }
+            }
             Some(KeyCode::Char('r')) if pending.is_some() => return Some(WorkerAction::Resume),
             Some(KeyCode::Char('x'))
                 if pending.is_some_and(|pending| {
@@ -181,18 +223,19 @@ impl Panel {
         None
     }
 
-    pub fn draw(&self, frame: &mut Frame<'_>, area: Rect, pending: Option<&Withdrawal>) {
-        let block = Block::bordered()
-            .title("Withdrawal")
-            .padding(Padding::horizontal(1));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
+    pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, pending: Option<&Withdrawal>) {
+        if !self.show_offer || pending.is_none() {
+            self.offer_scroll = 0;
+        }
+        let inner = Block::bordered()
+            .padding(Padding::horizontal(1))
+            .inner(area);
         let mut lines = Vec::new();
         if let Some(pending) = pending {
             lines.extend([
-                field("Amount", amount(pending.amount)),
-                field("Fee", amount(pending.fee)),
-                field("Total", amount(pending.amount.saturating_add(pending.fee))),
+                aligned_field(8, "Amount", amount(pending.amount)),
+                aligned_field(8, "Fee", amount(pending.fee)),
+                aligned_field(8, "Total", amount(pending.amount.saturating_add(pending.fee))),
             ]);
             lines.push(Line::raw(match pending.stage {
                 Phase::Locking => "Offer preparation was interrupted. Resume to continue.",
@@ -216,6 +259,14 @@ impl Panel {
             match &self.editor {
                 Some(Editor::Amount(_)) => "Enter: create offer   Esc: close",
                 Some(Editor::Reply(_)) => "Ctrl+S: submit reply   Esc: close",
+                None if self.show_offer
+                    && pending.is_some_and(|pending| pending.stage == Phase::AwaitingResponse) =>
+                {
+                    "↑/↓: scroll   c: copy   v: hide   p: paste reply   x: cancel"
+                }
+                None if self.show_offer && pending.is_some() => {
+                    "↑/↓: scroll   c: copy offer   v: hide   r: resume"
+                }
                 None if pending.is_some_and(|pending| pending.stage == Phase::AwaitingResponse) => {
                     "c: copy   v: view   p: paste reply   x: cancel"
                 }
@@ -227,42 +278,69 @@ impl Panel {
             }
         };
         let height = |lines: &[Line<'_>]| {
-            lines
-                .iter()
-                .map(|line| line.width().div_ceil(usize::from(inner.width.max(1))))
-                .sum::<usize>()
-                .min(u16::MAX as usize) as u16
+            wrapped_line_count(lines, inner.width, true).min(u16::MAX as usize) as u16
         };
+        let help_line = [Line::raw(help)];
+        let help_height = height(&help_line).max(1);
+        let feedback_height = height(&feedback);
+        let mut summary_height = height(&lines);
+        if self.editor.is_none() && self.show_offer && pending.is_some() {
+            let max_summary = inner
+                .height
+                .saturating_sub(feedback_height.saturating_add(help_height))
+                .saturating_sub(2);
+            summary_height = summary_height.min(max_summary);
+        }
         let [summary, editor, feedback_area, _, help_area] = Layout::vertical([
-            Constraint::Length(height(&lines)),
+            Constraint::Length(summary_height),
             if matches!(self.editor, Some(Editor::Amount(_))) {
                 Constraint::Length(3)
             } else {
                 Constraint::Min(0)
             },
-            Constraint::Length(height(&feedback)),
+            Constraint::Length(feedback_height),
             if matches!(self.editor, Some(Editor::Amount(_))) {
                 Constraint::Min(0)
             } else {
                 Constraint::Length(0)
             },
-            Constraint::Length(2),
+            Constraint::Length(help_height),
         ])
         .areas(inner);
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), summary);
-        match &self.editor {
-            Some(Editor::Amount(input) | Editor::Reply(input)) => {
-                frame.render_widget(input, editor)
-            }
-            None if self.show_offer => {
-                if let Some(pending) = pending {
-                    frame.render_widget(
-                        Paragraph::new(pending.outgoing.as_str()).wrap(Wrap { trim: false }),
-                        editor,
-                    );
+        let mut title = "Withdrawal".to_owned();
+        let offer = if self.editor.is_none() && self.show_offer {
+            pending.map(|pending| {
+                let offer = Text::from(pending.outgoing.as_str());
+                let total = wrapped_line_count(&offer.lines, editor.width, false);
+                let visible = usize::from(editor.height);
+                let max_scroll = total.saturating_sub(visible).min(u16::MAX as usize) as u16;
+                self.offer_scroll = self.offer_scroll.min(max_scroll);
+                if max_scroll > 0 && visible > 0 {
+                    let first = usize::from(self.offer_scroll) + 1;
+                    let last = (usize::from(self.offer_scroll) + visible).min(total);
+                    title = format!("Withdrawal (offer {first}-{last}/{total})");
                 }
-            }
-            _ => {}
+                offer
+            })
+        } else {
+            None
+        };
+        frame.render_widget(
+            Block::bordered()
+                .title(title)
+                .padding(Padding::horizontal(1)),
+            area,
+        );
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), summary);
+        if let Some(Editor::Amount(input) | Editor::Reply(input)) = &self.editor {
+            frame.render_widget(input, editor);
+        } else if let Some(offer) = offer {
+            frame.render_widget(
+                Paragraph::new(offer)
+                    .wrap(Wrap { trim: false })
+                    .scroll((self.offer_scroll, 0)),
+                editor,
+            );
         }
         frame.render_widget(
             Paragraph::new(feedback).wrap(Wrap { trim: true }),
