@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::Object;
+use crate::{mining::Template, node::Node, storage::Object, wallet::Signer};
 
 #[test]
 fn wrong_native_counts_are_rejected_before_charging_full_validation() {
@@ -143,16 +143,41 @@ fn losing_share_rejects_inflated_finder_fees_without_matching_hidden_kernels() {
 
 #[test]
 fn losing_share_rejects_a_revealed_kernel_locked_past_its_height() {
-    use crate::node::tests::{mine_losing_template, prepare_template, setup_with_difficulty};
-    use grin_core::core::{
-        pmmr::{insertion_to_pmmr_index, n_leaves},
-        FeeFields, KernelFeatures,
-    };
-    use grin_util::secp::{key::ONE_KEY, ContextFlag, Secp256k1};
+    use crate::node::tests::{prepare_template, setup_with_difficulty};
+    use grin_core::core::{FeeFields, KernelFeatures};
+    use grin_util::secp::key::ONE_KEY;
 
     let (mut node, signer, payments, _dir) = setup_with_difficulty(Some(10_240));
     let mut template =
         prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
+    let hidden = crate::wallet::kernel(
+        ONE_KEY,
+        KernelFeatures::HeightLocked {
+            fee: FeeFields::zero(),
+            lock_height: template.block.header.height + 1,
+        },
+    )
+    .unwrap();
+    let tip = stage_losing_share_with_hidden_kernel(&mut node, &signer, &mut template, hidden);
+
+    let view = node.view().unwrap();
+    let mut validator =
+        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+    assert!(matches!(
+        validator.full_check(tip),
+        Err(Error::CandidateRejected("kernel lock height"))
+    ));
+}
+
+fn stage_losing_share_with_hidden_kernel(
+    node: &mut Node,
+    signer: &Signer,
+    template: &mut Template,
+    hidden: TxKernel,
+) -> Id {
+    use crate::node::tests::mine_losing_template;
+    use grin_core::core::pmmr::{insertion_to_pmmr_index, n_leaves};
+
     let view = node.view().unwrap();
     let parent = view.anchor(&template.job.anchor).unwrap();
     let peaks = view.parent_peaks(&parent).unwrap();
@@ -162,16 +187,6 @@ fn losing_share_rejects_a_revealed_kernel_locked_past_its_height() {
         .find(|object| object.key.kind == Kind::RewardAppend)
         .unwrap();
     let previous: RewardAppend = decode(&old_append.bytes).unwrap();
-    let hidden = native::sign_kernel(
-        &Secp256k1::with_caps(ContextFlag::Commit),
-        ONE_KEY,
-        KernelFeatures::HeightLocked {
-            fee: FeeFields::zero(),
-            lock_height: template.block.header.height + 1,
-        },
-        None,
-    )
-    .unwrap();
     let outputs = template.block.outputs().to_vec();
     let proof = RewardAppend::from_parts(
         &parent,
@@ -185,9 +200,12 @@ fn losing_share_rejects_a_revealed_kernel_locked_past_its_height() {
     template.job.reward_append = old_append.key.id;
     template.job_signature = signer.sign_job(&template.job).unwrap();
     let offset = BlindingFactor::from_slice(&template.job.offset(&template.job_signature).unwrap());
-    let binding =
-        native::binding_kernel(&offset, &parent.total_kernel_offset, &BlindingFactor::zero())
-            .unwrap();
+    let binding = native::binding_kernel(
+        &offset,
+        &parent.total_kernel_offset,
+        &BlindingFactor::zero(),
+    )
+    .unwrap();
     let mut expected_kernels: Vec<_> = template
         .block
         .kernels()
@@ -200,17 +218,55 @@ fn losing_share_rejects_a_revealed_kernel_locked_past_its_height() {
     header.total_kernel_offset = offset;
     header.kernel_mmr_size = insertion_to_pmmr_index(n_leaves(header.kernel_mmr_size) + 1);
     proof.apply_roots_for_test(&parent, &peaks, header, &outputs, &expected_kernels);
-    let (tip, objects) = mine_losing_template(&mut template);
+    let (tip, objects) = mine_losing_template(template);
     let staged = node.prepare_stage(objects).unwrap().run().unwrap();
     node.finish_stage(staged).unwrap();
+    tip
+}
 
-    let view = node.view().unwrap();
-    let mut validator =
-        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
-    assert!(matches!(
-        validator.full_check(tip),
-        Err(Error::CandidateRejected("kernel lock height"))
-    ));
+#[test]
+fn losing_share_checks_nrd_against_its_native_parent() {
+    use crate::native::candidate_tests::{
+        mine_kernel_test_block, nrd_features, transfer_with_shared_excess, NrdEnabled,
+    };
+    use crate::node::tests::{prepare_template, setup_with_difficulty};
+    use grin_core::core::{FeeFields, KernelFeatures, NRDRelativeHeight};
+    use grin_util::secp::key::ONE_KEY;
+
+    let _nrd = NrdEnabled::new();
+    let (mut node, signer, payments, _dir) = setup_with_difficulty(Some(10_240));
+    let first_key = 96_600;
+    let mut parent = node.chain.head_header().unwrap();
+    for key in first_key..first_key + 8 {
+        parent = mine_kernel_test_block(&node, &parent, key, &[]);
+    }
+    let tx = transfer_with_shared_excess(first_key, nrd_features(2));
+    mine_kernel_test_block(&node, &parent, first_key + 8, &[tx]);
+
+    for relative_height in [1, 2] {
+        let mut template =
+            prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
+        let hidden = crate::wallet::kernel(
+            ONE_KEY,
+            KernelFeatures::NoRecentDuplicate {
+                fee: FeeFields::zero(),
+                relative_height: NRDRelativeHeight::new(relative_height).unwrap(),
+            },
+        )
+        .unwrap();
+        let tip = stage_losing_share_with_hidden_kernel(&mut node, &signer, &mut template, hidden);
+        let view = node.view().unwrap();
+        let mut validator =
+            Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+        if relative_height == 1 {
+            assert!(matches!(validator.full_check(tip), Ok(None)));
+        } else {
+            assert!(matches!(
+                validator.full_check(tip),
+                Err(Error::CandidateRejected("NRD kernel"))
+            ));
+        }
+    }
 }
 
 #[test]

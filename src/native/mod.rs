@@ -8,28 +8,64 @@ pub use profile::Profile;
 pub(crate) use profile::IDLE_RETARGET_BLOCKS;
 pub(crate) use reward_append::ParentPeaks;
 
-use crate::{codec::*, Error, Result};
-use grin_chain::{pipe, txhashset, types::TxHashSetRoots, Chain};
+use crate::{codec::*, limits::Budget, Error, Result};
+use grin_chain::{
+    linked_list::{ListEntry, ListIndex, ListWrapper},
+    pipe,
+    store::{nrd_recent_kernel_index, Batch},
+    txhashset::{self, PMMRHandle},
+    types::{CommitPos, TxHashSetRoots},
+    Chain,
+};
 use grin_core::core::committed::Committed;
 use grin_core::core::hash::{Hash, Hashed};
 use grin_core::core::pmmr::{insertion_to_pmmr_index, n_leaves, peaks, ReadablePMMR, ReadonlyPMMR};
 use grin_core::core::{
-    Block, BlockHeader, FeeFields, Inputs, KernelFeatures, Output, Transaction, TransactionBody,
-    TxKernel,
+    Block, BlockHeader, FeeFields, HeaderVersion, Inputs, KernelFeatures, Output, Transaction,
+    TransactionBody, TxKernel,
 };
 use grin_core::ser::{
     DeserializationMode, PMMRIndexHashable, ProtocolVersion, Readable, Writeable,
 };
 use grin_core::{consensus, global, pow, ser};
 use grin_keychain::BlindingFactor;
-use grin_util::secp;
+use grin_util::secp::{self, pedersen::Commitment};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{hash_map::Entry, BTreeMap, HashMap, HashSet},
     io::{self, Cursor},
     sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 
 pub(crate) const OUTPUT_LOOKUP_BATCH: usize = 256;
+
+// Only relative heights requiring an ancestor lookup are collected.
+type NrdLookback = (Commitment, u64);
+
+fn nrd_lookbacks<'a>(
+    kernels: impl IntoIterator<Item = &'a TxKernel>,
+    version: HeaderVersion,
+) -> Option<Vec<NrdLookback>> {
+    let mut excesses = HashSet::new();
+    let mut lookbacks = Vec::new();
+    for kernel in kernels {
+        if let KernelFeatures::NoRecentDuplicate {
+            relative_height, ..
+        } = kernel.features
+        {
+            if version < HeaderVersion(4)
+                || !global::is_nrd_enabled()
+                || !excesses.insert(kernel.excess)
+            {
+                return None;
+            }
+            let relative_height = u64::from(relative_height);
+            if relative_height > 1 {
+                lookbacks.push((kernel.excess, relative_height));
+            }
+        }
+    }
+    Some(lookbacks)
+}
 
 // Verification and operations on public scalars share an immutable context.
 // Creating a value commitment requires Grin's Commit capability.
@@ -426,31 +462,47 @@ impl<'a> View<'a> {
         Ok(header)
     }
     pub(crate) fn body_header(&self, height: u64) -> Result<BlockHeader> {
+        let header = if height == self.head.height {
+            self.chain
+                .get_block_header(&Hash::from_vec(&self.head.hash))
+                .map_err(unavailable)?
+        } else {
+            let index = self.chain.header_pmmr();
+            let index = index.read();
+            self.body_header_locked(&index, height, &|| Ok(()))?
+        };
+        self.check_anchor_view()?;
+        Ok(header)
+    }
+
+    fn body_header_locked(
+        &self,
+        headers: &PMMRHandle<BlockHeader>,
+        height: u64,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<BlockHeader> {
         if height > self.head.height {
             return Err(Error::NativeUnavailable(
                 "Grin anchor is ahead of the validated body chain".into(),
             ));
         }
-        let index = self.chain.header_pmmr();
         let mut cursor_height = self.head.height;
         let mut hash = Hash::from_vec(&self.head.hash);
         let low = cursor_height.saturating_sub(global::cut_through_horizon() as u64);
         while cursor_height > height {
+            check()?;
+            // A matching ancestor lets us use the header index for the
+            // shared prefix, even while Grin downloads a competing body.
+            if insertion_to_pmmr_index(cursor_height) < headers.size
+                && headers
+                    .get_header_hash_by_height(cursor_height)
+                    .map_err(unavailable)?
+                    == hash
             {
-                let headers = index.read();
-                // A matching ancestor lets us use the header index for the
-                // shared prefix, even while Grin downloads a competing body.
-                if insertion_to_pmmr_index(cursor_height) < headers.size
-                    && headers
-                        .get_header_hash_by_height(cursor_height)
-                        .map_err(unavailable)?
-                        == hash
-                {
-                    hash = headers
-                        .get_header_hash_by_height(height)
-                        .map_err(unavailable)?;
-                    break;
-                }
+                hash = headers
+                    .get_header_hash_by_height(height)
+                    .map_err(unavailable)?;
+                break;
             }
             if cursor_height == low {
                 return Err(Error::NativeUnavailable(
@@ -464,9 +516,7 @@ impl<'a> View<'a> {
                 .prev_hash;
             cursor_height -= 1;
         }
-        let header = self.chain.get_block_header(&hash).map_err(unavailable)?;
-        self.check_anchor_view()?;
-        Ok(header)
+        self.chain.get_block_header(&hash).map_err(unavailable)
     }
     pub(crate) fn check_anchor_view(&self) -> Result<()> {
         // A moving body tip cannot establish that the requested anchor was
@@ -769,6 +819,164 @@ impl<'a> View<'a> {
         Ok(Some(block))
     }
 
+    // Without an explicit parent, check eligibility for the next block on this view.
+    pub(crate) fn has_nrd_conflict(
+        &self,
+        parent: Option<&BlockHeader>,
+        lookbacks: &[NrdLookback],
+        budget: Option<&Budget>,
+    ) -> Result<bool> {
+        if lookbacks.is_empty() || !global::is_nrd_enabled() {
+            return Ok(false);
+        }
+        let check = || budget.map_or(Ok(()), Budget::check);
+        check()?;
+        let headers = self.chain.header_pmmr();
+        let tree = self.chain.txhashset();
+        let headers = headers.read();
+        let tree = tree.read();
+        let head = self.checked_body_state(&tree)?;
+        let canonical = parent
+            .filter(|parent| parent.height != head.height)
+            .map(|parent| self.body_header_locked(&headers, parent.height, &check))
+            .transpose()?;
+        let canonical = canonical.as_ref().unwrap_or(&head);
+        if let Some(parent) = parent {
+            if canonical.hash() != parent.hash() {
+                return Err(Error::View);
+            }
+            if native_bytes(canonical)? != native_bytes(parent)? {
+                return Err(unavailable(
+                    "parent header differs from pinned native history",
+                ));
+            }
+        }
+        let parent = canonical;
+        // The index may have been rebuilt before a reorg to a shorter chain.
+        let indexed_window =
+            (consensus::WEEK_HEIGHT * 2).saturating_sub(u64::from(global::cut_through_horizon()));
+        let index_cutoff = head.height.saturating_sub(indexed_window);
+        let store = self.chain.store();
+        let mut batch = None;
+        let mut scan = HashMap::new();
+        for &(excess, relative_height) in lookbacks {
+            check()?;
+            // The lookback excludes ancestors at exactly the relative height.
+            let min_h = parent.height.saturating_sub(relative_height - 2);
+            if min_h >= index_cutoff {
+                // Stock Grin's UTXO view opens its batch under the same read locks.
+                let batch = match &mut batch {
+                    Some(batch) => batch,
+                    empty => empty.insert(store.batch().map_err(unavailable)?),
+                };
+                if Self::indexed_nrd_conflict(batch, parent, excess, min_h, &check)? {
+                    return Ok(true);
+                }
+            } else {
+                scan.insert(excess, min_h);
+            }
+        }
+        drop(batch);
+        self.scan_nrd_history(&headers, &tree, parent, scan, &check)
+    }
+
+    fn indexed_nrd_conflict(
+        batch: &Batch<'_>,
+        parent: &BlockHeader,
+        excess: Commitment,
+        min_h: u64,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<bool> {
+        let in_range = |pos: CommitPos| {
+            (min_h..=parent.height).contains(&pos.height)
+                && (1..=parent.kernel_mmr_size).contains(&pos.pos)
+        };
+        let index = nrd_recent_kernel_index();
+        match index.get_list(batch, excess).map_err(unavailable)? {
+            None => Ok(false),
+            Some(ListWrapper::Single { pos }) => Ok(in_range(pos)),
+            Some(ListWrapper::Multi { head, .. }) => {
+                // Grin links from the highest PMMR position to older entries.
+                let mut current = head;
+                loop {
+                    check()?;
+                    let entry = index
+                        .get_entry(batch, excess, current)
+                        .map_err(unavailable)?;
+                    let (pos, next) = match entry {
+                        Some(
+                            ListEntry::Head { pos, next } | ListEntry::Middle { pos, next, .. },
+                        ) => (pos, Some(next)),
+                        Some(ListEntry::Tail { pos, .. }) => (pos, None),
+                        None => return Err(unavailable("missing NRD index entry")),
+                    };
+                    if pos.pos != current || next.is_some_and(|next| next >= current) {
+                        return Err(unavailable("invalid NRD index link"));
+                    }
+                    if pos.height <= parent.height {
+                        return Ok(in_range(pos));
+                    }
+                    let Some(next) = next else {
+                        return Ok(false);
+                    };
+                    current = next;
+                }
+            }
+        }
+    }
+
+    fn scan_nrd_history(
+        &self,
+        headers: &PMMRHandle<BlockHeader>,
+        tree: &txhashset::TxHashSet,
+        parent: &BlockHeader,
+        mut cutoffs: HashMap<Commitment, u64>,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<bool> {
+        // Translate each inclusive minimum height into a zero-based PMMR
+        // position. Reuse headers for equal heights and scan the leaves once.
+        let mut sizes = HashMap::new();
+        for cutoff in cutoffs.values_mut() {
+            check()?;
+            *cutoff = if let Some(prev_height) = cutoff.checked_sub(1) {
+                match sizes.entry(prev_height) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => *entry.insert(
+                        self.body_header_locked(headers, prev_height, check)?
+                            .kernel_mmr_size,
+                    ),
+                }
+            } else {
+                0
+            };
+        }
+        let Some(&start) = cutoffs.values().min() else {
+            return Ok(false);
+        };
+        let kernels = tree.kernel_pmmr_at(parent);
+        if kernels.root().map_err(unavailable)? != parent.kernel_root {
+            return Err(unavailable("kernel PMMR does not match native history"));
+        }
+        for index in n_leaves(start)..n_leaves(parent.kernel_mmr_size) {
+            if index.is_multiple_of(256) {
+                check()?;
+            }
+            let pos = insertion_to_pmmr_index(index);
+            let kernel = kernels
+                .get_data(pos)
+                .ok_or_else(|| unavailable("missing kernel PMMR leaf"))?;
+            if kernel.is_nrd()
+                && cutoffs
+                    .get(&kernel.excess)
+                    .is_some_and(|&cutoff| pos >= cutoff)
+            {
+                return Ok(true);
+            }
+        }
+        check()?;
+        Ok(false)
+    }
+
     pub(crate) fn transaction_eligible(&self, tx: &Transaction) -> Result<bool> {
         let height = self
             .head
@@ -776,6 +984,12 @@ impl<'a> View<'a> {
             .checked_add(1)
             .ok_or(Error::Invalid("height overflow"))?;
         if tx.lock_height() > height {
+            return Ok(false);
+        }
+        let Some(lookbacks) = nrd_lookbacks(tx.kernels(), consensus::header_version(height)) else {
+            return Ok(false);
+        };
+        if self.has_nrd_conflict(None, &lookbacks, None)? {
             return Ok(false);
         }
         let inputs = tx.inputs();
@@ -1559,4 +1773,4 @@ pub(crate) fn add_pool_rewards(
 
 #[cfg(test)]
 #[path = "candidate_tests.rs"]
-mod candidate_tests;
+pub(crate) mod candidate_tests;

@@ -231,6 +231,83 @@ fn transaction_selection_keeps_fitting_transfers_and_skips_spent_entries() {
 }
 
 #[test]
+fn transaction_selection_rechecks_cached_nrd_eligibility_after_a_reorg() {
+    use crate::native::candidate_tests::{
+        mine_kernel_test_block, nrd_features, transfer_with_shared_excess, NrdEnabled,
+    };
+    use crate::node::tests::{native_block, setup};
+    use grin_pool::{PoolEntry, TxSource};
+    use grin_servers::common::adapters::PoolToChainAdapter;
+
+    let _nrd = NrdEnabled::new();
+    let (node, _, _, _dir) = setup();
+    let funding = 93_950;
+    let mut common = node.chain.head_header().unwrap();
+    for key in funding..funding + 8 {
+        common = mine_kernel_test_block(&node, &common, key, &[]);
+    }
+    let old_head = mine_kernel_test_block(&node, &common, funding + 8, &[]);
+    let tx = transfer_with_shared_excess(funding, nrd_features(3));
+    let adapter = Arc::new(PoolToChainAdapter::new());
+    adapter.set_chain(node.chain.clone());
+    let mut pool = grin_pool::Pool::new(adapter, "reorg NRD".into());
+    pool.add_to_pool(
+        PoolEntry::new(tx.clone(), TxSource::PushApi),
+        None,
+        &old_head,
+    )
+    .unwrap();
+    let mut selection = TransactionSelection::default();
+    let limit = global::max_block_weight();
+    let old_view = node.view().unwrap();
+    assert_eq!(
+        selection.select(&pool, &old_view, limit).unwrap().kernels(),
+        tx.kernels()
+    );
+    assert!(selection.checked.is_some());
+    assert_eq!(
+        selection.select(&pool, &old_view, limit).unwrap().kernels(),
+        tx.kernels()
+    );
+    global::set_local_nrd_enabled(false);
+    assert_eq!(
+        selection.select(&pool, &old_view, limit).unwrap(),
+        Transaction::empty()
+    );
+    global::set_local_nrd_enabled(true);
+
+    let same_excess = transfer_with_shared_excess(funding + 1, nrd_features(1));
+    let competing = mine_kernel_test_block(&node, &common, funding + 9, &[same_excess]);
+    let head = native_block(&node, &competing, funding + 10);
+    let header = head.header.clone();
+    node.chain
+        .process_block(head, grin_chain::Options::MINE)
+        .unwrap();
+    let view = node.view().unwrap();
+    assert_eq!(view.head.hash, native::hash_bytes(header.hash()));
+    let lookback = [(tx.kernels()[0].excess, 3)];
+    assert!(matches!(
+        view.has_nrd_conflict(Some(&old_head), &lookback, None),
+        Err(Error::View)
+    ));
+    assert!(node.chain.validate_inputs(&tx.inputs()).is_ok());
+    assert!(!view.transaction_eligible(&tx).unwrap());
+    assert_eq!(
+        selection.select(&pool, &view, limit).unwrap(),
+        Transaction::empty()
+    );
+
+    mine_kernel_test_block(&node, &header, funding + 11, &[]);
+    let view = node.view().unwrap();
+    assert!(view.transaction_eligible(&tx).unwrap());
+    assert_eq!(
+        selection.select(&pool, &view, limit).unwrap().kernels(),
+        tx.kernels()
+    );
+    assert_eq!(pool.entries.len(), 1);
+}
+
+#[test]
 fn mining_omits_immature_and_height_locked_transfers_after_a_shorter_reorg() {
     use crate::node::tests::{
         native_block_after, native_reward_key, prepare_template, setup_with_difficulty,

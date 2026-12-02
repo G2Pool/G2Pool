@@ -1,4 +1,8 @@
-use super::super::{add_pool_rewards, binding_kernel, replay_tests::anchor};
+use super::super::{
+    add_pool_rewards, binding_kernel,
+    candidate_tests::{nrd_features, NrdEnabled},
+    replay_tests::anchor,
+};
 use super::*;
 use crate::node::{
     tests::{native_block, native_reward_key, setup},
@@ -6,7 +10,7 @@ use crate::node::{
 };
 use grin_core::{
     consensus::REWARD,
-    core::{FeeFields, HeaderVersion, KernelFeatures, Transaction},
+    core::{FeeFields, HeaderVersion, KernelFeatures, NRDRelativeHeight, Transaction},
     global,
     libtx::{build, reward, tx_fee, ProofBuilder},
     pow,
@@ -140,6 +144,65 @@ fn transaction_kernel_codec_requires_complete_sorted_non_coinbase_kernels() {
     invalid(&[sorted[1], sorted[0]]);
     invalid(&[a, a]);
     invalid(&[TxKernel::with_features(KernelFeatures::Coinbase)]);
+}
+
+#[test]
+fn append_extracts_nrd_lookbacks_and_rejects_duplicate_excesses_at_relative_height_one() {
+    let _nrd = NrdEnabled::new();
+    let (node, _, _, _dir) = setup();
+    let parent = node.chain.head_header().unwrap();
+    let (block, empty, reward, binding) = native_child(&node, &parent, 104, None);
+    let peaks = node.view().unwrap().parent_peaks(&parent).unwrap();
+    let once = crate::wallet::kernel(ONE_KEY, nrd_features(1)).unwrap();
+    let twice = crate::wallet::kernel(ONE_KEY, nrd_features(2)).unwrap();
+    let duplicate_once = crate::wallet::kernel(
+        ONE_KEY,
+        KernelFeatures::NoRecentDuplicate {
+            fee: FeeFields::zero(),
+            relative_height: NRDRelativeHeight::new(1).unwrap(),
+        },
+    )
+    .unwrap();
+    let plain = crate::wallet::kernel(
+        ONE_KEY,
+        KernelFeatures::Plain {
+            fee: FeeFields::zero(),
+        },
+    )
+    .unwrap();
+    let verify = |mut hidden: Vec<TxKernel>, version| {
+        hidden.sort_unstable();
+        let proof = RewardAppend::from_parts(
+            &parent,
+            block.outputs(),
+            &[reward.0],
+            &hidden,
+            Hash::from_vec(&empty.bitmap_root),
+        )
+        .unwrap();
+        let mut header = block.header.clone();
+        header.version = version;
+        header.kernel_mmr_size =
+            insertion_to_pmmr_index(n_leaves(header.kernel_mmr_size) + hidden.len() as u64);
+        let outputs = [reward.0];
+        let kernels = [reward.1, binding];
+        proof.apply_roots_for_test(&parent, &peaks, &mut header, &outputs, &kernels);
+        proof.verify(&parent, &peaks, &header, &outputs, &kernels)
+    };
+    let verified = verify(vec![once], HeaderVersion(4)).unwrap();
+    assert_eq!(verified.hidden_fees, tx_fee(1, 1, 1));
+    assert!(verified.nrd_lookbacks.is_empty());
+    let verified = verify(vec![twice, plain], HeaderVersion(4)).unwrap();
+    assert_eq!(verified.nrd_lookbacks, [(twice.excess, 2)]);
+    for result in [
+        verify(vec![once], HeaderVersion(3)),
+        verify(vec![once, duplicate_once], HeaderVersion(4)),
+    ] {
+        assert!(matches!(
+            result,
+            Err(Error::CandidateRejected("NRD kernel"))
+        ));
+    }
 }
 
 fn native_child(

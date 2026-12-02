@@ -250,7 +250,7 @@ fn transaction_mark(
 
 #[derive(Default)]
 struct TransactionSelection {
-    checked: Option<(Id, Id)>,
+    checked: Option<(Id, Id, bool)>,
 }
 
 impl TransactionSelection {
@@ -290,11 +290,11 @@ impl TransactionSelection {
                 Ok(candidate) => candidate,
                 Err(error) => return Self::empty_fallback(view, error),
             };
-            // Grin's transaction equality omits rangeproofs. Bind the full
-            // bytes, and check the current weight bound even on a hit.
+            // Bind the complete bytes and the NRD feature state to the body
+            // head. Check the current weight bound even on a hit.
             let key = if native::cacheable_body(&candidate.body) {
                 let digest = hash("MINEABLE_TRANSACTIONS", &native::native_bytes(&candidate)?);
-                Some((view.head.hash, digest))
+                Some((view.head.hash, digest, global::is_nrd_enabled()))
             } else {
                 None
             };

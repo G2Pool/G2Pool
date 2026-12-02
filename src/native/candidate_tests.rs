@@ -1,4 +1,174 @@
 use super::*;
+use crate::node::{tests::native_reward_key, Node};
+use grin_core::{
+    core::NRDRelativeHeight,
+    libtx::{build, reward, tx_fee, ProofBuilder},
+};
+use secp::key::ONE_KEY;
+
+pub(crate) struct NrdEnabled(bool);
+
+impl NrdEnabled {
+    pub(crate) fn new() -> Self {
+        let previous = global::is_nrd_enabled();
+        global::set_local_nrd_enabled(true);
+        Self(previous)
+    }
+}
+
+impl Drop for NrdEnabled {
+    fn drop(&mut self) {
+        global::set_local_nrd_enabled(self.0);
+    }
+}
+
+pub(crate) fn nrd_features(relative_height: u64) -> KernelFeatures {
+    KernelFeatures::NoRecentDuplicate {
+        fee: FeeFields::new(0, tx_fee(1, 1, 1)).unwrap(),
+        relative_height: NRDRelativeHeight::new(relative_height).unwrap(),
+    }
+}
+
+pub(crate) fn transfer_with_shared_excess(input: u32, features: KernelFeatures) -> Transaction {
+    let (keys, input_key) = native_reward_key(input);
+    let (_, output_key) = native_reward_key(input + 1_000_000);
+    let fee = tx_fee(1, 1, 1);
+    let kernel = crate::wallet::kernel(ONE_KEY, features).unwrap();
+    let builder = ProofBuilder::new(&keys);
+    let transfer = [
+        build::coinbase_input(consensus::REWARD, input_key),
+        build::output(consensus::REWARD - fee, output_key),
+    ];
+    build::transaction_with_kernel(
+        &transfer,
+        kernel,
+        BlindingFactor::from_secret_key(ONE_KEY),
+        &keys,
+        &builder,
+    )
+    .unwrap()
+}
+
+pub(crate) fn mine_kernel_test_block(
+    node: &Node,
+    parent: &BlockHeader,
+    key: u32,
+    txs: &[Transaction],
+) -> BlockHeader {
+    let (keys, path) = native_reward_key(key);
+    let fees = txs.iter().map(Transaction::fee).sum();
+    let reward = reward::output(&keys, &ProofBuilder::new(&keys), &path, fees, false).unwrap();
+    let target = consensus::next_difficulty(
+        parent.height + 1,
+        grin_chain::store::DifficultyIter::from(parent.hash(), node.chain.store()),
+    );
+    let mut block = Block::new(parent, txs, target.difficulty, reward).unwrap();
+    block.header.timestamp = parent.timestamp + chrono::Duration::seconds(60);
+    block.header.pow.secondary_scaling = target.secondary_scaling;
+    node.chain.set_txhashset_roots(&mut block).unwrap();
+    pow::pow_size(
+        &mut block.header,
+        target.difficulty,
+        global::proofsize(),
+        global::min_edge_bits(),
+    )
+    .unwrap();
+    let header = block.header.clone();
+    node.chain
+        .process_block(block, grin_chain::Options::MINE)
+        .unwrap();
+    header
+}
+
+#[test]
+fn nrd_index_and_kernel_history_agree_at_canonical_boundaries() {
+    let _nrd = NrdEnabled::new();
+    let (node, _, _, _dir) = crate::node::tests::setup();
+    let funding = 96_200;
+    let mut parent = node.chain.head_header().unwrap();
+    for key in funding..funding + 8 {
+        parent = mine_kernel_test_block(&node, &parent, key, &[]);
+    }
+    let before_nrd = parent;
+    let nrd = transfer_with_shared_excess(funding, nrd_features(2));
+    let excess = nrd.kernels()[0].excess;
+    let first = mine_kernel_test_block(&node, &before_nrd, funding + 8, &[nrd]);
+    let fee = FeeFields::new(0, tx_fee(1, 1, 1)).unwrap();
+    let plain = transfer_with_shared_excess(funding + 1, KernelFeatures::Plain { fee });
+    let locked = transfer_with_shared_excess(
+        funding + 2,
+        KernelFeatures::HeightLocked {
+            fee,
+            lock_height: 10,
+        },
+    );
+    let between = mine_kernel_test_block(&node, &first, funding + 9, &[plain, locked]);
+    let again = transfer_with_shared_excess(funding + 3, nrd_features(2));
+    let second = mine_kernel_test_block(&node, &between, funding + 10, &[again]);
+    let once = transfer_with_shared_excess(funding + 4, nrd_features(1));
+    let view = node.view().unwrap();
+    assert!(view.transaction_eligible(&once).unwrap());
+    assert!(node.chain.validate_tx(&once).is_ok());
+    let last = mine_kernel_test_block(&node, &second, funding + 11, &[once]);
+    assert!(matches!(
+        view.has_nrd_conflict(None, &[(excess, 2)], None),
+        Err(Error::View)
+    ));
+
+    let view = node.view().unwrap();
+    let store = node.chain.store();
+    // Remove bodies like a pruned node would. The headers and kernel leaves remain.
+    let mut batch = store.batch().unwrap();
+    assert!(matches!(
+        nrd_recent_kernel_index().get_list(&batch, excess).unwrap(),
+        Some(ListWrapper::Multi { .. })
+    ));
+    for header in [&first, &between, &second] {
+        batch.delete_block(&header.hash()).unwrap();
+    }
+    batch.commit().unwrap();
+
+    let other_key = public_scalar(&[2; 32]).unwrap();
+    let unrelated = crate::wallet::kernel(other_key, nrd_features(2))
+        .unwrap()
+        .excess;
+    let cases = [
+        (&before_nrd, vec![(excess, 10)], false),
+        (&first, vec![(excess, 2)], true),
+        (&between, vec![(excess, 2), (unrelated, 12)], false),
+        (&between, vec![(excess, 3)], true),
+        (&second, vec![(excess, 2)], true),
+        (&last, vec![(unrelated, 2)], false),
+    ];
+    for (parent, lookbacks, expected) in cases {
+        assert_eq!(
+            view.has_nrd_conflict(Some(parent), &lookbacks, None)
+                .unwrap(),
+            expected
+        );
+        let headers = node.chain.header_pmmr();
+        let tree = node.chain.txhashset();
+        let headers = headers.read();
+        let tree = tree.read();
+        let cutoffs = lookbacks
+            .iter()
+            .map(|&(commitment, relative_height)| {
+                (
+                    commitment,
+                    parent.height.saturating_sub(relative_height - 2),
+                )
+            })
+            .collect();
+        assert_eq!(
+            view.scan_nrd_history(&headers, &tree, parent, cutoffs, &|| Ok(()))
+                .unwrap(),
+            expected
+        );
+    }
+    let prior =
+        Transaction::empty().with_kernel(crate::wallet::kernel(ONE_KEY, nrd_features(2)).unwrap());
+    assert!(!view.transaction_eligible(&prior).unwrap());
+}
 
 #[test]
 fn coupon_checks_do_not_wait_for_grin_signing() {
