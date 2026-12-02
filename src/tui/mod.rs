@@ -35,6 +35,7 @@ struct Screen {
     snapshot: Option<Snapshot>,
     tab: usize,
     scroll: (u16, u16),
+    warnings_scroll: u16,
     events_follow: bool,
     withdrawal: withdrawal::Panel,
 }
@@ -51,6 +52,8 @@ impl Screen {
             KeyCode::Tab => self.select_tab((self.tab + 1) % TABS.len()),
             KeyCode::BackTab => self.select_tab((self.tab + TABS.len() - 1) % TABS.len()),
             KeyCode::Char(c @ '1'..='4') => self.select_tab(c as usize - '1' as usize),
+            KeyCode::Char('[') => self.warnings_scroll = self.warnings_scroll.saturating_sub(1),
+            KeyCode::Char(']') => self.warnings_scroll = self.warnings_scroll.saturating_add(1),
             KeyCode::Up => {
                 self.scroll.0 = self.scroll.0.saturating_sub(1);
                 if self.tab == EVENTS_TAB {
@@ -82,6 +85,23 @@ impl Screen {
             _ => {}
         }
     }
+
+    fn handle_key_navigation(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        if modifiers.contains(KeyModifiers::SHIFT) {
+            match code {
+                KeyCode::Up => {
+                    self.warnings_scroll = self.warnings_scroll.saturating_sub(1);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.warnings_scroll = self.warnings_scroll.saturating_add(1);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.handle_navigation(code);
+    }
 }
 
 pub(crate) fn run(
@@ -95,6 +115,7 @@ pub(crate) fn run(
         snapshot: None,
         tab: 0,
         scroll: (0, 0),
+        warnings_scroll: 0,
         events_follow: true,
         withdrawal: withdrawal::Panel::default(),
     };
@@ -160,12 +181,22 @@ pub(crate) fn run(
                         continue;
                     }
                     let editing = screen.tab == WALLET_TAB && screen.withdrawal.editing();
+                    let mut captured = editing;
                     if screen.tab == WALLET_TAB {
                         let withdrawal = screen
                             .snapshot
                             .as_ref()
                             .and_then(|snapshot| snapshot.wallet.as_ref().ok())
                             .and_then(|wallet| wallet.withdrawal.as_ref());
+                        if let Event::Key(key) = &event {
+                            if screen.withdrawal.captures_navigation(
+                                key.code,
+                                key.modifiers,
+                                withdrawal,
+                            ) {
+                                captured = true;
+                            }
+                        }
                         if let Some(action) = screen.withdrawal.event(&event, withdrawal) {
                             let sources = reporting
                                 .sources
@@ -182,14 +213,14 @@ pub(crate) fn run(
                             }
                         }
                     }
-                    if editing {
+                    if captured {
                         continue;
                     }
                     if let Event::Key(key) = event {
                         if key.code == KeyCode::Char('q') {
                             shutdown();
                         } else {
-                            screen.handle_navigation(key.code);
+                            screen.handle_key_navigation(key.code, key.modifiers);
                         }
                     }
                 }

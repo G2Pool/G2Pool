@@ -14,12 +14,116 @@ use ratatui::{
     widgets::{Block, Padding, Paragraph, Tabs, Wrap},
     Frame,
 };
+use std::collections::VecDeque;
 
-pub(super) fn field(label: &str, value: impl std::fmt::Display) -> Line<'static> {
+pub(super) fn wrapped_line_count(lines: &[Line<'_>], width: u16, trim: bool) -> usize {
+    let max_width = usize::from(width);
+    if max_width == 0 {
+        return 0;
+    }
+    let mut total = 0;
+    let mut pending_ws = VecDeque::new();
+    for line in lines {
+        let mut wrapped = 0usize;
+        let mut line_has_content = false;
+        let mut line_width = 0usize;
+        let mut word_has_content = false;
+        let mut word_width = 0usize;
+        let mut whitespace_width = 0usize;
+        let mut non_whitespace_previous = false;
+        pending_ws.clear();
+
+        for grapheme in line.styled_graphemes(Style::default()) {
+            let is_whitespace = grapheme.symbol != "\u{00a0}"
+                && grapheme.symbol.chars().all(char::is_whitespace);
+            let symbol_width = Span::raw(grapheme.symbol).width();
+            if symbol_width > max_width {
+                continue;
+            }
+
+            let word_found = non_whitespace_previous && is_whitespace;
+            let trimmed_overflow =
+                !line_has_content && trim && word_width + symbol_width > max_width;
+            let whitespace_overflow =
+                !line_has_content && trim && whitespace_width + symbol_width > max_width;
+            let untrimmed_overflow = !line_has_content
+                && !trim
+                && word_width + whitespace_width + symbol_width > max_width;
+
+            if word_found || trimmed_overflow || whitespace_overflow || untrimmed_overflow {
+                if line_has_content || !trim {
+                    if !pending_ws.is_empty() {
+                        line_has_content = true;
+                    }
+                    line_width += whitespace_width;
+                }
+                if word_has_content {
+                    line_has_content = true;
+                }
+                line_width += word_width;
+                pending_ws.clear();
+                whitespace_width = 0;
+                word_width = 0;
+                word_has_content = false;
+            }
+
+            let line_full = line_width >= max_width;
+            let pending_word_overflow =
+                symbol_width > 0 && line_width + whitespace_width + word_width >= max_width;
+            if line_full || pending_word_overflow {
+                let mut remaining_width = max_width.saturating_sub(line_width);
+                wrapped += 1;
+                line_has_content = false;
+                line_width = 0;
+                while let Some(&w) = pending_ws.front() {
+                    if w > remaining_width {
+                        break;
+                    }
+                    whitespace_width -= w;
+                    remaining_width -= w;
+                    pending_ws.pop_front();
+                }
+                if is_whitespace && pending_ws.is_empty() {
+                    continue;
+                }
+            }
+
+            if is_whitespace {
+                whitespace_width += symbol_width;
+                pending_ws.push_back(symbol_width);
+            } else {
+                word_width += symbol_width;
+                word_has_content = true;
+            }
+            non_whitespace_previous = !is_whitespace;
+        }
+
+        if !line_has_content && !word_has_content && !pending_ws.is_empty() && trim {
+            wrapped += 1;
+        }
+        if (line_has_content || !trim) && !pending_ws.is_empty() {
+            line_has_content = true;
+        }
+        if word_has_content {
+            line_has_content = true;
+        }
+        if line_has_content {
+            wrapped += 1;
+        }
+        total += wrapped.max(1);
+    }
+    total
+}
+
+fn field(label: &str, value: impl std::fmt::Display) -> Line<'static> {
     aligned_field(23, label, value)
 }
 
-fn aligned_field(width: usize, label: &str, value: impl std::fmt::Display) -> Line<'static> {
+pub(super) fn aligned_field(
+    width: usize,
+    label: &str,
+    value: impl std::fmt::Display,
+) -> Line<'static> {
     Line::from(vec![
         Span::styled(format!("{label:<width$}"), Style::default().fg(Color::Cyan)),
         Span::raw(value.to_string()),
@@ -373,16 +477,17 @@ impl Screen {
             .sum::<usize>()
             + 3 * TABS.len()
             + 1;
-        let attention_width = usize::from(frame.area().width.saturating_sub(2).max(1));
+        let attention_width = frame.area().width.saturating_sub(2);
+        let attention_wrapped = if attention.is_empty() {
+            0
+        } else {
+            wrapped_line_count(&attention, attention_width.max(1), true)
+        };
         let attention_height = if attention.is_empty() {
             0
         } else {
-            let wrapped: usize = attention
-                .iter()
-                .map(|line| line.width().max(1).div_ceil(attention_width))
-                .sum();
             let cap = usize::from(frame.area().height / 3).max(3);
-            (wrapped + 2).min(cap).min(u16::MAX as usize) as u16
+            (attention_wrapped + 2).min(cap).min(u16::MAX as usize) as u16
         };
         let [top, mut body, attention_area] = Layout::vertical([
             Constraint::Length(3),
@@ -544,12 +649,28 @@ impl Screen {
                 })),
             tabs_area,
         );
-        if !attention.is_empty() {
+        if attention.is_empty() {
+            self.warnings_scroll = 0;
+        } else {
+            let inner_height = usize::from(attention_area.height.saturating_sub(2));
+            let max_warnings_scroll = attention_wrapped
+                .saturating_sub(inner_height)
+                .min(u16::MAX as usize) as u16;
+            self.warnings_scroll = self.warnings_scroll.min(max_warnings_scroll);
+            let title = if max_warnings_scroll == 0 || inner_height == 0 {
+                "Warnings".to_owned()
+            } else {
+                let first = usize::from(self.warnings_scroll) + 1;
+                let last =
+                    (usize::from(self.warnings_scroll) + inner_height).min(attention_wrapped);
+                format!("Warnings ({first}-{last}/{attention_wrapped}, [/] scroll)")
+            };
             frame.render_widget(
                 Paragraph::new(attention)
                     .wrap(Wrap { trim: true })
+                    .scroll((self.warnings_scroll, 0))
                     .style(Style::default().fg(Color::Yellow))
-                    .block(Block::bordered().title("Warnings")),
+                    .block(Block::bordered().title(title)),
                 attention_area,
             );
         }

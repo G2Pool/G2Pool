@@ -63,6 +63,7 @@ fn screen() -> Screen {
         }),
         tab: 0,
         scroll: (0, 0),
+        warnings_scroll: 0,
         events_follow: true,
         withdrawal: withdrawal::Panel::default(),
     }
@@ -528,4 +529,121 @@ fn pool_view_labels_payout_estimates_and_explains_forfeiture() {
     assert!(pool.contains("3.000000000 GRIN payable | 4.000000000 GRIN forfeited"));
     assert!(pool.contains("Coupon row 2    4.000000000 GRIN (invalid owner authorization)"));
     assert!(!pool.contains("Coupon row 1"));
+}
+
+#[test]
+fn warnings_box_measures_word_wrapping_and_scrolls_when_overflowing() {
+    let reporting = reporting();
+    // At width 24 (inner width 22), naive character div_ceil(22) yields 2 lines,
+    // while word wrapping requires 3 lines so "tailtoken" must not be clipped.
+    reporting.condition(
+        "Disk",
+        Some("alpha longword1234567890 tailtoken".into()),
+    );
+    let mut screen = screen();
+    let wrapped = render(&mut screen, &reporting, 24, 24);
+    assert!(wrapped.contains("Warnings"), "{wrapped}");
+    assert!(wrapped.contains("tailtoken"), "{wrapped}");
+    assert!(!wrapped.contains("[/] scroll"), "{wrapped}");
+
+    for (i, component) in [
+        "Warn00", "Warn01", "Warn02", "Warn03", "Warn04", "Warn05", "Warn06", "Warn07",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        reporting.condition(component, Some(format!("issue-{i:02}")));
+    }
+    let top = render(&mut screen, &reporting, 60, 15);
+    assert!(top.contains("Warnings (1-3/9, [/] scroll)"), "{top}");
+    assert!(top.contains("Disk: alpha"), "{top}");
+    assert!(!top.contains("Warn07: issue-07"), "{top}");
+
+    for _ in 0..20 {
+        screen.handle_navigation(KeyCode::Char(']'));
+    }
+    let bottom = render(&mut screen, &reporting, 60, 15);
+    assert!(bottom.contains("Warnings (7-9/9, [/] scroll)"), "{bottom}");
+    assert!(bottom.contains("Warn07: issue-07"), "{bottom}");
+    assert_eq!(screen.warnings_scroll, 6);
+
+    screen.handle_key_navigation(KeyCode::Up, KeyModifiers::SHIFT);
+    let up_one = render(&mut screen, &reporting, 60, 15);
+    assert!(up_one.contains("Warnings (6-8/9, [/] scroll)"), "{up_one}");
+
+    reporting.conditions.lock().unwrap().clear();
+    let cleared = render(&mut screen, &reporting, 60, 15);
+    assert!(!cleared.contains("Warnings"), "{cleared}");
+    assert_eq!(screen.warnings_scroll, 0);
+}
+
+#[test]
+fn wallet_offer_view_scrolls_independently_on_small_terminals() {
+    use crate::wallet::payments::{Phase, Withdrawal};
+    use crossterm::event::KeyEvent;
+    let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+    let reporting = reporting();
+    let mut screen = screen();
+    screen.select_tab(WALLET_TAB);
+    let body = (0..16)
+        .map(|i| format!("chunk-{i:02}-abcdefghijkl"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let pending = Withdrawal {
+        id: "scroll-test".into(),
+        amount: 2_000_000_000,
+        fee: 10,
+        stage: Phase::AwaitingResponse,
+        outgoing: format!("BEGINSLATEPACK. {body} ENDSLATEPACK."),
+    };
+    screen
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .wallet
+        .as_mut()
+        .unwrap()
+        .withdrawal = Some(pending.clone());
+
+    assert!(screen
+        .withdrawal
+        .event(&key(KeyCode::Char('v')), Some(&pending))
+        .is_none());
+    let top = render(&mut screen, &reporting, 80, 18);
+    assert!(top.contains("Withdrawal (offer 1-"), "{top}");
+    assert!(top.contains("BEGINSLATEPACK."), "{top}");
+    assert!(!top.contains("ENDSLATEPACK."), "{top}");
+    assert!(top.contains("↑/↓: scroll"), "{top}");
+    assert!(top.contains("v: hide"), "{top}");
+    assert!(screen
+        .withdrawal
+        .captures_navigation(KeyCode::Down, KeyModifiers::NONE, Some(&pending)));
+    assert!(!screen
+        .withdrawal
+        .captures_navigation(KeyCode::Down, KeyModifiers::SHIFT, Some(&pending)));
+
+    assert!(screen
+        .withdrawal
+        .event(&key(KeyCode::End), Some(&pending))
+        .is_none());
+    let bottom = render(&mut screen, &reporting, 80, 18);
+    assert!(bottom.contains("ENDSLATEPACK."), "{bottom}");
+    assert!(!bottom.contains("BEGINSLATEPACK."), "{bottom}");
+    assert_eq!(screen.scroll, (0, 0));
+
+    assert!(screen
+        .withdrawal
+        .event(&key(KeyCode::Home), Some(&pending))
+        .is_none());
+    let back_top = render(&mut screen, &reporting, 80, 18);
+    assert!(back_top.contains("BEGINSLATEPACK."), "{back_top}");
+
+    assert!(screen
+        .withdrawal
+        .event(&key(KeyCode::Char('v')), Some(&pending))
+        .is_none());
+    let hidden = render(&mut screen, &reporting, 80, 18);
+    assert!(!hidden.contains("BEGINSLATEPACK."), "{hidden}");
+    assert!(!hidden.contains("Withdrawal (offer"), "{hidden}");
 }
