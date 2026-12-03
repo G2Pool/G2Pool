@@ -368,7 +368,7 @@ fn malformed_routing_rows_do_not_recreate_wallet_state() {
     store.bind_wallet([7; 33]).unwrap();
     drop(store);
     let sharechain = crate::storage::sharechain::SharechainDb::open(
-        &path.with_extension("sharechain"),
+        &path,
         crate::storage::sharechain::MIN_MAP_BYTES,
         [1; 32],
     )
@@ -437,7 +437,7 @@ impl Book {
         seeds: &[SocketAddr],
     ) -> Result<Self> {
         let sharechain = crate::storage::sharechain::SharechainDb::open(
-            &path.with_extension("sharechain"),
+            &path,
             crate::storage::sharechain::MIN_MAP_BYTES,
             pool_id,
         )

@@ -950,6 +950,9 @@ fn shipping_daemon_publishes_jobs_after_restart() {
         } else {
             original_seed = Some(fs::read(&seed).unwrap());
         }
+        assert!(data.join("sharechain").is_dir());
+        assert!(data.join("grin").join("chain_data").is_dir());
+        assert!(data.join("grin").join(".foreign_api_secret").is_file());
         daemon.stop();
     }
 }
@@ -1017,10 +1020,13 @@ fn grin_api_serves_foreign_requests_and_protects_owner_requests() {
     let mut daemon = launch(api);
     check_foreign(&mut daemon, api_address);
     let secret = fs::read_to_string(&secret_path).unwrap();
+    let chain_dir = grin_dir.join("chain_data");
+    assert!(chain_dir.is_dir());
+    assert!(!grin_dir.join(".foreign_api_secret").exists());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for (path, mode) in [(&grin_dir, 0o700), (&secret_path, 0o600)] {
+        for (path, mode) in [(&grin_dir, 0o700), (&chain_dir, 0o700), (&secret_path, 0o600)] {
             assert_eq!(
                 fs::metadata(path).unwrap().permissions().mode() & 0o777,
                 mode
