@@ -53,6 +53,7 @@ fn daemon_only_options_are_rejected_with_every_subcommand() {
         &["--pool-seed", address],
         &["--pool-database-gib", "2"],
         &["--grin-listen", address],
+        &["--grin-api-listen", address],
         &["--pool-file", "pool.json"],
         &["--no-tui"],
     ] {
@@ -76,6 +77,33 @@ fn daemon_only_options_are_rejected_with_every_subcommand() {
             assert!(command().try_get_matches_from(args).is_err());
         }
     }
+}
+
+#[test]
+fn grin_api_listener_reaches_daemon_config_and_requires_a_distinct_nonzero_port() {
+    let parse = |args: &[&str]| config(&command().try_get_matches_from(args).unwrap());
+    assert!(parse(&["g2pool"]).unwrap().grin_api.is_none());
+    let address = "127.0.0.1:3513";
+    let config = parse(&["g2pool", "--grin-api-listen", address]).unwrap();
+    assert_eq!(config.grin_api, Some(address.parse().unwrap()));
+
+    for listener in ["--grin-listen", "--pool-listen", "--stratum-listen"] {
+        let args = [
+            "g2pool",
+            "--grin-api-listen",
+            address,
+            listener,
+            "0.0.0.0:3513",
+        ];
+        assert!(
+            matches!(parse(&args), Err(crate::Error::Invalid(_))),
+            "{listener}"
+        );
+    }
+    assert!(matches!(
+        parse(&["g2pool", "--grin-api-listen", "127.0.0.1:0"]),
+        Err(crate::Error::Invalid(_))
+    ));
 }
 
 #[test]

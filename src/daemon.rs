@@ -30,7 +30,7 @@ use std::io::IsTerminal;
 use std::{
     fs,
     net::{IpAddr, SocketAddr, TcpListener},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -56,6 +56,7 @@ pub struct Config {
     pub pool_listeners: Vec<SocketAddr>,
     pub grin_host: IpAddr,
     pub grin_port: u16,
+    pub grin_api: Option<SocketAddr>,
     pub evaluation: Limits,
     pub storage: StorageLimits,
     pub jobs: stratum::Retention,
@@ -63,11 +64,32 @@ pub struct Config {
 fn default_grin_host() -> IpAddr {
     IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
 }
-pub fn private_api_secret(path: &std::path::Path) -> Result<String> {
+pub fn private_api_secret(path: &Path) -> Result<String> {
     let secret = hex(&rand::random::<[u8; 32]>());
     crate::secure_file::publish_atomic(path, format!("{secret}\n").as_bytes(), true)?;
     Ok(secret)
 }
+
+fn ensure_owner_api_secret(path: &Path) -> Result<String> {
+    let bytes = match crate::secure_file::read_regular(path, 4096, true) {
+        Ok(bytes) => bytes,
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            let secret = hex(&rand::random::<[u8; 32]>());
+            crate::secure_file::publish_atomic(path, format!("{secret}\n").as_bytes(), false)?;
+            return Ok(secret);
+        }
+        Err(error) => return Err(error),
+    };
+    let contents = std::str::from_utf8(&bytes)
+        .map_err(|_| Error::Invalid("Grin Owner API secret must be UTF-8"))?;
+    let line = contents
+        .lines()
+        .next()
+        .filter(|line| !line.trim().is_empty())
+        .ok_or(Error::Invalid("Grin Owner API secret is empty"))?;
+    Ok(line.to_owned())
+}
+
 impl Config {
     pub(crate) fn load(
         base: PathBuf,
@@ -81,13 +103,6 @@ impl Config {
         let data = base.join(if testnet { "testnet" } else { "mainnet" });
         if pool_listeners.is_empty() {
             pool_listeners.push(([0, 0, 0, 0], if testnet { 13417 } else { 3417 }).into());
-        }
-        let pool_port = pool_listeners[0].port();
-        if pool_listeners
-            .iter()
-            .any(|address| address.port() != pool_port)
-        {
-            return Err(Error::Invalid("pool listeners must use the same port"));
         }
         pool_listeners.sort_unstable();
         pool_listeners.dedup();
@@ -104,11 +119,25 @@ impl Config {
             grin_port: grin
                 .map(|a| a.port())
                 .unwrap_or(if testnet { 13418 } else { 3418 }),
+            grin_api: None,
             evaluation: Limits::default(),
             storage: StorageLimits::default(),
             jobs: stratum::Retention::default(),
         };
-        let ports = [config.stratum.port(), pool_port, config.grin_port];
+        config.validate_listeners()?;
+        Ok(config)
+    }
+
+    pub(crate) fn validate_listeners(&self) -> Result<()> {
+        let (first, remaining) = self
+            .pool_listeners
+            .split_first()
+            .ok_or(Error::Invalid("pool listener address is required"))?;
+        let pool_port = first.port();
+        if remaining.iter().any(|address| address.port() != pool_port) {
+            return Err(Error::Invalid("pool listeners must use the same port"));
+        }
+        let ports = [self.stratum.port(), pool_port, self.grin_port];
         if ports.contains(&0) {
             return Err(Error::Invalid("listener port must not be zero"));
         }
@@ -119,7 +148,19 @@ impl Config {
                 ));
             }
         }
-        Ok(config)
+        if let Some(address) = self.grin_api {
+            if address.port() == 0 {
+                return Err(Error::Invalid(
+                    "Grin HTTP API listener port must not be zero",
+                ));
+            }
+            if ports.contains(&address.port()) {
+                return Err(Error::Invalid(
+                    "Grin HTTP API listener port must be distinct from other listener ports",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn bootstrap_peers(&self, pool: &crate::pool::Pool) -> Result<Vec<Seed>> {
@@ -813,12 +854,22 @@ pub fn run(config: Config, interactive: bool) -> Result<()> {
     run_node(&config, reporting, stop, stop_tx, stop_rx)
 }
 
-fn check_grin_p2p_bind(address: SocketAddr) -> Result<()> {
-    // Grin 5.5.2 binds its listener on a detached thread and logs failures
-    // there. Probe the configured address before handing it to Grin.
+fn check_tcp_bind(address: SocketAddr, label: &str) -> Result<()> {
     TcpListener::bind(address).map_err(|error| {
-        Error::NativeUnavailable(format!("Grin P2P listen address {address}: {error}"))
+        Error::NativeUnavailable(format!("{label} listen address {address}: {error}"))
     })?;
+    Ok(())
+}
+
+fn create_private_dir(path: &Path) -> Result<()> {
+    let mut directories = fs::DirBuilder::new();
+    directories.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directories.mode(0o700);
+    }
+    directories.create(path)?;
     Ok(())
 }
 
@@ -829,14 +880,8 @@ fn run_node(
     stop_tx: watch::Sender<bool>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut directories = fs::DirBuilder::new();
-    directories.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directories.mode(0o700);
-    }
-    directories.create(&config.data)?;
+    config.validate_listeners()?;
+    create_private_dir(&config.data)?;
     let process_lock = open_node_lock(&config.data)?;
     fs2::FileExt::try_lock_exclusive(&process_lock)
         .map_err(|_| Error::Capacity("another node owns this data directory"))?;
@@ -863,31 +908,34 @@ fn run_node(
     global::init_global_chain_type(config.network);
     global::set_local_chain_type(config.network);
     global::init_global_nrd_enabled(config.network != ChainTypes::Mainnet);
+    let grin_dir = config.data.join("grin");
+    let owner_secret_path = grin_dir.join(".api_secret");
+    let path = owner_secret_path
+        .to_str()
+        .ok_or(Error::Invalid("Grin Owner API secret path must be UTF-8"))?;
+    create_private_dir(&grin_dir)?;
+    ensure_owner_api_secret(&owner_secret_path)?;
+    let api_address = config
+        .grin_api
+        .unwrap_or_else(|| ([127, 0, 0, 1], 0).into());
+    let foreign_api_secret_path = if config.grin_api.is_none() {
+        let path = config.data.join(".g2pool-node-foreign-api-secret");
+        private_api_secret(&path)?;
+        Some(path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
     let mut native = ServerConfig {
         chain_type: config.network,
-        db_root: config.data.join("grin").to_string_lossy().into_owned(),
-        api_http_addr: "127.0.0.1:0".into(),
-        api_secret_path: Some(
-            config
-                .data
-                .join(".g2pool-node-api-secret")
-                .to_string_lossy()
-                .into_owned(),
-        ),
-        foreign_api_secret_path: Some(
-            config
-                .data
-                .join(".g2pool-node-foreign-api-secret")
-                .to_string_lossy()
-                .into_owned(),
-        ),
+        db_root: grin_dir.to_string_lossy().into_owned(),
+        api_http_addr: api_address.to_string(),
+        api_secret_path: Some(path.to_owned()),
+        foreign_api_secret_path,
         run_tui: Some(false),
         run_test_miner: Some(false),
         stratum_mining_config: None,
         ..Default::default()
     };
-    private_api_secret(&config.data.join(".g2pool-node-api-secret"))?;
-    private_api_secret(&config.data.join(".g2pool-node-foreign-api-secret"))?;
     native.p2p_config.host = config.grin_host;
     native.p2p_config.port = config.grin_port;
     #[cfg(test)]
@@ -904,7 +952,12 @@ fn run_node(
     let services = service_runtime(config.network)?;
     let handle = services.handle().clone();
     reporting.phase("Starting embedded Grin node");
-    check_grin_p2p_bind(SocketAddr::new(config.grin_host, config.grin_port))?;
+    // Grin binds listeners on detached threads and reports failures there.
+    check_tcp_bind(
+        SocketAddr::new(config.grin_host, config.grin_port),
+        "Grin P2P",
+    )?;
+    check_tcp_bind(api_address, "Grin HTTP API")?;
     let grin = Server::start(native, None, None, channel)
         .map_err(|e| Error::NativeUnavailable(format!("native server: {e:?}")))?;
     let chain = grin.chain.clone();
