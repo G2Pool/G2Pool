@@ -58,16 +58,19 @@ State lives under your OS local data directory by default (`~/.local/share/g2poo
 
 ```text
 <data-dir>/
-├── pool.json                   # Optional custom pool config (built-in Alpha if absent)
-└── mainnet/                    # or testnet/
-    ├── node.lock               # Single-process lock
-    ├── g2pool.control          # Local CLI control endpoint file (mode 0600)
-    ├── grin/                   # Embedded Grin chain database
-    ├── pool/                   # G2Pool sharechain database and peer book
-    └── wallet/                 # Embedded Grin wallet seed and database
+├── pool.json                       # Optional custom pool config (built-in Alpha if absent)
+└── mainnet/                        # or testnet/
+    ├── node.lock                   # Single-process lock
+    ├── g2pool.control              # Local CLI control endpoint file (mode 0600)
+    ├── sharechain/                 # G2Pool sharechain database and peer book
+    ├── grin/
+    │   ├── .api_secret             # Embedded Grin Owner API secret (mode 0600)
+    │   ├── .foreign_api_secret     # Embedded Grin Foreign API secret when --grin-api-listen is off
+    │   └── chain_data/             # Embedded Grin chain database
+    └── wallet/                     # Embedded Grin wallet seed and database
 ```
 
-The sharechain database defaults to a 2 GiB budget and prunes expired history automatically. You can raise or lower it on restart with `--pool-database-gib 4`. The embedded Grin chain (`grin/`) uses separate disk space outside that budget.
+The sharechain database defaults to a 2 GiB budget and prunes expired history automatically. You can raise or lower it on restart with `--pool-database-gib 4`. The embedded Grin chain (`grin/chain_data/`) uses separate disk space outside that budget.
 
 ## 3. Connecting miners and ASICs
 
@@ -100,7 +103,7 @@ Set your miner's Stratum `login` to a rig name such as `rig1` or `g1-mini`. Conn
 
 ### Backing up and restoring your wallet
 
-**Only your 24-word recovery phrase holds your funds.** Both `grin/` and `pool/` are completely disposable and can always be resynced from the network.
+**Only your 24-word recovery phrase holds your funds.** Both `grin/` and `sharechain/` are completely disposable and can always be resynced from the network.
 
 Print your 24-word phrase offline and store it safely:
 
@@ -206,5 +209,5 @@ The API accepts `GET` and `HEAD`. `/v1/health` reports sync and peer status. `/v
 
 - **Mining waits after startup:** The embedded Grin node is still catching up (`Pool` tab or `node.native_sync_status`). Stratum begins serving jobs automatically once Grin reaches `"Synchronized"`.
 - **Jobs pause mid-run:** If all Grin P2P peers disconnect while your header chain is ahead of your block chain, Stratum pauses new jobs so your rigs do not mine on a stale head until Grin peers reconnect.
-- **Startup refuses to replace a missing wallet seed:** If `pool/` already belongs to a wallet account but `wallet/` is missing its seed, G2Pool exits instead of silently creating a new wallet. Restore your 24-word phrase with `g2pool wallet restore` or verify `--data-dir`.
+- **Startup refuses to replace a missing wallet seed:** If `sharechain/` already belongs to a wallet account but `wallet/` is missing its seed, G2Pool exits instead of silently creating a new wallet. Restore your 24-word phrase with `g2pool wallet restore` or verify `--data-dir`.
 - **Low disk space or database budget warnings:** Check free disk space or raise `--pool-database-gib` if your node routinely hits its sharechain database cap.

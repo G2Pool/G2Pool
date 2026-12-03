@@ -924,17 +924,19 @@ fn run_node(
     global::set_local_chain_type(config.network);
     global::init_global_nrd_enabled(config.network != ChainTypes::Mainnet);
     let grin_dir = config.data.join("grin");
+    let grin_chain_dir = grin_dir.join("chain_data");
     let owner_secret_path = grin_dir.join(".api_secret");
     let path = owner_secret_path
         .to_str()
         .ok_or(Error::Invalid("Grin Owner API secret path must be UTF-8"))?;
     create_private_dir(&grin_dir)?;
+    create_private_dir(&grin_chain_dir)?;
     ensure_owner_api_secret(&owner_secret_path)?;
     let api_address = config
         .grin_api
         .unwrap_or_else(|| ([127, 0, 0, 1], 0).into());
     let foreign_api_secret_path = if config.grin_api.is_none() {
-        let path = config.data.join(".g2pool-node-foreign-api-secret");
+        let path = grin_dir.join(".foreign_api_secret");
         private_api_secret(&path)?;
         Some(path.to_string_lossy().into_owned())
     } else {
@@ -942,7 +944,7 @@ fn run_node(
     };
     let mut native = ServerConfig {
         chain_type: config.network,
-        db_root: grin_dir.to_string_lossy().into_owned(),
+        db_root: grin_chain_dir.to_string_lossy().into_owned(),
         api_http_addr: api_address.to_string(),
         api_secret_path: Some(path.to_owned()),
         foreign_api_secret_path,
@@ -1001,7 +1003,7 @@ fn run_node(
     let genesis = native::hash_bytes(chain.genesis().hash());
     let profile = Profile::new(genesis, config.network, &pool);
     let mut store = Store::open(
-        &config.data.join("pool"),
+        &config.data.join("sharechain"),
         profile.pool_id,
         config.storage.clone(),
     )?;

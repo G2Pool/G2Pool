@@ -251,12 +251,9 @@ impl Store {
         )
         .map_err(|_| Error::Capacity("storage map size"))?
         .max(sharechain::MIN_MAP_BYTES);
-        let mut index = crate::storage::sharechain::SharechainDb::open(
-            &path.with_extension("sharechain"),
-            map_bytes,
-            pool_id,
-        )
-        .map_err(runtime_error)?;
+        let mut index =
+            crate::storage::sharechain::SharechainDb::open(path, map_bytes, pool_id)
+                .map_err(runtime_error)?;
         index.set_byte_limit(limits.bytes);
         let runtime = index
             .runtime_store(RuntimeLimits {
