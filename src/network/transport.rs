@@ -30,6 +30,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE: Duration = Duration::from_secs(15);
 const IDLE: Duration = Duration::from_secs(90);
+const MAX_LATE_REPLIES: usize = 32;
 const MAGIC: [u8; 4] = *b"G2P1";
 const CONTROL_REQ: u8 = 0;
 const CONTROL_RESP: u8 = 1;
@@ -148,6 +149,42 @@ struct Flight {
     request: Message,
     ceiling: usize,
     reply: oneshot::Sender<Result<Packet>>,
+    reply_started: bool,
+}
+
+struct LateReply {
+    id: u32,
+    bulk: bool,
+    ceiling: usize,
+    until: Instant,
+}
+
+#[derive(Default)]
+struct PendingRequests {
+    active: BTreeMap<u32, Flight>,
+    late: VecDeque<LateReply>,
+}
+
+impl PendingRequests {
+    fn take_late(&mut self, id: u32) -> Option<LateReply> {
+        let index = self.late.iter().position(|reply| reply.id == id)?;
+        self.late.remove(index)
+    }
+
+    fn reply_is_pending(&mut self, id: u32, kind: u8, len: usize) -> Result<bool> {
+        let (bulk, ceiling, pending) = if let Some(flight) = self.active.get_mut(&id) {
+            flight.reply_started = true;
+            (flight.request.is_bulk(), flight.ceiling, true)
+        } else if let Some(reply) = self.take_late(id).filter(|reply| Instant::now() < reply.until) {
+            (reply.bulk, reply.ceiling, false)
+        } else {
+            return Err(Error::Invalid("unmatched pool response"));
+        };
+        if (kind == BULK_RESP) != bulk || len > ceiling {
+            return Err(Error::Invalid("pool response lane or length"));
+        }
+        Ok(pending)
+    }
 }
 
 struct Connection {
@@ -157,7 +194,7 @@ struct Connection {
     control: mpsc::Sender<Frame>,
     bulk: mpsc::Sender<Frame>,
     serving: Arc<Semaphore>,
-    pending: Mutex<BTreeMap<u32, Flight>>,
+    pending: Mutex<PendingRequests>,
     next_request: AtomicU32,
     closed: AtomicBool,
     close: Notify,
@@ -168,7 +205,19 @@ struct Connection {
 struct Pending<'a>(&'a Connection, u32);
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        guard(&self.0.pending).remove(&self.1);
+        let mut pending = guard(&self.0.pending);
+        if let Some(flight) = pending.active.remove(&self.1).filter(|flight| !flight.reply_started) {
+            if pending.late.len() == MAX_LATE_REPLIES {
+                pending.late.pop_front();
+            }
+            pending.late.push_back(LateReply {
+                id: self.1,
+                bulk: flight.request.is_bulk(),
+                ceiling: flight.ceiling,
+                // A preceding bulk frame can delay this reply.
+                until: Instant::now() + MAX_BULK_TIMEOUT,
+            });
+        }
     }
 }
 
@@ -186,13 +235,17 @@ impl Connection {
             if self.closed.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
-            if pending.contains_key(&id)
-                || pending.values().filter(|f| f.request.is_bulk() == bulk).count()
+            if pending.active.contains_key(&id)
+                || pending.active.values().filter(|f| f.request.is_bulk() == bulk).count()
                     >= if bulk { 2 } else { 16 }
             {
                 return Err(Error::Capacity("peer requests"));
             }
-            pending.insert(id, Flight { request: message.clone(), ceiling, reply });
+            pending.take_late(id);
+            pending.active.insert(
+                id,
+                Flight { request: message.clone(), ceiling, reply, reply_started: false },
+            );
         }
         let _pending = Pending(self, id);
         let duration = if bulk { bulk_timeout(ceiling) } else { CONTROL_TIMEOUT };
@@ -209,7 +262,7 @@ impl Connection {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        guard(&self.pending).clear();
+        *guard(&self.pending) = PendingRequests::default();
         self.notice.notify_waiters();
         self.close.notify_one();
     }
@@ -284,7 +337,7 @@ impl Handle {
                 connections.get(&id).filter(|peer| peer.address == normalize(address))
             {
                 let pending = guard(&peer.pending);
-                if pending.values().any(|flight| flight.request.is_bulk()) {
+                if pending.active.values().any(|flight| flight.request.is_bulk()) {
                     return false;
                 }
                 peer.closed.store(true, Ordering::Release);
@@ -743,25 +796,31 @@ impl Handle {
                 CONTROL_REQ | CONTROL_RESP | BULK_REQ if len > 0 && len <= CONTROL => {}
                 _ => return Err(Error::Invalid("pool frame header")),
             }
-            if matches!(kind, BULK_RESP | CONTROL_RESP)
-                && guard(&peer.pending).get(&id).is_some_and(|flight| {
-                    (kind == BULK_RESP) != flight.request.is_bulk() || len > flight.ceiling
-                })
-            {
-                return Err(Error::Invalid("pool response lane or length"));
+            let response = matches!(kind, BULK_RESP | CONTROL_RESP);
+            let deadline = if kind == BULK_RESP { bulk_timeout(len) } else { CONTROL_TIMEOUT };
+            if response && !guard(&peer.pending).reply_is_pending(id, kind, len)? {
+                let mut body = (&mut read).take(len as u64);
+                let discarded = timeout(deadline, tokio::io::copy(&mut body, &mut tokio::io::sink()))
+                    .await
+                    .map_err(|_| Error::PoolRpcTimeout)??;
+                if discarded != len as u64 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                }
+                continue;
             }
             let mut payload = vec![0; len];
-            timeout(
-                if kind == BULK_RESP { bulk_timeout(len) } else { CONTROL_TIMEOUT },
-                read.read_exact(&mut payload),
-            )
-            .await
-            .map_err(|_| Error::PoolRpcTimeout)??;
+            timeout(deadline, read.read_exact(&mut payload))
+                .await
+                .map_err(|_| Error::PoolRpcTimeout)??;
+            if response && !guard(&peer.pending).active.contains_key(&id) {
+                // The request ended while its reply body was being read.
+                continue;
+            }
             let message =
                 Message::decode(&payload).map_err(|_| Error::Invalid("pool message decode"))?;
             match kind {
                 BULK_RESP | CONTROL_RESP => {
-                    if let Some(flight) = guard(&peer.pending).remove(&id) {
+                    if let Some(flight) = guard(&peer.pending).active.remove(&id) {
                         if !flight.request.accepts_tag(payload[0])
                             || message.validate_reply(&flight.request).is_err()
                         {

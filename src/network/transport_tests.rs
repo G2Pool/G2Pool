@@ -160,15 +160,12 @@ async fn handshake_timeout_after_malformed_greetings_triggers_ip_ban() {
 async fn oversized_or_malformed_frames_close_and_count_toward_ip_ban() {
     let server = TestServer::new(local_ip());
     for (kind, len, bytes, count) in [
-        (BULK_RESP, u32::MAX, &[][..], 1),
+        (BULK_RESP, u32::MAX as usize, &[][..], 1),
         (CONTROL_REQ, 1, &[0xff][..], 2),
         (0xff, 0, &[][..], 0),
     ] {
         let mut socket = raw_client(&server).await;
-        let mut header = [0; 9];
-        header[..4].copy_from_slice(&len.to_be_bytes());
-        header[8] = kind;
-        socket.write_all(&header).await.unwrap();
+        write_header(&mut socket, kind, 0, len).await;
         socket.write_all(bytes).await.unwrap();
         // Only the oversized header was sent, so waiting for the body fails this test.
         closed(&mut socket).await;
@@ -178,6 +175,29 @@ async fn oversized_or_malformed_frames_close_and_count_toward_ip_ban() {
         server.bans().contains(server.address.ip()),
         !server.address.ip().is_loopback()
     );
+}
+
+async fn write_header(socket: &mut TcpStream, kind: u8, id: u32, len: usize) {
+    let mut header = [0; 9];
+    header[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    header[4..8].copy_from_slice(&id.to_be_bytes());
+    header[8] = kind;
+    socket.write_all(&header).await.unwrap();
+}
+
+#[tokio::test]
+async fn unmatched_responses_are_rejected_from_the_header() {
+    let server = TestServer::loopback();
+    for (kind, len, violations) in [(BULK_RESP, wire::FRAME, 1), (CONTROL_RESP, 1, 2)] {
+        let mut socket = raw_client(&server).await;
+        let (request_kind, id, _) = read_frame(&mut socket).await;
+        assert_eq!(request_kind, CONTROL_REQ);
+
+        // Withhold the body while a request for a different ID is pending.
+        write_header(&mut socket, kind, id + 1, len).await;
+        closed(&mut socket).await;
+        assert_eq!(server.bans().pending_violations(server.address.ip()), violations);
+    }
 }
 
 #[tokio::test]
@@ -289,7 +309,7 @@ async fn read_frame(read: &mut (impl tokio::io::AsyncRead + Unpin)) -> (u8, u32,
 }
 
 #[tokio::test]
-async fn caller_timeout_and_abandonment_remove_pending_requests() {
+async fn late_replies_after_timeout_or_abandonment_keep_connection_open() {
     let server = TestServer::loopback();
     let mut socket = raw_client(&server).await;
     let id = *guard(&server.handle.inbound).values().next().unwrap();
@@ -305,7 +325,7 @@ async fn caller_timeout_and_abandonment_remove_pending_requests() {
     .await
     .unwrap();
     timeout(Duration::from_secs(3), async {
-        while !guard(&peer.pending).is_empty() {
+        while !guard(&peer.pending).active.is_empty() {
             sleep(Duration::from_millis(1)).await;
         }
     })
@@ -316,22 +336,56 @@ async fn caller_timeout_and_abandonment_remove_pending_requests() {
         let peer = peer.clone();
         async move { peer.request(Message::Heads).await }
     });
-    assert_eq!(read_frame(&mut socket).await.2, vec![0]);
-    assert_eq!(guard(&peer.pending).len(), 1);
+    let (kind, abandoned_id, body) = read_frame(&mut socket).await;
+    assert_eq!((kind, body), (CONTROL_REQ, vec![0]));
+    assert_eq!(guard(&peer.pending).active.len(), 1);
+    write_header(&mut socket, CONTROL_RESP, abandoned_id, 1).await;
+    timeout(Duration::from_secs(3), async {
+        while !guard(&peer.pending).active[&abandoned_id].reply_started {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
-    assert!(guard(&peer.pending).is_empty());
+    assert!(guard(&peer.pending).active.is_empty());
+    socket.write_all(&[0xff]).await.unwrap();
 
-    tokio::time::pause();
+    let message = Message::GetLineage([0; 32]);
+    let ceiling = message.response_ceiling().unwrap();
     let request = tokio::spawn({
         let peer = peer.clone();
-        async move { peer.request(Message::Heads).await }
+        async move { peer.request(message).await }
     });
-    tokio::task::yield_now().await;
-    assert_eq!(guard(&peer.pending).len(), 1);
-    tokio::time::advance(CONTROL_TIMEOUT).await;
+    let (kind, expired_id, _) = read_frame(&mut socket).await;
+    assert_eq!(kind, BULK_REQ);
+    assert_eq!(guard(&peer.pending).active.len(), 1);
+    tokio::time::pause();
+    tokio::time::advance(bulk_timeout(ceiling)).await;
     assert!(matches!(request.await.unwrap(), Err(Error::PoolRpcTimeout)));
-    assert!(guard(&peer.pending).is_empty());
+    tokio::time::resume();
+    assert!(guard(&peer.pending).active.is_empty());
+
+    // A body that would fail decoding must be drained, including across buffer boundaries.
+    let len = CONTROL + 1;
+    assert!(len <= ceiling);
+    write_header(&mut socket, BULK_RESP, expired_id, len).await;
+    socket.write_all(&[0xff; CONTROL + 1]).await.unwrap();
+
+    let request = tokio::spawn(async move { peer.request(Message::Heads).await });
+    let (kind, live_id, body) = read_frame(&mut socket).await;
+    assert_eq!((kind, body), (CONTROL_REQ, vec![0]));
+    write_frame(&mut socket, &Frame::new(CONTROL_RESP, live_id, Message::Tips(vec![])))
+        .await
+        .unwrap();
+    let reply = request.await.unwrap().unwrap();
+    assert!(matches!(reply.message(), Message::Tips(tips) if tips.is_empty()));
+    assert_eq!(server.bans().pending_violations(server.address.ip()), 0);
+
+    write_header(&mut socket, BULK_RESP, expired_id, len).await;
+    closed(&mut socket).await;
+    assert_eq!(server.bans().pending_violations(server.address.ip()), 1);
 }
 
 #[tokio::test]
