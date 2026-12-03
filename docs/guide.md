@@ -162,6 +162,17 @@ To add extra bootstrap peers (`IP:port` or `hostname:port`), pass repeatable `--
 g2pool --pool-seed seed1.example.org:3417
 ```
 
+### Connecting an external Grin wallet
+
+Enable the embedded Grin Foreign HTTP API with `--grin-api-listen` to use it as the node for `grin-wallet` or another Grin Foreign API client. For a wallet on the same machine, run these commands in separate terminals.
+
+```sh
+g2pool --grin-api-listen 127.0.0.1:3413
+grin-wallet -r http://127.0.0.1:3413 info
+```
+
+The configured port must be nonzero and distinct from the Stratum, G2Pool P2P, and Grin P2P ports. With `--grin-api-listen` enabled, `/v2/foreign` accepts requests without a secret. `/v2/owner` requires HTTP Basic Auth with the username `grin` and the persistent secret in `<data-dir>/<network>/grin/.api_secret` as the password. G2Pool creates the file with private permissions on first startup. To rotate the secret, edit or delete the file before restarting G2Pool. Omit the flag to keep the embedded API on an automatically assigned loopback port with both endpoints secret-protected.
+
 ### Private or custom pools
 
 By default, every node joins G2Pool's built-in Alpha pool. To run a private pool among your own rigs or test on testnet with friends, create a shared `pool.json` with a random 32-byte key (64 hex characters):

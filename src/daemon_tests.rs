@@ -2,6 +2,36 @@ use super::*;
 use crate::wallet::payments::tests::Offline;
 
 #[test]
+fn ensure_owner_api_secret_preserves_valid_files_and_rejects_invalid_files() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join(".api_secret");
+    ensure_owner_api_secret(&path).unwrap();
+    fs::write(&path, b" custom\tsecret \r\nignored\n").unwrap();
+    assert_eq!(ensure_owner_api_secret(&path).unwrap(), " custom\tsecret ");
+
+    for invalid in [b"".as_slice(), b"   \n", b"\xff\n"] {
+        fs::write(&path, invalid).unwrap();
+        assert!(matches!(
+            ensure_owner_api_secret(&path),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), invalid);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&path, b"custom secret\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            ensure_owner_api_secret(&path),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"custom secret\n");
+    }
+}
+
+#[test]
 fn mempool_failure_builds_an_empty_template_only_while_the_view_is_current() {
     use crate::node::tests::{native_block, setup};
 
@@ -48,11 +78,11 @@ fn grin_p2p_startup_rejects_an_occupied_listen_address() {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = listener.local_addr().unwrap();
     assert!(matches!(
-        check_grin_p2p_bind(address),
+        check_tcp_bind(address, "Grin P2P"),
         Err(Error::NativeUnavailable(message)) if message.contains(&address.to_string())
     ));
     drop(listener);
-    check_grin_p2p_bind(address).unwrap();
+    check_tcp_bind(address, "Grin P2P").unwrap();
 }
 
 #[test]
@@ -678,6 +708,7 @@ impl ShippingDaemon {
         data: &std::path::Path,
         host: std::net::Ipv4Addr,
         pool_seeds: &[Seed],
+        grin_api: Option<TcpListener>,
     ) -> Self {
         use std::process::{Command, Stdio};
 
@@ -685,6 +716,7 @@ impl ShippingDaemon {
         let addresses = sockets
             .each_ref()
             .map(|socket| socket.local_addr().unwrap());
+        let api_address = grin_api.as_ref().map(|socket| socket.local_addr().unwrap());
         let [stratum, ..] = addresses;
         let log_path = data.with_extension("log");
         let log = fs::OpenOptions::new()
@@ -699,13 +731,13 @@ impl ShippingDaemon {
             .env(SHIPPING_DATA, data)
             .env(
                 SHIPPING_LISTENERS,
-                serde_json::to_string(&addresses).unwrap(),
+                serde_json::to_string(&(addresses, api_address)).unwrap(),
             )
             .env(SHIPPING_SEEDS, serde_json::to_string(pool_seeds).unwrap())
             .stdin(Stdio::piped())
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log));
-        drop(sockets);
+        drop((sockets, grin_api));
         let child = command.spawn().unwrap();
         Self {
             child,
@@ -772,15 +804,19 @@ impl ShippingDaemon {
         use std::io::Write;
 
         self.child.stdin.take().unwrap().write_all(b"stop").unwrap();
+        let status = self.wait_for_exit();
+        assert!(
+            status.success(),
+            "daemon shutdown: {status}\n{}",
+            self.log()
+        );
+    }
+
+    fn wait_for_exit(&mut self) -> std::process::ExitStatus {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(
-                    status.success(),
-                    "daemon shutdown: {status}\n{}",
-                    self.log()
-                );
-                break;
+                return status;
             }
             assert!(
                 Instant::now() < deadline,
@@ -807,7 +843,7 @@ fn shipping_daemon_publishes_jobs_after_restart() {
     if let Some(data) = std::env::var_os(SHIPPING_DATA) {
         use std::io::Read;
 
-        let [stratum, peer, grin]: [SocketAddr; 3] =
+        let ([stratum, peer, grin], grin_api): ([SocketAddr; 3], Option<SocketAddr>) =
             serde_json::from_str(&std::env::var(SHIPPING_LISTENERS).unwrap()).unwrap();
         let config = Config {
             data: data.into(),
@@ -819,6 +855,7 @@ fn shipping_daemon_publishes_jobs_after_restart() {
             pool_listeners: vec![peer],
             grin_host: grin.ip(),
             grin_port: grin.port(),
+            grin_api,
             evaluation: Limits::default(),
             storage: StorageLimits::default(),
             jobs: stratum::Retention::default(),
@@ -840,7 +877,7 @@ fn shipping_daemon_publishes_jobs_after_restart() {
     let seed = crate::wallet::seed_path(&data);
     let mut original_seed = None;
     for _ in 0..2 {
-        let mut daemon = ShippingDaemon::launch(&data, std::net::Ipv4Addr::LOCALHOST, &[]);
+        let mut daemon = ShippingDaemon::launch(&data, std::net::Ipv4Addr::LOCALHOST, &[], None);
         let job = daemon.wait_for("no automatic Stratum job", ShippingDaemon::job);
         assert_eq!(job["height"], 1, "{job}");
         assert_eq!(job["job_id"], 0, "{job}");
@@ -882,4 +919,103 @@ fn shipping_daemon_publishes_jobs_after_restart() {
         }
         daemon.stop();
     }
+}
+
+#[test]
+fn grin_api_serves_foreign_requests_and_protects_owner_requests() {
+    use std::{
+        io::{Read, Write},
+        net::{Ipv4Addr, TcpStream},
+    };
+
+    let base = tempfile::tempdir().unwrap();
+    let data = base.path().join("mainnet");
+    let grin_dir = data.join("grin");
+    let secret_path = grin_dir.join(".api_secret");
+    let reserve_api = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let launch = |api| ShippingDaemon::launch(&data, Ipv4Addr::LOCALHOST, &[], Some(api));
+
+    let api = reserve_api();
+    let api_address = api.local_addr().unwrap();
+    let mut blocked = launch(api.try_clone().unwrap());
+    assert!(!blocked.wait_for_exit().success(), "{}", blocked.log());
+    let log = blocked.log();
+    assert!(
+        log.contains(&format!("Grin HTTP API listen address {api_address}")),
+        "{log}"
+    );
+    drop(blocked);
+
+    let post = |api_address, path, method, authorization: Option<&str>| {
+        let request = format!(r#"{{"jsonrpc":"2.0","method":"{method}","params":[],"id":1}}"#);
+        let authorization = authorization
+            .map(|value| format!("Authorization: Basic {value}\r\n"))
+            .unwrap_or_default();
+        let timeout = Duration::from_secs(2);
+        let mut stream = TcpStream::connect_timeout(&api_address, timeout).ok()?;
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        stream.set_write_timeout(Some(timeout)).unwrap();
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: {api_address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{authorization}\r\n{request}",
+            request.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        let status = headers
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        Some((status, body.to_owned()))
+    };
+    let check_foreign = |daemon: &mut ShippingDaemon, address| {
+        let (status, body) = daemon.wait_for("Grin HTTP API did not start", |_| {
+            post(address, "/v2/foreign", "get_tip", None)
+        });
+        assert_eq!(status, 200, "{body}");
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["id"], 1);
+        assert_eq!(response["result"]["Ok"]["height"], 0);
+    };
+    let mut daemon = launch(api);
+    check_foreign(&mut daemon, api_address);
+    let secret = fs::read_to_string(&secret_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (path, mode) in [(&grin_dir, 0o700), (&secret_path, 0o600)] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
+    }
+    assert_eq!(
+        post(api_address, "/v2/owner", "get_status", None)
+            .unwrap()
+            .0,
+        401
+    );
+
+    let auth = grin_util::to_base64(&format!("grin:{}", secret.strip_suffix('\n').unwrap()));
+    let check_owner = |address| {
+        let (status, body) = post(address, "/v2/owner", "get_status", Some(&auth)).unwrap();
+        assert_eq!(status, 200, "{body}");
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["result"]["Ok"]["tip"]["height"], 0);
+    };
+    check_owner(api_address);
+    daemon.stop();
+
+    let api = reserve_api();
+    let api_address = api.local_addr().unwrap();
+    let mut daemon = launch(api);
+    check_foreign(&mut daemon, api_address);
+    assert_eq!(fs::read_to_string(&secret_path).unwrap(), secret);
+    check_owner(api_address);
+    daemon.stop();
 }
