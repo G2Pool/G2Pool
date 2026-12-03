@@ -12,6 +12,7 @@ use grin_wallet_libwallet::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
     sync::{
@@ -371,8 +372,47 @@ impl<C: NodeClient + 'static> Payments<C> {
         let canonical = backend
             .w2n_client()
             .get_outputs_from_node(recorded.iter().map(|(commitment, _)| *commitment).collect())?;
+        let affected: HashSet<_> = recorded
+            .iter()
+            .filter(|(commitment, output)| {
+                output.status == OutputStatus::Spent && canonical.contains_key(commitment)
+            })
+            .filter_map(|(_, output)| {
+                output
+                    .tx_log_entry
+                    .map(|id| (output.root_key_id.clone(), id))
+            })
+            .collect();
+        let mut pending = HashSet::new();
+        let mut reverted = HashMap::new();
+        if !affected.is_empty() {
+            let mut client = backend.w2n_client().clone();
+            for entry in backend.tx_log_iter()? {
+                let mut entry = entry?;
+                let key = (entry.parent_key_id.clone(), entry.id);
+                if !affected.contains(&key) {
+                    continue;
+                }
+                match entry.tx_type {
+                    TxLogEntryType::TxSent if entry.confirmed => {
+                        let excess = entry
+                            .kernel_excess
+                            .context("confirmed withdrawal has no kernel excess")?;
+                        if client.get_kernel(&excess, None, None)?.is_some() {
+                            continue;
+                        }
+                        // The SDK reserves TxReverted for incoming transactions.
+                        entry.confirmed = false;
+                        entry.confirmation_ts = None;
+                        reverted.insert(key.clone(), entry);
+                    }
+                    TxLogEntryType::TxSent | TxLogEntryType::TxReverted if !entry.confirmed => {}
+                    _ => continue,
+                }
+                pending.insert(key);
+            }
+        }
         let mut updates = Vec::new();
-        let mut pending = None;
         for (commitment, mut output) in recorded {
             let old_index = output.mmr_index;
             if let Some((_, height, position)) = canonical.get(&commitment) {
@@ -385,32 +425,9 @@ impl<C: NodeClient + 'static> Payments<C> {
                     continue;
                 }
                 if output.status == OutputStatus::Spent {
-                    // A fork may have hidden this input while its withdrawal was pending.
-                    if pending.is_none() {
-                        pending = Some(
-                            backend
-                                .tx_log_iter()?
-                                .filter_map(|entry| match entry {
-                                    Ok(entry)
-                                        if !entry.confirmed
-                                            && matches!(
-                                                entry.tx_type,
-                                                TxLogEntryType::TxSent | TxLogEntryType::TxReverted
-                                            ) =>
-                                    {
-                                        Some(Ok((entry.parent_key_id, entry.id)))
-                                    }
-                                    Ok(_) => None,
-                                    Err(error) => Some(Err(error)),
-                                })
-                                .collect::<Result<std::collections::HashSet<_>, _>>()?,
-                        );
-                    }
-                    let locked = output.tx_log_entry.is_some_and(|id| {
-                        pending
-                            .as_ref()
-                            .is_some_and(|txs| txs.contains(&(output.root_key_id.clone(), id)))
-                    });
+                    let locked = output
+                        .tx_log_entry
+                        .is_some_and(|id| pending.contains(&(output.root_key_id.clone(), id)));
                     output.status = if locked {
                         OutputStatus::Locked
                     } else {
@@ -429,11 +446,54 @@ impl<C: NodeClient + 'static> Payments<C> {
             }
             updates.push((old_index, output));
         }
+        if !reverted.is_empty() {
+            let mut spent = Vec::new();
+            for mut output in backend.iter()?.filter(|output| {
+                !output.is_coinbase
+                    && output
+                        .tx_log_entry
+                        .is_some_and(|id| reverted.contains_key(&(output.root_key_id.clone(), id)))
+            }) {
+                match output.status {
+                    OutputStatus::Unspent => {
+                        // Let the SDK reconfirm the send when its change reappears.
+                        output.mark_reverted();
+                        updates.push((output.mmr_index, output));
+                    }
+                    OutputStatus::Spent => {
+                        let commitment = keychain.commit(
+                            output.value,
+                            &output.key_id,
+                            SwitchCommitmentType::Regular,
+                        )?;
+                        spent.push((commitment, output));
+                    }
+                    _ => {}
+                }
+            }
+            if !spent.is_empty() {
+                let restored = backend.w2n_client().get_outputs_from_node(
+                    spent.iter().map(|(commitment, _)| *commitment).collect(),
+                )?;
+                for (commitment, mut output) in spent {
+                    if let Some((_, height, position)) = restored.get(&commitment) {
+                        let old_index = output.mmr_index;
+                        output.status = OutputStatus::Locked;
+                        output.height = *height;
+                        output.mmr_index = Some(*position);
+                        updates.push((old_index, output));
+                    }
+                }
+            }
+        }
         if &backend.w2n_client().get_chain_tip()? != tip {
             bail!("Grin head changed during coinbase reconciliation");
         }
         if !updates.is_empty() {
             let mut batch = backend.batch(self.mask.as_ref())?;
+            for ((parent, _), entry) in reverted {
+                batch.save_tx_log_entry(entry, &parent)?;
+            }
             for (old_index, output) in updates {
                 // The SDK keys outputs by both derivation path and one-based PMMR index.
                 if old_index != output.mmr_index {
@@ -474,7 +534,7 @@ impl<C: NodeClient + 'static> Payments<C> {
                 continue;
             }
             let id = entry.id;
-            let result = self.signed_for_rebroadcast(entry).and_then(|signed| {
+            let result = self.recover_signed_transaction(entry).and_then(|signed| {
                 if let Some(slate) = signed {
                     self.owner
                         .post_tx(self.mask.as_ref(), &slate, false)
@@ -505,26 +565,24 @@ impl<C: NodeClient + 'static> Payments<C> {
         let Some((intent, original)) = self.load_intent()? else {
             return Ok(());
         };
-        if intent.stage != Phase::ReadyToPost {
+        if !matches!(intent.stage, Phase::Finalizing | Phase::ReadyToPost) {
             return Ok(());
         }
         let (_, entries) =
             self.owner
                 .retrieve_txs(self.mask.as_ref(), false, None, Some(original.id), None)?;
-        if entries.iter().any(|entry| {
-            entry.confirmed && entry.tx_type == grin_wallet_libwallet::TxLogEntryType::TxSent
-        }) {
+        if let Some(entry) = entries
+            .into_iter()
+            .find(|entry| entry.confirmed && entry.tx_type == TxLogEntryType::TxSent)
+        {
             let slate = self
-                .stored_transaction(&intent.id)?
-                .context("confirmed SDK transaction is missing")?;
-            if !is_signed(&slate) {
-                bail!("invalid confirmed payment");
-            }
+                .recover_signed_transaction(entry)?
+                .context("confirmed SDK transaction is missing or unsigned")?;
             self.reconcile_posted_intent(&slate)?;
         }
         Ok(())
     }
-    fn signed_for_rebroadcast(
+    fn recover_signed_transaction(
         &self,
         mut entry: grin_wallet_libwallet::TxLogEntry,
     ) -> Result<Option<grin_wallet_libwallet::Slate>> {
@@ -538,6 +596,10 @@ impl<C: NodeClient + 'static> Payments<C> {
             return Ok(None);
         };
         if is_signed(&slate) {
+            // Report unreadable intents during cleanup while still rebroadcasting saved sends.
+            if let Ok(Some((intent, original))) = self.load_intent() {
+                self.prepare_signed_intent(intent, original, &slate)?;
+            }
             let excess = slate.tx_or_err()?.kernels()[0].excess;
             if entry.kernel_excess != Some(excess)
                 || entry.tx_slate_state != Some(SlateState::Standard3)
@@ -555,6 +617,56 @@ impl<C: NodeClient + 'static> Payments<C> {
             return Ok(Some(slate));
         }
         Ok(None)
+    }
+    fn prepare_signed_intent(
+        &self,
+        mut intent: Intent,
+        original: grin_wallet_libwallet::Slate,
+        slate: &grin_wallet_libwallet::Slate,
+    ) -> Result<()> {
+        use grin_core::core::KernelFeatures;
+
+        if intent.id != slate.id.to_string()
+            || !matches!(intent.stage, Phase::Finalizing | Phase::ReadyToPost)
+        {
+            return Ok(());
+        }
+        let tx = slate.tx_or_err()?;
+        let hash = tx.hash().to_hex();
+        if intent.stage == Phase::Finalizing {
+            let packed = intent
+                .response
+                .as_deref()
+                .context("missing saved payment response")?;
+            let mut response = self.decode_response(packed, &intent, &original)?;
+            Self::check_response(&response, &original)?;
+            let recipient = &response.tx_or_err()?.outputs()[0];
+            if !tx.outputs().contains(recipient) {
+                bail!("stored finalized transaction does not match payment intent");
+            }
+            // The SDK assigns the requested slate ID to the file it reads. Verify
+            // the stored kernel against the combined sender and recipient keys.
+            response.participant_data.extend(original.participant_data);
+            let expected = response.calc_excess(&grin_util::static_secp_instance().lock())?;
+            let kernel = &tx.kernels()[0];
+            if kernel.excess != expected
+                || kernel.features
+                    != (KernelFeatures::Plain {
+                        fee: original.fee_fields,
+                    })
+            {
+                bail!("stored finalized transaction does not match payment intent");
+            }
+            intent.finalized.get_or_insert_with(|| hash.clone());
+        }
+        if intent.finalized.as_ref() != Some(&hash) {
+            bail!("stored finalized transaction does not match payment intent");
+        }
+        if intent.stage == Phase::Finalizing {
+            intent.stage = Phase::ReadyToPost;
+            self.save(&intent)?;
+        }
+        Ok(())
     }
     fn reconcile_posted_intent(&self, slate: &grin_wallet_libwallet::Slate) -> Result<()> {
         let Some((intent, _)) = self.load_intent()? else {
@@ -1076,6 +1188,36 @@ impl<C: NodeClient + 'static> Payments<C> {
 
         Ok(())
     }
+    fn decode_response(
+        &self,
+        packed: &str,
+        intent: &Intent,
+        original: &grin_wallet_libwallet::Slate,
+    ) -> Result<grin_wallet_libwallet::Slate> {
+        if self
+            .owner
+            .decode_slatepack_message(self.mask.as_ref(), packed.to_owned(), vec![])?
+            .mode
+            != 0
+        {
+            bail!("only plaintext manual Slatepacks are supported");
+        }
+        let slate = self.owner.slate_from_slatepack_message(
+            self.mask.as_ref(),
+            packed.to_owned(),
+            vec![],
+        )?;
+        if slate.id != original.id
+            || slate.state != SlateState::Standard2
+            || (slate.amount != 0 && slate.amount != intent.amount)
+            || (slate.fee_fields.fee() != 0 && slate.fee_fields != original.fee_fields)
+            || slate.num_participants != original.num_participants
+            || slate.ttl_cutoff_height != original.ttl_cutoff_height
+        {
+            bail!("response does not match pending payment");
+        }
+        Ok(slate)
+    }
     pub fn finalize(
         &self,
         response: &str,
@@ -1133,28 +1275,7 @@ impl<C: NodeClient + 'static> Payments<C> {
             } else {
                 response.to_owned()
             };
-            if self
-                .owner
-                .decode_slatepack_message(self.mask.as_ref(), packed.clone(), vec![])?
-                .mode
-                != 0
-            {
-                bail!("only plaintext manual Slatepacks are supported");
-            }
-            let slate = self.owner.slate_from_slatepack_message(
-                self.mask.as_ref(),
-                packed.clone(),
-                vec![],
-            )?;
-            if slate.id.to_string() != i.id
-                || slate.state != SlateState::Standard2
-                || (slate.amount != 0 && slate.amount != i.amount)
-                || (slate.fee_fields.fee() != 0 && slate.fee_fields != original.fee_fields)
-                || slate.num_participants != original.num_participants
-                || slate.ttl_cutoff_height != original.ttl_cutoff_height
-            {
-                bail!("response does not match pending payment");
-            }
+            let slate = self.decode_response(&packed, &i, &original)?;
             if i.stage == Phase::Locking {
                 let (_, txs) = self.owner.retrieve_txs(
                     self.mask.as_ref(),
