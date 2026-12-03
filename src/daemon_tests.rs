@@ -86,6 +86,38 @@ fn grin_p2p_startup_rejects_an_occupied_listen_address() {
 }
 
 #[test]
+fn occupied_pool_api_address_fails_startup_and_releases_node_lock() {
+    let base = tempfile::tempdir().unwrap();
+    let sockets = std::array::from_fn::<_, 4, _>(|_| {
+        TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap()
+    });
+    let [stratum, peer, grin, api] = sockets
+        .each_ref()
+        .map(|socket| socket.local_addr().unwrap());
+    let mut config = Config::load(
+        base.path().to_owned(),
+        ChainTypes::AutomatedTesting,
+        None,
+        Some(stratum),
+        vec![peer],
+        Some(grin),
+    )
+    .unwrap();
+    config.pool_api = Some(api);
+    let reporting = Arc::new(crate::status::reporting::Reporting::new(false).unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let result = run_node(&config, reporting, stop, stop_tx, stop_rx);
+    assert!(
+        matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::AddrInUse)
+    );
+    assert!(!config.data.join("grin").exists());
+    assert!(config.data.join("node.lock").is_file());
+    let lock = open_node_lock(&config.data).unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+}
+
+#[test]
 fn initial_catalogue_rewards_can_finish_during_native_sync() {
     use crate::node::tests::{prepare_template, setup};
 
@@ -856,6 +888,7 @@ fn shipping_daemon_publishes_jobs_after_restart() {
             grin_host: grin.ip(),
             grin_port: grin.port(),
             grin_api,
+            pool_api: None,
             evaluation: Limits::default(),
             storage: StorageLimits::default(),
             jobs: stratum::Retention::default(),

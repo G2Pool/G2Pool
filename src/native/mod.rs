@@ -1340,6 +1340,21 @@ pub struct Work {
     pub(crate) native_target: u64,
 }
 
+impl Core {
+    pub(crate) fn job_and_header(&self) -> Result<(Job, BlockHeader)> {
+        Ok((decode(&self.job.0)?, parse(&self.header.0)?))
+    }
+}
+
+pub(crate) fn check_work_proof_shape(header: &BlockHeader, profile: &Profile) -> Result<()> {
+    if header.pow.edge_bits() != profile.edge_bits
+        || header.pow.proof.proof_size() != usize::from(profile.proof_size)
+    {
+        return Err(Error::CandidateRejected("proof profile"));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(crate) struct VerifiedCores {
     head: Anchor,
@@ -1562,19 +1577,14 @@ impl Work {
     }
 
     fn verify_core(core: Core, work_id: Id, view: &View<'_>) -> Result<Self> {
-        let job: Job = decode(&core.job.0).map_err(candidate_data_error)?;
-        let header: BlockHeader = parse(&core.header.0).map_err(candidate_data_error)?;
+        let (job, header) = core.job_and_header().map_err(candidate_data_error)?;
         if job.pool_id != view.profile.pool_id {
             return Err(Error::CandidateRejected("pool identity mismatch"));
         }
         if job.timestamp < 0 {
             return Err(Error::CandidateRejected("timestamp"));
         }
-        if header.pow.edge_bits() != view.profile.edge_bits
-            || header.pow.proof.proof_size() != view.profile.proof_size as usize
-        {
-            return Err(Error::CandidateRejected("proof profile"));
-        }
+        check_work_proof_shape(&header, &view.profile)?;
         if job.difficulty < consensus::graph_weight(header.height, view.profile.edge_bits) {
             return Err(Error::CandidateRejected("assigned graph weight"));
         }

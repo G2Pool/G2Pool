@@ -3,6 +3,7 @@
 mod secure_file;
 mod tui;
 
+pub mod api;
 pub mod cli;
 pub mod codec;
 pub mod consensus;
