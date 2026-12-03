@@ -22,6 +22,7 @@ pub(crate) fn command() -> Command {
         .arg(Arg::new("pool-database-gib").long("pool-database-gib").value_name("GIB").value_parser(clap::value_parser!(u32).range(1..)).help("G2Pool database budget in GiB (default: 2)"))
         .arg(Arg::new("grin-listen").long("grin-listen").value_name("IP:PORT").value_parser(clap::value_parser!(SocketAddr)).help("Bind address for embedded Grin P2P (default: 0.0.0.0:3418 mainnet, 0.0.0.0:13418 testnet)"))
         .arg(Arg::new("grin-api-listen").long("grin-api-listen").value_name("IP:PORT").value_parser(clap::value_parser!(SocketAddr)).help("Bind address for the embedded Grin Foreign HTTP API (disabled by default; owner API stays secret-protected)"))
+        .arg(Arg::new("pool-api-listen").long("pool-api-listen").value_name("IP:PORT").value_parser(clap::value_parser!(SocketAddr)).help("Bind address for the read-only Pool HTTP JSON API (disabled by default)"))
         .arg(Arg::new("no-tui").long("no-tui").action(clap::ArgAction::SetTrue).help("Run without the terminal interface"))
         .subcommand(Command::new("status").about("Show daemon and wallet status"))
         .subcommand(
@@ -71,6 +72,7 @@ pub(crate) fn config(matches: &ArgMatches) -> crate::Result<daemon::Config> {
         matches.get_one::<SocketAddr>("grin-listen").copied(),
     )?;
     config.grin_api = matches.get_one::<SocketAddr>("grin-api-listen").copied();
+    config.pool_api = matches.get_one::<SocketAddr>("pool-api-listen").copied();
     config.validate_listeners()?;
     if let Some(seeds) = matches.get_many::<Seed>("pool-seed") {
         config.pool_seeds.extend(seeds.cloned());
@@ -86,6 +88,7 @@ fn validate_daemon_options(matches: &ArgMatches) -> anyhow::Result<()> {
         && [
             "stratum-listen",
             "pool-listen",
+            "pool-api-listen",
             "pool-seed",
             "pool-database-gib",
             "grin-listen",

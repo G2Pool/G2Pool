@@ -171,7 +171,7 @@ g2pool --grin-api-listen 127.0.0.1:3413
 grin-wallet -r http://127.0.0.1:3413 info
 ```
 
-The configured port must be nonzero and distinct from the Stratum, G2Pool P2P, and Grin P2P ports. With `--grin-api-listen` enabled, `/v2/foreign` accepts requests without a secret. `/v2/owner` requires HTTP Basic Auth with the username `grin` and the persistent secret in `<data-dir>/<network>/grin/.api_secret` as the password. G2Pool creates the file with private permissions on first startup. To rotate the secret, edit or delete the file before restarting G2Pool. Omit the flag to keep the embedded API on an automatically assigned loopback port with both endpoints secret-protected.
+The configured port must be nonzero and distinct from the Stratum, G2Pool P2P, Grin P2P, and any configured pool API ports. With `--grin-api-listen` enabled, `/v2/foreign` accepts requests without a secret. `/v2/owner` requires HTTP Basic Auth with the username `grin` and the persistent secret in `<data-dir>/<network>/grin/.api_secret` as the password. G2Pool creates the file with private permissions on first startup. To rotate the secret, edit or delete the file before restarting G2Pool. Omit the flag to keep the embedded API on an automatically assigned loopback port with both endpoints secret-protected.
 
 ### Private or custom pools
 
@@ -195,6 +195,12 @@ Copy that file to every host in your custom pool and start each node with `--poo
 When running headless, run `g2pool status` from any local shell to print live JSON covering the embedded Grin sync state, peer counts, selected sharechain tip, mining job readiness, per-worker Stratum stats, payout estimate, and wallet balance.
 
 Logging defaults to `g2pool=info,warn`. Override verbosity with `RUST_LOG=g2pool=debug` for all G2Pool diagnostics or `RUST_LOG=g2pool::network=debug` for network diagnostics.
+
+### Read-only pool API
+
+The read-only HTTP JSON API is disabled by default. Run `g2pool --no-tui --pool-api-listen 127.0.0.1:3419` to enable it on localhost. The port must be nonzero and distinct from the Stratum, G2Pool P2P, Grin P2P, and any configured Grin HTTP API ports.
+
+The API accepts `GET` and `HEAD`. `/v1/health` reports sync and peer status. `/v1/pool` reports the pool tip, Grin head, and work estimates. `/v1/window` shows payout window allocations. `/v1/share/{work_id}` looks up a retained share. `/v1/block/{work_id}/payouts` shows the available payout breakdown for a winning share. `/v1/grin/headers?from={h1}&to={h2}` returns canonical header hashes for an inclusive range of up to 2,000 heights.
 
 ### Common situations
 

@@ -57,6 +57,7 @@ pub struct Config {
     pub grin_host: IpAddr,
     pub grin_port: u16,
     pub grin_api: Option<SocketAddr>,
+    pub pool_api: Option<SocketAddr>,
     pub evaluation: Limits,
     pub storage: StorageLimits,
     pub jobs: stratum::Retention,
@@ -120,6 +121,7 @@ impl Config {
                 .map(|a| a.port())
                 .unwrap_or(if testnet { 13418 } else { 3418 }),
             grin_api: None,
+            pool_api: None,
             evaluation: Limits::default(),
             storage: StorageLimits::default(),
             jobs: stratum::Retention::default(),
@@ -138,7 +140,7 @@ impl Config {
             return Err(Error::Invalid("pool listeners must use the same port"));
         }
         let ports = [self.stratum.port(), pool_port, self.grin_port];
-        if ports.contains(&0) {
+        if ports.contains(&0) || self.pool_api.is_some_and(|address| address.port() == 0) {
             return Err(Error::Invalid("listener port must not be zero"));
         }
         for (index, port) in ports.iter().enumerate() {
@@ -159,6 +161,14 @@ impl Config {
                     "Grin HTTP API listener port must be distinct from other listener ports",
                 ));
             }
+        }
+        if self.pool_api.is_some_and(|address| {
+            ports.contains(&address.port())
+                || self
+                    .grin_api
+                    .is_some_and(|grin| grin.port() == address.port())
+        }) {
+            return Err(Error::Invalid("pool API listener port must be distinct"));
         }
         Ok(())
     }
@@ -813,6 +823,7 @@ fn request_shutdown(stop: &AtomicBool, stop_tx: &watch::Sender<bool>) {
 }
 
 pub fn run(config: Config, interactive: bool) -> Result<()> {
+    config.validate_listeners()?;
     let interactive =
         interactive && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let reporting = Arc::new(crate::status::reporting::Reporting::new(interactive)?);
@@ -885,6 +896,10 @@ fn run_node(
     let process_lock = open_node_lock(&config.data)?;
     fs2::FileExt::try_lock_exclusive(&process_lock)
         .map_err(|_| Error::Capacity("another node owns this data directory"))?;
+    let pool_api = config.pool_api.map(TcpListener::bind).transpose()?;
+    if let Some(listener) = &pool_api {
+        listener.set_nonblocking(true)?;
+    }
     let wallet_existed = crate::wallet::exists(&config.data)?;
     let wallet_passphrase = load_passphrase(config.wallet_passphrase_file.as_deref())?;
     let wallet_unprotected = wallet_passphrase.is_empty();
@@ -1103,6 +1118,25 @@ fn run_node(
             guard.published.clone(),
         )
     };
+
+    if let Some(listener) = pool_api {
+        let address = listener.local_addr()?;
+        let (cache, refresh_state, reader) = crate::api::initial_cache(&node, &status)?;
+        runtime.async_workers.push(handle.spawn(crate::api::serve(
+            listener,
+            reader,
+            cache,
+            stop_rx.clone(),
+        )));
+        runtime.async_workers.push(handle.spawn(crate::api::refresh(
+            node.clone(),
+            status.clone(),
+            refresh_state,
+            stop_rx.clone(),
+            config.network,
+        )));
+        log::info!("Pool API listening on {address}");
+    }
 
     let control_listener = crate::control::Listener::bind(&config.data)?;
     let control_service = Arc::new(crate::control::Service::new(

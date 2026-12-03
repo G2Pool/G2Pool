@@ -166,6 +166,14 @@ fn hidden_kernel_fee(kernel: &TxKernel) -> u64 {
     }
 }
 
+fn sum_hidden_fees(kernels: &[(Hash, TxKernel)]) -> Result<u64> {
+    kernels.iter().try_fold(0u64, |total, (_, kernel)| {
+        total
+            .checked_add(hidden_kernel_fee(kernel))
+            .ok_or_else(rejected)
+    })
+}
+
 fn decode_kernels(bytes: &[u8]) -> Result<Vec<(Hash, TxKernel)>> {
     let count = RewardAppend::kernel_count(bytes).map_err(|_| rejected())?;
     let mut remaining = &bytes[size_of::<u16>()..];
@@ -198,6 +206,10 @@ fn decode_kernels(bytes: &[u8]) -> Result<Vec<(Hash, TxKernel)>> {
 }
 
 impl RewardAppend {
+    pub(crate) fn hidden_fees(&self) -> Result<u64> {
+        sum_hidden_fees(&decode_kernels(&self.hidden_kernels.0)?)
+    }
+
     pub(crate) fn from_parts(
         parent: &BlockHeader,
         sorted_outputs: &[Output],
@@ -285,15 +297,14 @@ impl RewardAppend {
             child.version,
         )
         .ok_or(Error::CandidateRejected("NRD kernel"))?;
-        let hidden_fees = kernel_leaves.iter().try_fold(0u64, |acc, (_, kernel)| {
+        for (_, kernel) in &kernel_leaves {
             if let KernelFeatures::HeightLocked { lock_height, .. } = kernel.features {
                 if lock_height > child.height {
                     return Err(Error::CandidateRejected("kernel lock height"));
                 }
             }
-            acc.checked_add(hidden_kernel_fee(kernel))
-                .ok_or_else(rejected)
-        })?;
+        }
+        let hidden_fees = sum_hidden_fees(&kernel_leaves)?;
         kernel_leaves.extend(
             expected_kernels
                 .iter()
