@@ -35,27 +35,23 @@ pub(crate) struct Reporting {
 }
 
 impl Reporting {
-    pub fn detached() -> Self {
-        Self {
-            phase: RwLock::new("Starting G2Pool"),
-            sources: RwLock::new(None),
-            conditions: Mutex::new(BTreeMap::new()),
-            events: Arc::new(Mutex::new(VecDeque::new())),
-        }
-    }
-
     pub fn new(interactive: bool) -> crate::Result<Self> {
-        let reporting = Self::detached();
+        let events = Arc::new(Mutex::new(VecDeque::new()));
         let filter = LogFilter::parse(&std::env::var("RUST_LOG").unwrap_or_default());
         let max_level = filter.max_level();
         log::set_boxed_logger(Box::new(Logger {
-            events: reporting.events.clone(),
+            events: events.clone(),
             interactive,
             filter,
         }))
         .map_err(|_| crate::Error::Invalid("logger already initialized"))?;
         log::set_max_level(max_level);
-        Ok(reporting)
+        Ok(Self {
+            phase: RwLock::new("Starting G2Pool"),
+            sources: RwLock::new(None),
+            conditions: Mutex::new(BTreeMap::new()),
+            events,
+        })
     }
 
     pub fn phase(&self, phase: &'static str) {

@@ -3,7 +3,6 @@ use crate::{
     limits::Limits,
     mining::{
         stratum::{self, Mining},
-        submission::Solutions,
         Template,
     },
     native::{self, Profile},
@@ -13,8 +12,6 @@ use crate::{
     },
     node::Node,
     objects::hex,
-    pool::Pool,
-    status::{reporting::Reporting, runtime::Status},
     storage::{StorageLimits, Store},
     wallet::{
         payments::{load_passphrase, DirectNodeClient, Payments},
@@ -24,7 +21,7 @@ use crate::{
 };
 use grin_core::{
     consensus::BLOCK_TIME_SEC,
-    core::{hash::Hashed, transaction::aggregate, Block, Transaction, Weighting},
+    core::{hash::Hashed, transaction::aggregate, Transaction, Weighting},
     global::{self, ChainTypes},
 };
 use grin_servers::{Server, ServerConfig};
@@ -33,7 +30,7 @@ use std::io::IsTerminal;
 use std::{
     fs,
     net::{IpAddr, SocketAddr, TcpListener},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -63,162 +60,74 @@ pub struct Config {
     pub storage: StorageLimits,
     pub jobs: stratum::Retention,
 }
-
-/// Configuration for an embedded Grin and sharechain node.
-pub struct NodeConfig {
-    pub data: PathBuf,
-    pub network: ChainTypes,
-    pub pool_file: Option<PathBuf>,
-    pub pool_seeds: Vec<Seed>,
-    pub pool_listeners: Vec<SocketAddr>,
-    pub grin_host: IpAddr,
-    pub grin_port: u16,
-    pub evaluation: Limits,
-    pub storage: StorageLimits,
+fn default_grin_host() -> IpAddr {
+    IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
 }
-
-impl NodeConfig {
-    /// Resolve the network's data subdirectory and default listener addresses.
-    pub fn load(
-        base: PathBuf,
-        network: ChainTypes,
-        pool_file: Option<PathBuf>,
-        pool_listeners: Vec<SocketAddr>,
-        grin: Option<SocketAddr>,
-    ) -> Result<Self> {
-        let config = Self::with_defaults(base, network, pool_file, pool_listeners, grin);
-        config.validate_listeners()?;
-        Ok(config)
-    }
-
-    fn with_defaults(
-        base: PathBuf,
-        network: ChainTypes,
-        pool_file: Option<PathBuf>,
-        mut pool_listeners: Vec<SocketAddr>,
-        grin: Option<SocketAddr>,
-    ) -> Self {
-        let testnet = network == ChainTypes::Testnet;
-        let data = base.join(if testnet { "testnet" } else { "mainnet" });
-        if pool_listeners.is_empty() {
-            pool_listeners.push(([0, 0, 0, 0], if testnet { 13417 } else { 3417 }).into());
-        }
-        pool_listeners.sort_unstable();
-        pool_listeners.dedup();
-        let grin = grin.unwrap_or_else(|| ([0, 0, 0, 0], if testnet { 13418 } else { 3418 }).into());
-        Self {
-            data,
-            network,
-            pool_file,
-            pool_seeds: Vec::new(),
-            pool_listeners,
-            grin_host: grin.ip(),
-            grin_port: grin.port(),
-            evaluation: Limits::default(),
-            storage: StorageLimits::default(),
-        }
-    }
-
-    fn pool_port(&self) -> Result<u16> {
-        let (first, remaining) = self
-            .pool_listeners
-            .split_first()
-            .ok_or(Error::Invalid("pool listener address is required"))?;
-        if remaining.iter().any(|address| address.port() != first.port()) {
-            return Err(Error::Invalid("pool listeners must use the same port"));
-        }
-        Ok(first.port())
-    }
-
-    fn validate_listeners(&self) -> Result<()> {
-        validate_listener_ports(
-            &[self.pool_port()?, self.grin_port],
-            "listener ports must be distinct (pool peer and Grin P2P)",
-        )
-    }
-
-    pub fn bootstrap_peers(&self, pool: &Pool) -> Result<Vec<Seed>> {
-        bootstrap_peers(pool, self.network, &self.pool_seeds)
-    }
+pub fn private_api_secret(path: &std::path::Path) -> Result<String> {
+    let secret = hex(&rand::random::<[u8; 32]>());
+    crate::secure_file::publish_atomic(path, format!("{secret}\n").as_bytes(), true)?;
+    Ok(secret)
 }
-
-fn bootstrap_peers(pool: &Pool, network: ChainTypes, extra: &[Seed]) -> Result<Vec<Seed>> {
-    let mut peers = pool.peers(network);
-    peers.extend_from_slice(extra);
-    seeds::validate(peers)
-}
-
-fn validate_listener_ports(ports: &[u16], distinct_error: &'static str) -> Result<()> {
-    if ports.contains(&0) {
-        return Err(Error::Invalid("listener port must not be zero"));
-    }
-    for (index, port) in ports.iter().enumerate() {
-        if ports[..index].contains(port) {
-            return Err(Error::Invalid(distinct_error));
-        }
-    }
-    Ok(())
-}
-
 impl Config {
     pub(crate) fn load(
         base: PathBuf,
         network: ChainTypes,
         pool_file: Option<PathBuf>,
         stratum: Option<SocketAddr>,
-        pool_listeners: Vec<SocketAddr>,
+        mut pool_listeners: Vec<SocketAddr>,
         grin: Option<SocketAddr>,
     ) -> Result<Self> {
-        let node = NodeConfig::with_defaults(base, network, pool_file, pool_listeners, grin);
-        let stratum = stratum.unwrap_or_else(|| {
-            let port = if network == ChainTypes::Testnet { 13420 } else { 3420 };
-            ([127, 0, 0, 1], port).into()
-        });
-        validate_listener_ports(
-            &[stratum.port(), node.pool_port()?, node.grin_port],
-            "listener ports must be distinct (Stratum, pool peer, and Grin P2P)",
-        )?;
-        Ok(Self {
-            data: node.data,
-            network: node.network,
-            wallet_passphrase_file: None,
-            pool_file: node.pool_file,
-            pool_seeds: node.pool_seeds,
-            stratum,
-            pool_listeners: node.pool_listeners,
-            grin_host: node.grin_host,
-            grin_port: node.grin_port,
-            evaluation: node.evaluation,
-            storage: node.storage,
-            jobs: stratum::Retention::default(),
-        })
-    }
-
-    pub fn bootstrap_peers(&self, pool: &Pool) -> Result<Vec<Seed>> {
-        bootstrap_peers(pool, self.network, &self.pool_seeds)
-    }
-
-    pub fn node_config(&self) -> NodeConfig {
-        NodeConfig {
-            data: self.data.clone(),
-            network: self.network,
-            pool_file: self.pool_file.clone(),
-            pool_seeds: self.pool_seeds.clone(),
-            pool_listeners: self.pool_listeners.clone(),
-            grin_host: self.grin_host,
-            grin_port: self.grin_port,
-            evaluation: self.evaluation.clone(),
-            storage: self.storage.clone(),
+        let testnet = network == ChainTypes::Testnet;
+        let data = base.join(if testnet { "testnet" } else { "mainnet" });
+        if pool_listeners.is_empty() {
+            pool_listeners.push(([0, 0, 0, 0], if testnet { 13417 } else { 3417 }).into());
         }
+        let pool_port = pool_listeners[0].port();
+        if pool_listeners
+            .iter()
+            .any(|address| address.port() != pool_port)
+        {
+            return Err(Error::Invalid("pool listeners must use the same port"));
+        }
+        pool_listeners.sort_unstable();
+        pool_listeners.dedup();
+        let config = Self {
+            data,
+            network,
+            wallet_passphrase_file: None,
+            pool_file,
+            pool_seeds: Vec::new(),
+            stratum: stratum
+                .unwrap_or_else(|| ([127, 0, 0, 1], if testnet { 13420 } else { 3420 }).into()),
+            pool_listeners,
+            grin_host: grin.map(|a| a.ip()).unwrap_or_else(default_grin_host),
+            grin_port: grin
+                .map(|a| a.port())
+                .unwrap_or(if testnet { 13418 } else { 3418 }),
+            evaluation: Limits::default(),
+            storage: StorageLimits::default(),
+            jobs: stratum::Retention::default(),
+        };
+        let ports = [config.stratum.port(), pool_port, config.grin_port];
+        if ports.contains(&0) {
+            return Err(Error::Invalid("listener port must not be zero"));
+        }
+        for (index, port) in ports.iter().enumerate() {
+            if ports[..index].contains(port) {
+                return Err(Error::Invalid(
+                    "listener ports must be distinct (Stratum, pool peer, and Grin P2P)",
+                ));
+            }
+        }
+        Ok(config)
+    }
+
+    pub(crate) fn bootstrap_peers(&self, pool: &crate::pool::Pool) -> Result<Vec<Seed>> {
+        let mut peers = pool.peers(self.network);
+        peers.extend_from_slice(&self.pool_seeds);
+        seeds::validate(peers)
     }
 }
-
-pub fn private_api_secret(path: &Path) -> Result<String> {
-    let secret = hex(&rand::random::<[u8; 32]>());
-    crate::secure_file::publish_atomic(path, format!("{secret}\n").as_bytes(), true)?;
-    Ok(secret)
-}
-
 pub fn open_node_lock(data: &std::path::Path) -> Result<fs::File> {
     crate::secure_file::open_lock(&data.join("node.lock"))
 }
@@ -509,8 +418,8 @@ async fn continue_acquisitions(
 
 async fn maintain_recovery(
     node: Arc<Mutex<Node>>,
-    solutions: Option<Arc<Solutions>>,
-    reporting: Arc<Reporting>,
+    solutions: crate::mining::submission::Solutions,
+    reporting: Arc<crate::status::reporting::Reporting>,
     stop: Arc<AtomicBool>,
     stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -587,9 +496,7 @@ async fn maintain_recovery(
             let rescue = Node::retry_native_winners(&node);
             // Replay must still drain the journal when rescuing a remote
             // winner failed because that same journal was full.
-            let replay = solutions
-                .as_ref()
-                .map_or(Ok(()), |solutions| solutions.replay_with(&node, &mut recover_head));
+            let replay = solutions.replay_with(&node, &mut recover_head);
             let mut outcome = Ok(());
             for result in [rescue, replay] {
                 if let Err(error) = result {
@@ -627,9 +534,9 @@ async fn maintain_recovery(
 
 async fn maintain_storage(
     node: Arc<Mutex<Node>>,
-    mining: Option<Arc<Mining>>,
+    mining: Arc<Mining>,
     peer_book: SharedBook,
-    reporting: Arc<Reporting>,
+    reporting: Arc<crate::status::reporting::Reporting>,
     stop: Arc<AtomicBool>,
     stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -682,18 +589,11 @@ async fn maintain_storage(
                 // Publication holds the node lock while it registers a job.
                 // Take the retention snapshot under that same lock.
                 let mut node = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
-                let job_pins;
-                let pinned_by_job: &dyn Fn(_) -> bool = match &mining {
-                    Some(mining) => {
-                        job_pins = mining.job_pin_check()?;
-                        &job_pins
-                    }
-                    None => &|_| false,
-                };
+                let pinned_by_job = mining.job_pin_check()?;
                 node.collect_turn(
                     crate::unix_now_i64()
                         - crate::storage::sharechain::ACQUISITION_LIFETIME as i64,
-                    pinned_by_job,
+                    &pinned_by_job,
                 )
             };
             let finished = Instant::now();
@@ -798,41 +698,13 @@ impl Runtime {
         }
     }
 
-    fn handle(&self) -> Handle {
-        self.services
-            .as_ref()
-            .expect("runtime is active")
-            .handle()
-            .clone()
-    }
-
     fn service_finished(&self) -> bool {
         self.workers.iter().any(|worker| worker.is_finished())
             || self.async_workers.iter().any(|worker| worker.is_finished())
     }
 
-    fn stop(&self) {
-        request_shutdown(&self.stop, &self.stop_tx);
-    }
-
     fn finish(&mut self) -> Result<()> {
-        if self.services.is_none() {
-            return Ok(());
-        }
-        if Handle::try_current().is_ok() {
-            // Joining this runtime must work even when its owner is in Tokio.
-            return thread::scope(|scope| {
-                scope
-                    .spawn(|| self.finish_blocking())
-                    .join()
-                    .unwrap_or(Err(Error::Invalid("runtime shutdown panicked")))
-            });
-        }
-        self.finish_blocking()
-    }
-
-    fn finish_blocking(&mut self) -> Result<()> {
-        self.stop();
+        request_shutdown(&self.stop, &self.stop_tx);
         let mut failure = None;
         let services = self.services.take();
         if let Some(services) = services.as_ref() {
@@ -902,7 +774,7 @@ fn request_shutdown(stop: &AtomicBool, stop_tx: &watch::Sender<bool>) {
 pub fn run(config: Config, interactive: bool) -> Result<()> {
     let interactive =
         interactive && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let reporting = Arc::new(Reporting::new(interactive)?);
+    let reporting = Arc::new(crate::status::reporting::Reporting::new(interactive)?);
     let stop = Arc::new(AtomicBool::new(false));
     let (stop_tx, stop_rx) = watch::channel(false);
     let (signal, signal_tx) = (stop.clone(), stop_tx.clone());
@@ -950,7 +822,13 @@ fn check_grin_p2p_bind(address: SocketAddr) -> Result<()> {
     Ok(())
 }
 
-fn lock_node(data: &Path) -> Result<fs::File> {
+fn run_node(
+    config: &Config,
+    reporting: Arc<crate::status::reporting::Reporting>,
+    stop: Arc<AtomicBool>,
+    stop_tx: watch::Sender<bool>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> Result<()> {
     let mut directories = fs::DirBuilder::new();
     directories.recursive(true);
     #[cfg(unix)]
@@ -958,393 +836,150 @@ fn lock_node(data: &Path) -> Result<fs::File> {
         use std::os::unix::fs::DirBuilderExt;
         directories.mode(0o700);
     }
-    directories.create(data)?;
-    let process_lock = open_node_lock(data)?;
+    directories.create(&config.data)?;
+    let process_lock = open_node_lock(&config.data)?;
     fs2::FileExt::try_lock_exclusive(&process_lock)
         .map_err(|_| Error::Capacity("another node owns this data directory"))?;
-    Ok(process_lock)
-}
-
-#[derive(Default)]
-struct BootstrapPeers {
-    fixed: Vec<SocketAddr>,
-    dns: Vec<(String, u16)>,
-}
-
-/// An embedded Grin server and its sharechain services.
-pub struct NodeRuntime {
-    runtime: Runtime,
-    node: Arc<Mutex<Node>>,
-    chain: Arc<grin_chain::Chain>,
-    status: Status,
-    pool: Pool,
-    // Release after shutdown and after dropping the node and status handles.
-    _process_lock: fs::File,
-}
-
-impl NodeRuntime {
-    /// Start the node using the process-wide Grin chain type. An existing
-    /// Grin initialization must use the same network.
-    pub fn start(config: NodeConfig, stop: Arc<AtomicBool>) -> Result<Self> {
-        config.validate_listeners()?;
-        let process_lock = lock_node(&config.data)?;
-        let reporting = Arc::new(Reporting::detached());
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let (mut node, (), bootstrap) = Self::open(
-            &config,
-            process_lock,
-            &reporting,
-            "Opening pool",
-            stop,
-            stop_tx,
-            |_, _| Ok(()),
-        )?
-        .ok_or(Error::Cancelled)?;
-        let native_winners = node.start_pool_listeners(&config.pool_listeners)?;
-        node.start_workers(bootstrap, native_winners, None, reporting.clone(), stop_rx)?;
-        reporting.phase("Running");
-        Ok(node)
-    }
-
-    pub fn node(&self) -> &Arc<Mutex<Node>> {
-        &self.node
-    }
-
-    pub fn chain(&self) -> &Arc<grin_chain::Chain> {
-        &self.chain
-    }
-
-    pub fn status(&self) -> &Status {
-        &self.status
-    }
-
-    pub fn pool(&self) -> &Pool {
-        &self.pool
-    }
-
-    pub fn service_finished(&self) -> bool {
-        self.runtime.service_finished()
-    }
-
-    /// Signal the runtime's services to stop.
-    pub fn stop(&self) {
-        self.runtime.stop();
-    }
-
-    /// Stop the services, wait for shutdown, and release the data directory lock.
-    pub fn finish(mut self) -> Result<()> {
-        self.runtime.finish()
-    }
-
-    fn open<T>(
-        config: &NodeConfig,
-        process_lock: fs::File,
-        reporting: &Reporting,
-        opening_phase: &'static str,
-        stop: Arc<AtomicBool>,
-        stop_tx: watch::Sender<bool>,
-        prepare_store: impl FnOnce(&Server, &mut Store) -> Result<T>,
-    ) -> Result<Option<(Self, T, BootstrapPeers)>> {
-        let pool = Pool::load(
-            config
-                .data
-                .parent()
-                .ok_or(Error::Invalid("data directory"))?,
-            config.pool_file.as_deref(),
-        )?;
-        let mut bootstrap = BootstrapPeers::default();
-        for seed in config.bootstrap_peers(&pool)? {
-            match seed {
-                Seed::Address(address) => bootstrap.fixed.push(address),
-                Seed::Dns(host, port) => bootstrap.dns.push((host, port)),
-            }
-        }
-
-        if !global::init_global_chain_type(config.network)
-            && global::GLOBAL_CHAIN_TYPE.borrow() != config.network
-        {
-            return Err(Error::Invalid(
-                "embedded Grin network differs from the process chain type",
-            ));
-        }
-        global::set_local_chain_type(config.network);
-        global::init_global_nrd_enabled(config.network != ChainTypes::Mainnet);
-        let mut native = ServerConfig {
-            chain_type: config.network,
-            db_root: config.data.join("grin").to_string_lossy().into_owned(),
-            api_http_addr: "127.0.0.1:0".into(),
-            api_secret_path: Some(
-                config
-                    .data
-                    .join(".g2pool-node-api-secret")
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            foreign_api_secret_path: Some(
-                config
-                    .data
-                    .join(".g2pool-node-foreign-api-secret")
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            run_tui: Some(false),
-            run_test_miner: Some(false),
-            stratum_mining_config: None,
-            ..Default::default()
-        };
-        private_api_secret(&config.data.join(".g2pool-node-api-secret"))?;
-        private_api_secret(&config.data.join(".g2pool-node-foreign-api-secret"))?;
-        native.p2p_config.host = config.grin_host;
-        native.p2p_config.port = config.grin_port;
-        if config.network == ChainTypes::AutomatedTesting {
-            native.skip_sync_wait = Some(true);
-            native.p2p_config.seeding_type = serde_json::from_str("\"Programmatic\"")?;
-        }
-        global::init_global_accept_fee_base(native.pool_config.accept_fee_base);
-        global::init_global_future_time_limit(native.future_time_limit);
-        if stop.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        let services = service_runtime(config.network)?;
-        let mut runtime = Runtime::new(services, stop.clone(), stop_tx);
-        reporting.phase("Starting embedded Grin node");
-        check_grin_p2p_bind(SocketAddr::new(config.grin_host, config.grin_port))?;
-        let stop_state = Arc::new(grin_util::StopState::new());
-        let grin = Server::start(
-            native,
-            Some(stop_state.clone()),
-            None,
-            tokio::sync::mpsc::channel(1),
-        )
-        .map_err(|error| {
-            stop_state.stop();
-            Error::NativeUnavailable(format!("native server: {error:?}"))
-        })?;
-        let grin = runtime.server.insert(grin);
-        let chain = grin.chain.clone();
-        let native_peers = grin.p2p.peers.clone();
-        let native_sync = grin.sync_state.clone();
-
-        if config.network == ChainTypes::AutomatedTesting {
-            let persist_genesis = || {
-                if chain.head()?.height == 0 {
-                    // Grin's missing PIBD head defaults to the unmined genesis.
-                    let store = chain.store();
-                    let mut batch = store.batch()?;
-                    batch.save_pibd_head(&chain.genesis().into())?;
-                    batch.commit()?;
-                }
-                Ok::<_, grin_chain::Error>(())
-            };
-            persist_genesis()
-                .map_err(|error| Error::NativeUnavailable(format!("Grin genesis: {error}")))?;
-        }
-        if stop.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        reporting.phase(opening_phase);
-        let genesis = native::hash_bytes(chain.genesis().hash());
-        let profile = Profile::new(genesis, config.network, &pool);
-        let mut store = Store::open(
-            &config.data.join("pool"),
-            profile.pool_id,
-            config.storage.clone(),
-        )?;
-        // The miner binds and restores its wallet state before the node reads the store.
-        let prepared = prepare_store(grin, &mut store)?;
-        let mut node = Node::start(
-            chain.clone(),
-            profile,
-            store,
-            config.evaluation.clone(),
-            native_sync,
-        )?;
-        node.cancel = stop;
-        let book = crate::network::peers::Book::open_store(
-            &node.store,
-            node.profile.pool_id,
-            false,
-            &bootstrap.fixed,
-        )?;
-        *node.peers.write().unwrap_or_else(|e| e.into_inner()) = book;
-        runtime.peer_book = Some(node.peers.clone());
-        let status = Status::new(&node, pool.name.clone(), config.data.clone(), move || {
-            native_peers.iter().connected().count()
-        });
-        Ok(Some((
-            Self {
-                runtime,
-                node: Arc::new(Mutex::new(node)),
-                chain,
-                status,
-                pool,
-                _process_lock: process_lock,
-            },
-            prepared,
-            bootstrap,
-        )))
-    }
-
-    fn start_pool_listeners(&mut self, addresses: &[SocketAddr]) -> Result<mpsc::Receiver<Block>> {
-        let (submit_native, native_winners) = mpsc::sync_channel(1);
-        self.node
-            .lock()
-            .map_err(|_| Error::Invalid("node poisoned"))?
-            .native_submissions = Some(submit_native);
-        let handle = self.runtime.handle();
-        self.runtime.background.extend(crate::network::start_on(
-            &handle,
-            addresses,
-            self.node.clone(),
-            self.runtime.stop.clone(),
-            crate::network::INBOUND_PEERS,
-        )?);
-        Ok(native_winners)
-    }
-
-    fn start_workers(
-        &mut self,
-        bootstrap: BootstrapPeers,
-        native_winners: mpsc::Receiver<Block>,
-        mining: Option<Arc<Mining>>,
-        reporting: Arc<Reporting>,
-        stop_rx: watch::Receiver<bool>,
-    ) -> Result<()> {
-        let runtime = &mut self.runtime;
-        let handle = runtime.handle();
-        let stop = &runtime.stop;
-        let peer_book = runtime.peer_book.as_ref().expect("peer book is open");
-        let (network, acquisition_wake) = {
-            let node = self.node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
-            (node.profile.network, node.acquisition_wake.clone())
-        };
-        let node = &self.node;
-        let chain = self.chain.clone();
-        runtime.async_workers.push(handle.spawn(crate::network::outbound::maintain_async(
-            node.clone(),
-            stop.clone(),
-        )));
-        if !bootstrap.dns.is_empty() {
-            runtime.async_workers.push(handle.spawn(seeds::maintain_async(
-                peer_book.clone(),
-                stop_rx.clone(),
-                bootstrap.fixed,
-                bootstrap.dns,
-            )));
-        }
-        runtime.async_workers.push(handle.spawn(continue_acquisitions(
-            node.clone(),
-            stop_rx.clone(),
-            acquisition_wake,
-        )));
-        let native_stop = stop.clone();
-        runtime.workers.push(
-            thread::Builder::new()
-                .name("pool-native-submission".into())
-                .spawn(move || {
-                    global::set_local_chain_type(network);
-                    crate::mining::submission::submit_peer_winners(
-                        &chain,
-                        native_winners,
-                        &native_stop,
-                    );
-                    Ok(())
-                })?,
-        );
-        runtime.async_workers.push(handle.spawn(maintain_recovery(
-            node.clone(),
-            mining.as_ref().map(|mining| Arc::new(mining.solutions.clone())),
-            reporting.clone(),
-            stop.clone(),
-            stop_rx.clone(),
-        )));
-        runtime.async_workers.push(handle.spawn(maintain_storage(
-            node.clone(),
-            mining,
-            peer_book.clone(),
-            reporting,
-            stop.clone(),
-            stop_rx,
-        )));
-        Ok(())
-    }
-}
-
-fn run_node(
-    config: &Config,
-    reporting: Arc<Reporting>,
-    stop: Arc<AtomicBool>,
-    stop_tx: watch::Sender<bool>,
-    mut stop_rx: watch::Receiver<bool>,
-) -> Result<()> {
-    let process_lock = lock_node(&config.data)?;
     let wallet_existed = crate::wallet::exists(&config.data)?;
     let wallet_passphrase = load_passphrase(config.wallet_passphrase_file.as_deref())?;
     let wallet_unprotected = wallet_passphrase.is_empty();
-    let node_config = config.node_config();
-    let Some((mut node_runtime, (wallet, payment_service), bootstrap)) = NodeRuntime::open(
-        &node_config,
-        process_lock,
-        &reporting,
-        "Opening pool and wallet",
-        stop.clone(),
-        stop_tx,
-        |grin, store| {
-            let payment_client = DirectNodeClient::new(
-                grin.chain.clone(),
-                grin.tx_pool.clone(),
-                stop.clone(),
-            );
-            if !wallet_existed && store.wallet_account()?.is_some() {
-                return Err(Error::Invalid(
-                    "Grin wallet seed missing from established pool data; refusing to generate a replacement",
-                ));
-            }
-            let payment_service = Arc::new(initialize_wallet(
-                &config.data,
-                wallet_existed,
-                payment_client,
-                wallet_passphrase,
-            )?);
-            if wallet_unprotected {
-                log::warn!("G2Pool wallet seed is unprotected by a passphrase. Use --wallet-passphrase-file when creating or restoring a wallet.");
-            }
-            let wallet = Arc::new(
-                payment_service
-                    .signer()
-                    .map_err(|error| Error::NativeUnavailable(format!("wallet signer: {error}")))?,
-            );
-            store.bind_wallet(wallet.account())?;
-            wallet.resume_catalogue_allocator(store, &payment_service, wallet_existed)?;
-            if !wallet_existed {
-                log::info!("Created G2Pool wallet");
-            }
-            Ok((wallet, payment_service))
-        },
-    )? else {
+    let pool = crate::pool::Pool::load(
+        config
+            .data
+            .parent()
+            .ok_or(Error::Invalid("data directory"))?,
+        config.pool_file.as_deref(),
+    )?;
+    let bootstrap_peers = config.bootstrap_peers(&pool)?;
+    let mut fixed_seeds = Vec::new();
+    let mut dns_seeds = Vec::new();
+    for seed in bootstrap_peers {
+        match seed {
+            Seed::Address(address) => fixed_seeds.push(address),
+            Seed::Dns(host, port) => dns_seeds.push((host, port)),
+        }
+    }
+
+    global::init_global_chain_type(config.network);
+    global::set_local_chain_type(config.network);
+    global::init_global_nrd_enabled(config.network != ChainTypes::Mainnet);
+    let mut native = ServerConfig {
+        chain_type: config.network,
+        db_root: config.data.join("grin").to_string_lossy().into_owned(),
+        api_http_addr: "127.0.0.1:0".into(),
+        api_secret_path: Some(
+            config
+                .data
+                .join(".g2pool-node-api-secret")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        foreign_api_secret_path: Some(
+            config
+                .data
+                .join(".g2pool-node-foreign-api-secret")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        run_tui: Some(false),
+        run_test_miner: Some(false),
+        stratum_mining_config: None,
+        ..Default::default()
+    };
+    private_api_secret(&config.data.join(".g2pool-node-api-secret"))?;
+    private_api_secret(&config.data.join(".g2pool-node-foreign-api-secret"))?;
+    native.p2p_config.host = config.grin_host;
+    native.p2p_config.port = config.grin_port;
+    #[cfg(test)]
+    if config.network == ChainTypes::AutomatedTesting {
+        native.skip_sync_wait = Some(true);
+        native.p2p_config.seeding_type = serde_json::from_str("\"Programmatic\"")?;
+    }
+    global::init_global_accept_fee_base(native.pool_config.accept_fee_base);
+    global::init_global_future_time_limit(native.future_time_limit);
+    let channel = tokio::sync::mpsc::channel(1);
+    if stop.load(Ordering::Acquire) {
         return Ok(());
-    };
-    let node = node_runtime.node().clone();
-    let handle = node_runtime.runtime.handle();
-    let (job_wake, profile, native_sync, published) = {
-        let node = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
-        (
-            node.job_wake.clone(),
-            node.profile.clone(),
-            node.native_sync.clone(),
-            node.published.clone(),
-        )
-    };
+    }
+    let services = service_runtime(config.network)?;
+    let handle = services.handle().clone();
+    reporting.phase("Starting embedded Grin node");
+    check_grin_p2p_bind(SocketAddr::new(config.grin_host, config.grin_port))?;
+    let grin = Server::start(native, None, None, channel)
+        .map_err(|e| Error::NativeUnavailable(format!("native server: {e:?}")))?;
+    let chain = grin.chain.clone();
+    let native_peers = grin.p2p.peers.clone();
+    let native_sync = grin.sync_state.clone();
+    let transaction_pool = grin.tx_pool.clone();
+    let payment_client =
+        DirectNodeClient::new(chain.clone(), transaction_pool.clone(), stop.clone());
+    let mut runtime = Runtime::new(services, stop.clone(), stop_tx);
+    runtime.server = Some(grin);
+    #[cfg(test)]
+    if config.network == ChainTypes::AutomatedTesting {
+        let store = chain.store();
+        if chain.head().unwrap().height == 0 {
+            // Grin's missing-PIBD default is unmined genesis_dev. Persist the
+            // actual mined genesis so an AutomatedTesting node can reopen it.
+            let mut batch = store.batch().unwrap();
+            batch.save_pibd_head(&chain.genesis().into()).unwrap();
+            batch.commit().unwrap();
+        }
+    }
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    reporting.phase("Opening pool and wallet");
+    let genesis = native::hash_bytes(chain.genesis().hash());
+    let profile = Profile::new(genesis, config.network, &pool);
+    let mut store = Store::open(
+        &config.data.join("pool"),
+        profile.pool_id,
+        config.storage.clone(),
+    )?;
+    if !wallet_existed && store.wallet_account()?.is_some() {
+        return Err(Error::Invalid(
+            "Grin wallet seed missing from established pool data; refusing to generate a replacement",
+        ));
+    }
+    let payment_service = Arc::new(initialize_wallet(
+        &config.data,
+        wallet_existed,
+        payment_client,
+        wallet_passphrase,
+    )?);
+    if wallet_unprotected {
+        log::warn!("G2Pool wallet seed is unprotected by a passphrase. Use --wallet-passphrase-file when creating or restoring a wallet.");
+    }
+    let wallet = Arc::new(
+        payment_service
+            .signer()
+            .map_err(|error| Error::NativeUnavailable(format!("wallet signer: {error}")))?,
+    );
+    store.bind_wallet(wallet.account())?;
+    wallet.resume_catalogue_allocator(&store, &payment_service, wallet_existed)?;
+    if !wallet_existed {
+        log::info!("Created G2Pool wallet");
+    }
+    let mut node = Node::start(
+        chain.clone(),
+        profile,
+        store,
+        config.evaluation.clone(),
+        native_sync.clone(),
+    )?;
+    let job_wake = node.job_wake.clone();
+    let acquisition_wake = node.acquisition_wake.clone();
     if !wallet_existed && native_sync.is_syncing() {
         // Reward proofs need no native state. Registration still waits for
         // the validated head and consumes the unpublished reserve there.
         let cancel = stop.clone();
-        node_runtime.runtime.preparation.refill_catalogue(
+        runtime.preparation.refill_catalogue(
             &handle,
             &job_wake,
             wallet.clone(),
             payment_service.clone(),
-            profile.clone(),
+            node.profile.clone(),
             move || {
                 if cancel.load(Ordering::Acquire) {
                     return Err(Error::Cancelled);
@@ -1353,10 +988,20 @@ fn run_node(
             },
         );
     }
+    let (submit_native, native_winners) = mpsc::sync_channel(1);
+    node.native_submissions = Some(submit_native);
+    node.cancel = stop.clone();
+    let book = crate::network::peers::Book::open_store(
+        &node.store,
+        node.profile.pool_id,
+        false,
+        &fixed_seeds,
+    )?;
+    *node.peers.write().unwrap_or_else(|e| e.into_inner()) = book;
     log::info!(
         "pool={} pool-id={} account={}",
-        node_runtime.pool.name,
-        hex(&profile.pool_id),
+        pool.name,
+        hex(&node.profile.pool_id),
         hex(&wallet.account())
     );
     log::info!(
@@ -1365,16 +1010,21 @@ fn run_node(
         config.pool_listeners,
         config.stratum,
         SocketAddr::new(config.grin_host, config.grin_port),
-        bootstrap.fixed.len() + bootstrap.dns.len()
+        fixed_seeds.len() + dns_seeds.len()
     );
-    let runtime = &mut node_runtime.runtime;
-    let grin = runtime.server.as_ref().ok_or(Error::Invalid("native server stopped"))?;
-    let transaction_pool = grin.tx_pool.clone();
-    let native_peers = grin.p2p.peers.clone();
+    let peer_book = node.peers.clone();
+    runtime.peer_book = Some(peer_book.clone());
+    let node = Arc::new(Mutex::new(node));
     let (payment_worker, payment_thread) = crate::wallet::payments::PaymentWorker::new(
         payment_service.clone(),
-        grin,
-        profile.pool_id,
+        runtime
+            .server
+            .as_ref()
+            .ok_or(Error::Invalid("native server stopped"))?,
+        node.lock()
+            .map_err(|_| Error::Invalid("node poisoned"))?
+            .profile
+            .pool_id,
         stop.clone(),
     )
     .map_err(|error| Error::NativeUnavailable(format!("wallet service: {error}")))?;
@@ -1383,9 +1033,24 @@ fn run_node(
     let mining = Arc::new(Mining::bounded(
         node.clone(),
         config.jobs.clone(),
-        move || native_peers.iter().connected().count(),
+        {
+            let native_peers = native_peers.clone();
+            move || native_peers.iter().connected().count()
+        },
     )?);
-    let status = node_runtime.status.clone();
+    let (status, published) = {
+        let guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+        (
+            crate::status::runtime::Status::new(
+                &guard,
+                pool.name.clone(),
+                config.data.clone(),
+                move || native_peers.iter().connected().count(),
+            ),
+            guard.published.clone(),
+        )
+    };
+
     let control_listener = crate::control::Listener::bind(&config.data)?;
     let control_service = Arc::new(crate::control::Service::new(
         status.clone(),
@@ -1405,8 +1070,14 @@ fn run_node(
     *reporting.sources.write().unwrap_or_else(|e| e.into_inner()) = Some(sources);
 
     let miner_listener = TcpListener::bind(config.stratum)?;
-    let native_winners = node_runtime.start_pool_listeners(&config.pool_listeners)?;
-    node_runtime.runtime.async_workers.push(handle.spawn(stratum::serve_async(
+    runtime.background.extend(crate::network::start_on(
+        &handle,
+        &config.pool_listeners,
+        node.clone(),
+        stop.clone(),
+        crate::network::INBOUND_PEERS,
+    )?);
+    runtime.async_workers.push(handle.spawn(stratum::serve_async(
         miner_listener,
         mining.clone(),
         stop_rx.clone(),
@@ -1420,14 +1091,53 @@ fn run_node(
     let mut attempted_heads = Vec::new();
     let mut attempted_transactions = None;
     let transaction_selection = Arc::new(Mutex::new(TransactionSelection::default()));
-    node_runtime.start_workers(
-        bootstrap,
-        native_winners,
-        Some(mining.clone()),
-        reporting.clone(),
+    runtime.async_workers.push(handle.spawn(crate::network::outbound::maintain_async(
+        node.clone(),
+        stop.clone(),
+    )));
+    if !dns_seeds.is_empty() {
+        runtime.async_workers.push(handle.spawn(seeds::maintain_async(
+            peer_book.clone(),
+            stop_rx.clone(),
+            fixed_seeds,
+            dns_seeds,
+        )));
+    }
+    runtime.async_workers.push(handle.spawn(continue_acquisitions(
+        node.clone(),
         stop_rx.clone(),
-    )?;
-    let runtime = &mut node_runtime.runtime;
+        acquisition_wake,
+    )));
+    let network = config.network;
+    let native_stop = stop.clone();
+    runtime.workers.push(
+        thread::Builder::new()
+            .name("pool-native-submission".into())
+            .spawn(move || {
+                global::set_local_chain_type(network);
+                crate::mining::submission::submit_peer_winners(
+                    &chain,
+                    native_winners,
+                    &native_stop,
+                );
+                Ok(())
+            })?,
+    );
+    runtime.async_workers.push(handle.spawn(maintain_recovery(
+        node.clone(),
+        mining.solutions.clone(),
+        reporting.clone(),
+        stop.clone(),
+        stop_rx.clone(),
+    )));
+    runtime.async_workers.push(handle.spawn(maintain_storage(
+        node.clone(),
+        mining.clone(),
+        peer_book,
+        reporting.clone(),
+        stop.clone(),
+        stop_rx.clone(),
+    )));
     reporting.phase("Running");
     let mut service_failed = false;
     let mut completed: Option<PreparationResult> = None;
@@ -1435,7 +1145,7 @@ fn run_node(
         if runtime.service_finished() {
             service_failed = !stop.load(Ordering::Acquire);
             if service_failed {
-                runtime.stop();
+                request_shutdown(&stop, &runtime.stop_tx);
                 log::error!("a runtime service stopped unexpectedly; shutting down");
             }
             break;
