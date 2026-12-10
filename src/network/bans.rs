@@ -61,10 +61,10 @@ impl IpBans {
         self.0.lock().unwrap().ban(ip, duration, now);
     }
 
-    pub(super) fn record_protocol_violation(&self, ip: IpAddr, reason: &str) {
+    pub(super) fn record_protocol_violation(&self, ip: IpAddr, reason: &str) -> bool {
         let ip = normalize(ip);
-        let now = Instant::now();
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
         let violations = &mut state.violations;
         violations.retain(|_, (_, first)| now.duration_since(*first) < PROTOCOL_VIOLATION_WINDOW);
         let (count, _) = violations.entry(ip).or_insert((0, now));
@@ -72,20 +72,25 @@ impl IpBans {
         let count = *count;
         if count >= PROTOCOL_VIOLATION_BAN_THRESHOLD {
             violations.remove(&ip);
-            state.ban(ip, DEFAULT_BAN, now);
-            log::warn!("peer {ip}: repeated pool protocol violations ({reason}); IP prefix banned for 600 seconds (loopback exempt)");
-        } else {
-            if violations.len() > MAX_PROTOCOL_VIOLATIONS {
-                if let Some(oldest) = violations
-                    .iter()
-                    .min_by_key(|(address, (_, first))| (*first, **address))
-                    .map(|(address, _)| *address)
-                {
-                    violations.remove(&oldest);
-                }
+            let banned = state.ban(ip, DEFAULT_BAN, now);
+            if banned {
+                log::warn!("peer {ip}: repeated pool protocol violations ({reason}); IP prefix banned for 600 seconds");
+            } else {
+                log::warn!("peer {ip}: repeated pool protocol violations ({reason}); connection closed");
             }
-            log::warn!("peer {ip}: {reason}; connection closed ({count}/{PROTOCOL_VIOLATION_BAN_THRESHOLD})");
+            return banned;
         }
+        if violations.len() > MAX_PROTOCOL_VIOLATIONS {
+            if let Some(oldest) = violations
+                .iter()
+                .min_by_key(|(address, (_, first))| (*first, **address))
+                .map(|(address, _)| *address)
+            {
+                violations.remove(&oldest);
+            }
+        }
+        log::warn!("peer {ip}: {reason}; connection closed ({count}/{PROTOCOL_VIOLATION_BAN_THRESHOLD})");
+        false
     }
 
     #[cfg(test)]
@@ -100,13 +105,13 @@ impl IpBans {
 }
 
 impl BanState {
-    fn ban(&mut self, ip: IpAddr, duration: Duration, now: Instant) {
+    fn ban(&mut self, ip: IpAddr, duration: Duration, now: Instant) -> bool {
         let ip = normalize(ip);
         if ip.is_loopback() || duration.is_zero() {
-            return;
+            return false;
         }
         let Some(deadline) = now.checked_add(duration) else {
-            return;
+            return false;
         };
         let entries = &mut self.entries;
         entries.retain(|_, deadline| *deadline > now);
@@ -124,6 +129,7 @@ impl BanState {
             .entry(ip)
             .and_modify(|end| *end = (*end).max(deadline))
             .or_insert(deadline);
+        true
     }
 }
 

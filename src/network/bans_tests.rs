@@ -22,6 +22,26 @@ fn normalized_prefixes_expiry_extension_and_loopback() {
 }
 
 #[test]
+fn protocol_violations_report_active_bans_and_exempt_loopback() {
+    let bans = IpBans::default();
+    let ip = "8.8.8.8".parse().unwrap();
+    let mapped = "::ffff:8.8.8.8".parse().unwrap();
+    assert!(!bans.record_protocol_violation(ip, "malformed handshake"));
+    assert!(!bans.record_protocol_violation(mapped, "malformed handshake"));
+    assert!(bans.record_protocol_violation(ip, "malformed handshake"));
+    assert!(bans.contains(mapped));
+    assert_eq!(bans.pending_violations(ip), 0);
+
+    for loopback in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+        let loopback = loopback.parse().unwrap();
+        for _ in 0..PROTOCOL_VIOLATION_BAN_THRESHOLD {
+            assert!(!bans.record_protocol_violation(loopback, "malformed handshake"));
+        }
+        assert!(!bans.contains(loopback));
+    }
+}
+
+#[test]
 fn full_table_remains_bounded_and_accepts_new_bans() {
     let bans = IpBans::default();
     let now = Instant::now();
