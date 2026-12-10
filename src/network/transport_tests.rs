@@ -106,13 +106,35 @@ async fn raw_client(server: &TestServer) -> TcpStream {
 }
 
 #[tokio::test]
-async fn handshake_validates_pool_and_rejects_self_dials() {
-    let server = TestServer::loopback();
-    let mut wrong = TcpStream::connect(server.address).await.unwrap();
+async fn benign_handshake_exits_leave_ip_unpenalized() {
+    let server = TestServer::new(local_ip());
+    let ip = server.address.ip();
     let mut other = server.pool();
     other[0] ^= 1;
-    wrong.write_all(&greeting(&other, rand::random())).await.unwrap();
-    closed(&mut wrong).await;
+
+    let wrong_pool = greeting(&other, rand::random());
+    let self_dial = greeting(&server.pool(), server.handle.server.node_id);
+    for reply in [wrong_pool, self_dial] {
+        let mut socket = TcpStream::connect(server.address).await.unwrap();
+        socket.write_all(&reply).await.unwrap();
+        closed(&mut socket).await;
+        assert_eq!(server.bans().pending_violations(ip), 0);
+        assert!(!server.bans().contains(ip));
+    }
+
+    let mut partial = TcpStream::connect(server.address).await.unwrap();
+    partial.write_all(&MAGIC).await.unwrap();
+    partial.shutdown().await.unwrap();
+    closed(&mut partial).await;
+    assert_eq!(server.bans().pending_violations(ip), 0);
+    assert!(!server.bans().contains(ip));
+
+    let mut stalled = TcpStream::connect(server.address).await.unwrap();
+    let mut hello = [0; 52];
+    stalled.read_exact(&mut hello).await.unwrap();
+    closed(&mut stalled).await;
+    assert_eq!(server.bans().pending_violations(ip), 0);
+    assert!(!server.bans().contains(ip));
     let result = server
         .handle
         .request_async(
@@ -123,37 +145,45 @@ async fn handshake_validates_pool_and_rejects_self_dials() {
             &server.stop,
         )
         .await;
-    assert!(matches!(result, Err(Error::Invalid("handshake failure"))));
-    assert_eq!(server.bans().pending_violations(server.address.ip()), 2);
-    let _valid = raw_client(&server).await;
+    assert!(matches!(result, Err(Error::Invalid("self-dial"))));
+    assert_eq!(server.bans().pending_violations(ip), 0);
+    assert!(!server.bans().contains(ip));
     assert!(server.handle.dialed_generation(server.address).is_none());
+    assert_eq!(server.handle.connected.load(Ordering::Acquire), 0);
+    let _valid = raw_client(&server).await;
 }
 
 #[tokio::test]
-async fn handshake_timeout_after_malformed_greetings_triggers_ip_ban() {
+async fn malformed_greetings_ban_the_ip_and_close_established_connections() {
     let server = TestServer::new(local_ip());
-    for count in [1, 2] {
+    let ip = server.address.ip();
+    let mut established = raw_client(&server).await;
+    let address = established.local_addr().unwrap();
+    let id = server.handle.inbound_generation(address).unwrap();
+    for count in [1, 2, 0] {
         let mut socket = TcpStream::connect(server.address).await.unwrap();
         let mut invalid = greeting(&server.pool(), rand::random());
         invalid[0] ^= 1;
         socket.write_all(&invalid).await.unwrap();
         closed(&mut socket).await;
-        assert_eq!(server.bans().pending_violations(server.address.ip()), count);
+        assert_eq!(server.bans().pending_violations(ip), count);
+        if count != 0 {
+            assert!(!server.bans().contains(ip));
+            assert!(server.handle.has_connection(address, id));
+        }
     }
 
-    let mut stalled = TcpStream::connect(server.address).await.unwrap();
-    let mut hello = [0; 52];
-    stalled.read_exact(&mut hello).await.unwrap();
-    closed(&mut stalled).await;
-    assert_eq!(server.bans().pending_violations(server.address.ip()), 0);
-
-    let ip = server.address.ip();
     assert_eq!(server.bans().contains(ip), !ip.is_loopback());
-    if !ip.is_loopback() {
+    if ip.is_loopback() {
+        assert!(server.handle.has_connection(address, id));
+    } else {
+        assert_eq!(server.handle.inbound_generation(address), None);
+        assert_eq!(server.handle.connected.load(Ordering::Acquire), 0);
+        closed(&mut established).await;
+
         let mut socket = TcpStream::connect(server.address).await.unwrap();
-        assert_eq!(socket.read(&mut hello).await.unwrap(), 0);
+        assert_eq!(socket.read(&mut [0; 52]).await.unwrap(), 0);
     }
-    assert_eq!(server.handle.connected.load(Ordering::Acquire), 0);
 }
 
 #[tokio::test]
@@ -175,6 +205,43 @@ async fn oversized_or_malformed_frames_close_and_count_toward_ip_ban() {
         server.bans().contains(server.address.ip()),
         !server.address.ip().is_loopback()
     );
+}
+
+#[tokio::test]
+async fn reader_bans_close_established_connections_by_mapped_ipv4_and_ipv6_prefix() {
+    let server = TestServer::loopback();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    // Register test addresses on real sockets so no external IPs need to be bound here.
+    let connect = |ip: &'static str| {
+        let handle = &server.handle;
+        let listener = &listener;
+        async move {
+            let (client, (socket, source)) =
+                tokio::try_join!(TcpStream::connect(endpoint), listener.accept()).unwrap();
+            let address = SocketAddr::new(ip.parse().unwrap(), source.port());
+            let peer = handle.attach(socket, address, false, ()).unwrap();
+            (client, peer)
+        }
+    };
+
+    for (offender, covered, unaffected) in [
+        ("192.0.2.4", "::ffff:192.0.2.4", "192.0.2.5"),
+        ("2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:3::1"),
+    ] {
+        let (mut established, peer) = connect(covered).await;
+        let (_unaffected_socket, other) = connect(unaffected).await;
+        for _ in 0..3 {
+            let (mut socket, _) = connect(offender).await;
+            write_header(&mut socket, 0xff, 0, 0).await;
+            closed(&mut socket).await;
+        }
+
+        assert!(server.bans().contains(peer.address.ip()));
+        assert!(!guard(&server.handle.connections).contains_key(&peer.id));
+        closed(&mut established).await;
+        assert!(server.handle.has_connection(other.address, other.id));
+    }
 }
 
 async fn write_header(socket: &mut TcpStream, kind: u8, id: u32, len: usize) {

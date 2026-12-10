@@ -8,7 +8,7 @@ use crate::{codec::Id, node::Node, storage::Object, Error, Result};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard, TryLockError, Weak,
@@ -72,26 +72,54 @@ fn greeting(pool_id: &Id, node_id: NodeId) -> [u8; 52] {
     bytes
 }
 
-fn valid_greeting(bytes: &[u8; 52], pool_id: &Id, node_id: NodeId) -> bool {
-    bytes[..4] == MAGIC && bytes[4..36] == *pool_id && bytes[36..] != node_id
+#[derive(Debug, thiserror::Error)]
+enum HandshakeError {
+    #[error("malformed handshake")]
+    Malformed,
+    #[error("wrong pool in handshake")]
+    WrongPool,
+    #[error("self-dial")]
+    SelfDial,
+    #[error("{0}")]
+    Io(#[from] io::Error),
+    #[error("handshake timed out")]
+    Timeout,
 }
 
-async fn handshake(socket: &mut TcpStream, pool_id: &Id, node_id: NodeId) -> Result<()> {
-    socket.write_all(&greeting(pool_id, node_id)).await?;
-    let mut peer_hello = [0u8; 52];
-    socket.read_exact(&mut peer_hello).await?;
-    if !valid_greeting(&peer_hello, pool_id, node_id) {
-        return Err(Error::Invalid("handshake failure"));
-    }
-    Ok(())
+async fn handshake(
+    socket: &mut TcpStream,
+    pool_id: &Id,
+    node_id: NodeId,
+) -> std::result::Result<(), HandshakeError> {
+    timeout(HANDSHAKE_TIMEOUT, async {
+        socket.write_all(&greeting(pool_id, node_id)).await?;
+        let mut peer_hello = [0; 52];
+        socket.read_exact(&mut peer_hello).await?;
+        if peer_hello[..4] != MAGIC {
+            return Err(HandshakeError::Malformed);
+        }
+        if peer_hello[4..36] != *pool_id {
+            return Err(HandshakeError::WrongPool);
+        }
+        if peer_hello[36..] == node_id {
+            return Err(HandshakeError::SelfDial);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| HandshakeError::Timeout)?
 }
 
 async fn dial(address: SocketAddr, pool_id: Id, node_id: NodeId) -> Result<TcpStream> {
     let mut socket = TcpStream::connect(address).await?;
     socket.set_nodelay(true)?;
-    timeout(HANDSHAKE_TIMEOUT, handshake(&mut socket, &pool_id, node_id))
-        .await
-        .map_err(|_| Error::PoolRpcTimeout)??;
+    handshake(&mut socket, &pool_id, node_id).await.map_err(|error| match error {
+        HandshakeError::Malformed => Error::Invalid("malformed handshake"),
+        HandshakeError::WrongPool => Error::Invalid("wrong pool in handshake"),
+        HandshakeError::SelfDial => Error::Invalid("self-dial"),
+        HandshakeError::Io(error) => error.into(),
+        HandshakeError::Timeout => Error::PoolRpcTimeout,
+    })?;
     Ok(socket)
 }
 
@@ -369,6 +397,21 @@ impl Handle {
         }
     }
 
+    fn record_protocol_violation(&self, ip: IpAddr, reason: &str) {
+        if !self.server.bans.record_protocol_violation(ip, reason) {
+            return;
+        }
+        let mut connections = guard(&self.connections);
+        let banned: Vec<_> = connections
+            .values()
+            .filter(|peer| self.server.bans.contains(peer.address.ip()))
+            .map(|peer| peer.id)
+            .collect();
+        for id in banned {
+            self.remove_locked(&mut connections, id);
+        }
+    }
+
     pub(super) fn notices(&self, id: Option<ConnectionId>) -> (Vec<Id>, Option<PushedShare>) {
         let connections = guard(&self.connections);
         id.and_then(|id| connections.get(&id)).map_or_else(Default::default, |peer| {
@@ -485,6 +528,9 @@ impl Handle {
             })
         };
         let _dial = gate.lock().await;
+        if self.server.bans.contains(address.ip()) {
+            return Err(Error::Capacity("peer IP banned"));
+        }
         if let Some(peer) = self.connection(address, None) {
             return Ok(peer);
         }
@@ -497,7 +543,7 @@ impl Handle {
         if owner.strong_count() == 0 {
             return Err(Error::Cancelled);
         }
-        Ok(self.attach(socket, address, false, slot))
+        self.attach(socket, address, false, slot)
     }
 
     #[cfg(test)]
@@ -574,13 +620,7 @@ pub(super) fn start_on(
         let _runtime = runtime.enter();
         listeners.into_iter().map(TcpListener::from_std).collect::<io::Result<Vec<_>>>()?
     };
-    // Tests host several independent nodes in one process.
-    #[cfg(not(test))]
-    static NODE_ID: std::sync::LazyLock<NodeId> = std::sync::LazyLock::new(rand::random);
-    #[cfg(test)]
     let node_id = rand::random();
-    #[cfg(not(test))]
-    let node_id = *NODE_ID;
 
     let node = lock(&node)?;
     let server = Arc::new(Server {
@@ -702,15 +742,14 @@ impl Handle {
             let slot = Admission(admitted.clone(), address);
             let handle = self.clone();
             tokio::spawn(async move {
-                let result = timeout(
-                    HANDSHAKE_TIMEOUT,
-                    handshake(&mut socket, &handle.server.pool_id, handle.server.node_id),
-                )
-                .await;
-                if !matches!(result, Ok(Ok(()))) {
-                    handle.server.bans.record_protocol_violation(ip, "handshake failure");
-                } else if !handle.server.bans.contains(ip) {
-                    handle.attach(socket, address, true, slot);
+                match handshake(&mut socket, &handle.server.pool_id, handle.server.node_id).await {
+                    Ok(()) => {
+                        let _ = handle.attach(socket, address, true, slot);
+                    }
+                    Err(HandshakeError::Malformed) => {
+                        handle.record_protocol_violation(ip, "malformed handshake");
+                    }
+                    Err(error) => log::debug!("inbound peer {address}: {error}"),
                 }
             });
         }
@@ -722,7 +761,7 @@ impl Handle {
         address: SocketAddr,
         inbound: bool,
         slot: impl Send + 'static,
-    ) -> Arc<Connection> {
+    ) -> Result<Arc<Connection>> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = ConnectionId(NEXT.fetch_add(1, Ordering::Relaxed));
         let (control, control_rx) = mpsc::channel(16);
@@ -743,6 +782,10 @@ impl Handle {
         });
         {
             let mut connections = guard(&self.connections);
+            // A ban imposed during the handshake must also apply at registration.
+            if self.server.bans.contains(address.ip()) {
+                return Err(Error::Capacity("peer IP banned"));
+            }
             connections.insert(id, peer.clone());
             if inbound {
                 guard(&self.inbound).insert(address, id);
@@ -763,7 +806,7 @@ impl Handle {
                 _ = writer(&mut write, control_rx, bulk_rx) => {},
                 result = handle.reader(peer, read) => {
                     if let Err(Error::Invalid(reason)) = result {
-                        handle.server.bans.record_protocol_violation(address.ip(), reason);
+                        handle.record_protocol_violation(address.ip(), reason);
                     }
                 },
                 _ = handle.gossip(peer) => {},
@@ -773,7 +816,7 @@ impl Handle {
             drop(registration);
             drop(slot);
         });
-        peer
+        Ok(peer)
     }
 
     async fn reader(&self, peer: &Connection, mut read: OwnedReadHalf) -> Result<()> {
