@@ -181,6 +181,7 @@ fn publish_manifest(
     db: Database<Bytes, Bytes>,
     tx: &mut RwTxn<'_>,
     m: &DependencyManifest<'_>,
+    transfer_parent: bool,
 ) -> Result<()> {
     let mut added = m.added.to_vec();
     let mut removed = m.removed.to_vec();
@@ -225,32 +226,42 @@ fn publish_manifest(
     }
 
     let mut next = Vec::with_capacity(base.len() - removed.len() + added.len());
-    let mut added = added.into_iter().peekable();
-    let mut removed = removed.into_iter().peekable();
+    let mut added_iter = added.iter().copied().peekable();
+    let mut removed_iter = removed.iter().copied().peekable();
     for key in base {
-        if removed.next_if_eq(&key).is_some() {
+        if removed_iter.next_if_eq(&key).is_some() {
             continue;
         }
-        while let Some(added_key) = added.next_if(|added_key| *added_key < key) {
+        while let Some(added_key) = added_iter.next_if(|added_key| *added_key < key) {
             next.push(added_key);
         }
         next.push(key);
     }
-    next.extend(added);
+    next.extend(added_iter);
     let mut packed = Vec::with_capacity(next.len() * 33);
     for key in &next {
         packed.extend(key.bytes());
     }
     db.put(tx, &digest_row, &digest)?;
     db.put(tx, &key(b'm', &m.id), &packed)?;
-    change_key_refs(db, tx, &next, true)
+    if transfer_parent {
+        change_key_refs(db, tx, &added, true)?;
+        change_key_refs(db, tx, &removed, false)
+    } else {
+        change_key_refs(db, tx, &next, true)
+    }
+}
+
+fn delete_manifest(db: Database<Bytes, Bytes>, tx: &mut RwTxn<'_>, id: &Id) -> Result<()> {
+    db.delete(tx, &key(b'm', id))?;
+    db.delete(tx, &key(b'd', id))?;
+    Ok(())
 }
 
 fn release_manifest(db: Database<Bytes, Bytes>, tx: &mut RwTxn<'_>, id: &Id) -> Result<()> {
     let keys =
         load_manifest(db, tx, id).map_err(|_| Error::Invalid("dependency root not retained"))?;
-    db.delete(tx, &key(b'm', id))?;
-    db.delete(tx, &key(b'd', id))?;
+    delete_manifest(db, tx, id)?;
     change_key_refs(db, tx, &keys, false)
 }
 
@@ -532,11 +543,22 @@ impl RuntimeStore {
             [head] => Some(head.binding),
             _ => None,
         };
-        let retiring_keys = |tx: &RoTxn<'_, WithoutTls>, binding: &Id| match replacement {
-            Some(kept) => manifest_difference(self.db, tx, binding, &kept),
-            None => load_manifest(self.db, tx, binding),
+        let retire_manifest = |tx: &mut RwTxn<'_>,
+                               released: &mut BTreeSet<RoutingKey>,
+                               binding: &Id,
+                               transferred: bool| {
+            if transferred {
+                // The successor owns the inherited refs. Its removals are already in `released`.
+                return delete_manifest(self.db, tx, binding);
+            }
+            released.extend(match replacement {
+                Some(kept) => manifest_difference(self.db, tx, binding, &kept)?,
+                None => load_manifest(self.db, tx, binding)?,
+            });
+            release_manifest(self.db, tx, binding)
         };
-        for head in batch.heads {
+        let mut transferred_releases = BTreeSet::new();
+        for (index, head) in batch.heads.iter().enumerate() {
             if head.metadata.len() > 4096 {
                 return Err(Error::Invalid("runtime head metadata"));
             }
@@ -582,7 +604,16 @@ impl RuntimeStore {
             if size > self.limits.max_head_keys {
                 return Err(Error::Quota("runtime head quota"));
             }
-            self.retain_manifest_in(
+            let released_parent = head.parent.filter(|id| batch.release_heads.contains(id));
+            let transfer_parent = head.parent.is_some()
+                && parent_binding != Some(head.binding)
+                && (old_binding == parent_binding || released_parent.is_some())
+                && !batch.heads.iter().enumerate().any(|(other_index, other)| {
+                    (other_index != index && other.parent == head.parent)
+                        || released_parent == Some(other.id)
+                })
+                && !manifest_retained(self.db, tx, &head.binding)?;
+            self.retain_manifest(
                 tx,
                 &DependencyManifest {
                     id: head.binding,
@@ -590,10 +621,18 @@ impl RuntimeStore {
                     added: head.added,
                     removed: head.removed,
                 },
+                transfer_parent,
             )?;
             if let Some(old) = old_binding.filter(|old| *old != head.binding) {
-                released.extend(retiring_keys(tx, &old)?);
-                release_manifest(self.db, tx, &old)?;
+                retire_manifest(
+                    tx,
+                    &mut released,
+                    &old,
+                    transfer_parent && Some(old) == parent_binding,
+                )?;
+            }
+            if transfer_parent {
+                transferred_releases.extend(released_parent);
             }
             let mut value = size.to_be_bytes().to_vec();
             value.extend(head.binding);
@@ -606,8 +645,12 @@ impl RuntimeStore {
                     return Err(Error::Invalid("runtime head"));
                 }
                 let binding: Id = value[8..].try_into().unwrap();
-                released.extend(retiring_keys(tx, &binding)?);
-                release_manifest(self.db, tx, &binding)?;
+                retire_manifest(
+                    tx,
+                    &mut released,
+                    &binding,
+                    transferred_releases.contains(id),
+                )?;
                 self.db.delete(tx, &key(b'h', id))?;
                 self.db.delete(tx, &key(b'j', id))?;
                 if self.db.get(tx, RECOVERY_TIP)? == Some(id.as_slice()) {
@@ -729,6 +772,15 @@ impl RuntimeStore {
         tx: &mut RwTxn<'_>,
         manifest: &DependencyManifest<'_>,
     ) -> Result<()> {
+        self.retain_manifest(tx, manifest, false)
+    }
+
+    fn retain_manifest(
+        &self,
+        tx: &mut RwTxn<'_>,
+        manifest: &DependencyManifest<'_>,
+        transfer_parent: bool,
+    ) -> Result<()> {
         // The parent manifest already protects its objects from collection.
         for &routing in manifest.added {
             let value = self
@@ -747,7 +799,7 @@ impl RuntimeStore {
                 }
             }
         }
-        publish_manifest(self.db, tx, manifest)
+        publish_manifest(self.db, tx, manifest, transfer_parent)
     }
     pub(crate) fn release_in(&self, tx: &mut RwTxn<'_>, id: Id) -> Result<()> {
         release_manifest(self.db, tx, &id)

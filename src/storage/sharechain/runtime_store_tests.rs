@@ -381,16 +381,17 @@ fn owned_snapshot_head_binding_replacement_metadata_and_gc_keep() {
     let s = db.runtime_store(limits()).unwrap();
     let k = rk(1);
     let extra = rk(2);
+    let inherited = rk(3);
     s.apply(
         0,
         RuntimeBatch {
-            objects: &[object(k), object(extra)],
+            objects: &[object(k), object(extra), object(inherited)],
             heads: &[RuntimeHead {
                 id: [10; 32],
                 binding: [20; 32],
                 metadata: b"first",
                 parent: None,
-                added: &[k],
+                added: &[k, inherited],
                 removed: &[],
             }],
             ..Default::default()
@@ -416,15 +417,34 @@ fn owned_snapshot_head_binding_replacement_metadata_and_gc_keep() {
     )
     .unwrap();
     let current = s.snapshot().unwrap();
-    assert_eq!(current.head_keys([10; 32]).unwrap(), Some(vec![extra]));
+    assert_eq!(current.head_binding([10; 32]).unwrap(), Some([21; 32]));
+    assert_eq!(current.retained_keys([21; 32]).unwrap(), [extra, inherited]);
+    assert_manifest_released(&current, [20; 32]);
     assert_eq!(
         current.heads(10).unwrap(),
         vec![([10; 32], b"second".to_vec())]
     );
-    assert_eq!(cloned.head_keys([10; 32]).unwrap(), Some(vec![k]));
+    assert_eq!(
+        cloned.head_keys([10; 32]).unwrap(),
+        Some(vec![k, inherited])
+    );
+    assert_routes(
+        &current,
+        &[
+            (k, 0, Some(1)),
+            (extra, 1, Some(0)),
+            (inherited, 1, Some(0)),
+        ],
+    );
     drop(current);
+    assert_eq!(s.collect(900, 900, 10).unwrap().removed, 0);
+    assert_eq!(s.collect(901, 900, 10).unwrap().removed, 1);
+    assert_routes(
+        &s.snapshot().unwrap(),
+        &[(k, 0, None), (extra, 1, Some(0)), (inherited, 1, Some(0))],
+    );
     s.apply(
-        2,
+        902,
         RuntimeBatch {
             release_heads: &[[10; 32]],
             ..Default::default()
@@ -432,7 +452,7 @@ fn owned_snapshot_head_binding_replacement_metadata_and_gc_keep() {
     )
     .unwrap();
     assert_eq!(
-        s.collect_keep(3, 0, 10, &|key| key == extra)
+        s.collect_keep(903, 0, 10, &|key| key == extra)
             .unwrap()
             .removed,
         1
@@ -460,6 +480,32 @@ impl RuntimeSnapshot {
     }
 }
 
+fn assert_routes(snapshot: &RuntimeSnapshot, expected: &[(RoutingKey, u32, Option<u64>)]) {
+    for &(routing, refs, seen) in expected {
+        assert_eq!(snapshot.ref_count(routing).unwrap(), refs, "{routing:?}");
+        assert_eq!(
+            snapshot.object(routing).unwrap().map(|object| object.seen),
+            seen,
+            "{routing:?}"
+        );
+    }
+}
+
+fn assert_manifest_released(snapshot: &RuntimeSnapshot, binding: Id) {
+    snapshot
+        .read(|reader| {
+            for prefix in *b"md" {
+                assert!(reader
+                    .store
+                    .db
+                    .get(reader.txn, &key(prefix, &binding))?
+                    .is_none());
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[test]
 fn flat_manifests_enforce_strict_deltas_and_idempotent_publication() {
     let dir = tempfile::tempdir().unwrap();
@@ -476,6 +522,7 @@ fn flat_manifests_enforce_strict_deltas_and_idempotent_publication() {
             added: &[rk(3), rk(1)],
             removed: &[],
         },
+        false,
     )
     .unwrap();
 
@@ -498,6 +545,7 @@ fn flat_manifests_enforce_strict_deltas_and_idempotent_publication() {
                     added,
                     removed,
                 },
+                false,
             ),
             Err(Error::Invalid("invalid dependency delta"))
         ));
@@ -511,7 +559,7 @@ fn flat_manifests_enforce_strict_deltas_and_idempotent_publication() {
         added: &[rk(4), rk(2)],
         removed: &[rk(1)],
     };
-    publish_manifest(store.db, &mut tx, &manifest).unwrap();
+    publish_manifest(store.db, &mut tx, &manifest, false).unwrap();
     assert_eq!(
         load_manifest(store.db, &tx, &child).unwrap(),
         [rk(2), rk(3), rk(4)]
@@ -519,10 +567,10 @@ fn flat_manifests_enforce_strict_deltas_and_idempotent_publication() {
     release_manifest(store.db, &mut tx, &parent).unwrap();
     let sorted_added = [rk(2), rk(4)];
     manifest.added = &sorted_added;
-    publish_manifest(store.db, &mut tx, &manifest).unwrap();
+    publish_manifest(store.db, &mut tx, &manifest, false).unwrap();
     manifest.removed = &[];
     assert!(matches!(
-        publish_manifest(store.db, &mut tx, &manifest),
+        publish_manifest(store.db, &mut tx, &manifest, false),
         Err(Error::Invalid("immutable dependency manifest changed"))
     ));
     release_manifest(store.db, &mut tx, &child).unwrap();
@@ -776,20 +824,137 @@ fn collection_keeps_up_with_sustained_head_updates() {
 }
 
 #[test]
-fn released_head_objects_receive_serving_grace() {
+fn extending_and_releasing_a_head_transfers_refs_and_preserves_serving_grace() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let runtime = db.runtime_store(limits()).unwrap();
+    let [removed, inherited, added, covered] = [rk(1), rk(2), rk(3), rk(4)];
+    let parent = [1; 32];
+    let parent_binding = [3; 32];
+    let child = [2; 32];
+    let child_binding = [4; 32];
+    let other_head = [5; 32];
+    let other_binding = [6; 32];
+    let selected = RuntimeRevision {
+        generation: 1,
+        tip: Some(parent),
+        ..Default::default()
+    };
     runtime
         .apply(
             1,
             RuntimeBatch {
-                objects: &[object(rk(1)), object(rk(2))],
+                objects: &[removed, inherited, covered].map(object),
+                heads: &[
+                    RuntimeHead {
+                        id: parent,
+                        binding: parent_binding,
+                        parent: None,
+                        added: &[removed, inherited],
+                        removed: &[],
+                        metadata: b"parent",
+                    },
+                    RuntimeHead {
+                        id: other_head,
+                        binding: other_binding,
+                        parent: None,
+                        added: &[inherited, covered],
+                        removed: &[],
+                        metadata: b"covered",
+                    },
+                ],
+                selection: Some((RuntimeRevision::default(), selected)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_routes(
+        &runtime.snapshot().unwrap(),
+        &[
+            (removed, 1, Some(1)),
+            (inherited, 2, Some(1)),
+            (covered, 1, Some(1)),
+        ],
+    );
+    let next = RuntimeRevision {
+        generation: 2,
+        tip: Some(child),
+        ..selected
+    };
+    runtime
+        .apply(
+            1000,
+            RuntimeBatch {
+                objects: &[object(added)],
                 heads: &[RuntimeHead {
-                    id: [1; 32],
-                    binding: [3; 32],
+                    id: child,
+                    binding: child_binding,
+                    parent: Some(parent),
+                    added: &[added],
+                    removed: &[removed],
+                    metadata: b"child",
+                }],
+                release_heads: &[parent, other_head],
+                selection: Some((selected, next)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let snapshot = runtime.snapshot().unwrap();
+    assert_eq!(snapshot.revision().unwrap(), next);
+    assert_eq!(snapshot.heads(10).unwrap(), [(child, b"child".to_vec())]);
+    assert_eq!(
+        snapshot.retained_keys(child_binding).unwrap(),
+        [inherited, added]
+    );
+    assert_manifest_released(&snapshot, parent_binding);
+    assert_manifest_released(&snapshot, other_binding);
+    assert_eq!(
+        snapshot
+            .read(|reader| Ok(reader.store.db.prefix_iter(reader.txn, b"j")?.count()))
+            .unwrap(),
+        1
+    );
+    assert_routes(
+        &snapshot,
+        &[
+            (removed, 0, Some(1000)),
+            (inherited, 1, Some(1)),
+            (added, 1, Some(1000)),
+            (covered, 0, Some(1000)),
+        ],
+    );
+    drop(snapshot);
+    assert_eq!(runtime.collect(1899, 900, 10).unwrap().removed, 0);
+    assert_eq!(runtime.collect(1900, 900, 10).unwrap().removed, 2);
+    assert_routes(
+        &runtime.snapshot().unwrap(),
+        &[
+            (removed, 0, None),
+            (inherited, 1, Some(1)),
+            (added, 1, Some(1000)),
+            (covered, 0, None),
+        ],
+    );
+}
+
+#[test]
+fn shared_parent_in_a_release_batch_leaves_independent_branch_refs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let runtime = db.runtime_store(limits()).unwrap();
+    let [shared, left_only, right_only, obsolete] = [rk(1), rk(2), rk(3), rk(4)];
+    let [parent, left, right] = [[1; 32], [2; 32], [3; 32]];
+    runtime
+        .apply(
+            1,
+            RuntimeBatch {
+                objects: &[shared, left_only, right_only, obsolete].map(object),
+                heads: &[RuntimeHead {
+                    id: parent,
+                    binding: parent,
                     parent: None,
-                    added: &[rk(1), rk(2)],
+                    added: &[shared, left_only, right_only, obsolete],
                     removed: &[],
                     metadata: &[],
                 }],
@@ -801,47 +966,193 @@ fn released_head_objects_receive_serving_grace() {
         .apply(
             1000,
             RuntimeBatch {
-                heads: &[RuntimeHead {
-                    id: [2; 32],
-                    binding: [4; 32],
-                    parent: Some([1; 32]),
-                    added: &[],
-                    removed: &[rk(1)],
-                    metadata: &[],
-                }],
-                release_heads: &[[1; 32]],
+                heads: &[
+                    RuntimeHead {
+                        id: left,
+                        binding: left,
+                        parent: Some(parent),
+                        added: &[],
+                        removed: &[right_only, obsolete],
+                        metadata: &[],
+                    },
+                    RuntimeHead {
+                        id: right,
+                        binding: right,
+                        parent: Some(parent),
+                        added: &[],
+                        removed: &[left_only, obsolete],
+                        metadata: &[],
+                    },
+                ],
+                release_heads: &[parent],
                 ..Default::default()
             },
         )
         .unwrap();
-    assert_eq!(
-        runtime
-            .snapshot()
-            .unwrap()
-            .object(rk(1))
-            .unwrap()
-            .unwrap()
-            .seen,
-        1000
+    let snapshot = runtime.snapshot().unwrap();
+    assert_eq!(snapshot.retained_keys(left).unwrap(), [shared, left_only]);
+    assert_eq!(snapshot.retained_keys(right).unwrap(), [shared, right_only]);
+    assert_manifest_released(&snapshot, parent);
+    assert_routes(
+        &snapshot,
+        &[
+            (shared, 2, Some(1)),
+            (left_only, 1, Some(1)),
+            (right_only, 1, Some(1)),
+            (obsolete, 0, Some(1000)),
+        ],
     );
-    assert_eq!(
-        runtime
-            .snapshot()
-            .unwrap()
-            .object(rk(2))
-            .unwrap()
-            .unwrap()
-            .seen,
-        1
+    drop(snapshot);
+    runtime
+        .apply(
+            1010,
+            RuntimeBatch {
+                release_heads: &[left],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_routes(
+        &runtime.snapshot().unwrap(),
+        &[
+            (shared, 1, Some(1010)),
+            (left_only, 0, Some(1010)),
+            (right_only, 1, Some(1)),
+            (obsolete, 0, Some(1000)),
+        ],
     );
-    assert_eq!(runtime.collect(1001, 900, 10).unwrap().removed, 0);
     assert_eq!(runtime.collect(1900, 900, 10).unwrap().removed, 1);
-    assert!(runtime
-        .snapshot()
-        .unwrap()
-        .object(rk(2))
-        .unwrap()
-        .is_some());
+    assert_eq!(runtime.collect(1910, 900, 10).unwrap().removed, 1);
+    assert_routes(
+        &runtime.snapshot().unwrap(),
+        &[
+            (shared, 1, Some(1010)),
+            (left_only, 0, None),
+            (right_only, 1, Some(1)),
+            (obsolete, 0, None),
+        ],
+    );
+}
+
+#[test]
+fn transferring_a_recovery_head_preserves_the_rollback_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let runtime = db.runtime_store(limits()).unwrap();
+    let [inherited, checkpoint_only, added] = [rk(1), rk(2), rk(3)];
+    let [parent, child] = [[1; 32], [2; 32]];
+    let selected = RuntimeRevision {
+        generation: 1,
+        tip: Some(parent),
+        ..Default::default()
+    };
+    runtime
+        .apply(
+            1,
+            RuntimeBatch {
+                objects: &[inherited, checkpoint_only, added].map(object),
+                heads: &[RuntimeHead {
+                    id: parent,
+                    binding: parent,
+                    parent: None,
+                    added: &[inherited, checkpoint_only],
+                    removed: &[],
+                    metadata: &[],
+                }],
+                selection: Some((RuntimeRevision::default(), selected)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let deselected = RuntimeRevision {
+        generation: 2,
+        tip: None,
+        ..selected
+    };
+    runtime
+        .apply_with(
+            10,
+            RuntimeBatch {
+                selection: Some((selected, deselected)),
+                ..Default::default()
+            },
+            |tx| runtime.replace_rollback_in(tx, Some((parent, parent))),
+        )
+        .unwrap();
+    let snapshot = runtime.snapshot().unwrap();
+    assert_eq!(snapshot.recovery_tip().unwrap(), Some(parent));
+    assert_eq!(snapshot.rollback_tip().unwrap(), Some(parent));
+    assert_routes(
+        &snapshot,
+        &[
+            (inherited, 2, Some(1)),
+            (checkpoint_only, 2, Some(1)),
+            (added, 0, Some(1)),
+        ],
+    );
+    drop(snapshot);
+    runtime
+        .apply(
+            1000,
+            RuntimeBatch {
+                heads: &[RuntimeHead {
+                    id: child,
+                    binding: child,
+                    parent: Some(parent),
+                    added: &[added],
+                    removed: &[checkpoint_only],
+                    metadata: &[],
+                }],
+                release_heads: &[parent],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let snapshot = runtime.snapshot().unwrap();
+    assert_eq!(snapshot.revision().unwrap(), deselected);
+    assert_eq!(snapshot.recovery_tip().unwrap(), None);
+    assert_eq!(snapshot.rollback_tip().unwrap(), Some(parent));
+    assert_manifest_released(&snapshot, parent);
+    assert_eq!(
+        snapshot.retained_keys(rollback_owner()).unwrap(),
+        [inherited, checkpoint_only]
+    );
+    assert_eq!(snapshot.retained_keys(child).unwrap(), [inherited, added]);
+    assert_routes(
+        &snapshot,
+        &[
+            (inherited, 2, Some(1)),
+            (checkpoint_only, 1, Some(1000)),
+            (added, 1, Some(1)),
+        ],
+    );
+    drop(snapshot);
+    assert_eq!(runtime.collect(1900, 900, 10).unwrap().removed, 0);
+    runtime
+        .apply_with(1900, RuntimeBatch::default(), |tx| {
+            runtime.replace_rollback_in(tx, None)
+        })
+        .unwrap();
+    assert_routes(
+        &runtime.snapshot().unwrap(),
+        &[
+            (inherited, 1, Some(1)),
+            (checkpoint_only, 0, Some(1000)),
+            (added, 1, Some(1)),
+        ],
+    );
+    assert_eq!(runtime.collect(1900, 900, 10).unwrap().removed, 1);
+    let snapshot = runtime.snapshot().unwrap();
+    assert_eq!(snapshot.rollback_tip().unwrap(), None);
+    assert_manifest_released(&snapshot, rollback_owner());
+    assert_routes(
+        &snapshot,
+        &[
+            (inherited, 1, Some(1)),
+            (checkpoint_only, 0, None),
+            (added, 1, Some(1)),
+        ],
+    );
 }
 
 #[test]
