@@ -259,30 +259,43 @@ impl Client {
         stop: &AtomicBool,
         turns: usize,
     ) -> Result<usize> {
-        let kind = {
-            let guard = lock(node)?;
-            if guard.profile.pool_id != self.pool_id {
+        let pool_id = self.pool_id;
+        let needs_handle = self.handle.is_none();
+        let mut anchor = self.last_local_anchor.clone();
+        let local = node.clone();
+        let (kind, handle, selected, reorg, anchor) = tokio::task::spawn_blocking(move || {
+            let guard = lock(&local)?;
+            if guard.profile.pool_id != pool_id {
                 return Err(Error::Invalid("client pool identity"));
             }
-            if self.handle.is_none() {
-                self.handle = Some(
+            let handle = if needs_handle {
+                Some(
                     guard
                         .transport
                         .clone()
                         .ok_or(Error::Capacity("pool transport is not running"))?,
-                );
-            }
+                )
+            } else {
+                None
+            };
+            let kind = guard.profile.network;
+            grin_core::global::set_local_chain_type(kind);
             let selected = guard.selected_tip().is_some();
-            let lost_selection =
-                std::mem::replace(&mut self.last_local_selected, selected) && !selected;
             let reorg =
-                observe_native_reorg(&guard.chain, &guard.profile, &mut self.last_local_anchor)
-                    .unwrap_or(false);
-            if lost_selection || reorg {
-                self.heads_refresh = HeadsRefresh::Scheduled(Instant::now());
-            }
-            guard.profile.network
-        };
+                observe_native_reorg(&guard.chain, &guard.profile, &mut anchor).unwrap_or(false);
+            Ok((kind, handle, selected, reorg, anchor))
+        })
+        .await
+        .expect("pool peer work failed")?;
+        if let Some(handle) = handle {
+            self.handle = Some(handle);
+        }
+        self.last_local_anchor = anchor;
+        let lost_selection =
+            std::mem::replace(&mut self.last_local_selected, selected) && !selected;
+        if lost_selection || reorg {
+            self.heads_refresh = HeadsRefresh::Scheduled(Instant::now());
+        }
         let result = acquire_turns_async(self, node, stop, turns, kind).await;
         if matches!(
             result,
@@ -300,17 +313,34 @@ impl Client {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
     }
+    fn current_observation(&self) -> Option<(ConnectionId, Option<Id>)> {
+        self.observed_selection
+            .filter(|(connection, _)| self.generation == Some(*connection))
+    }
+    #[cfg(test)]
     fn verified_connection(&self, node: &Arc<Mutex<Node>>) -> Result<Option<ConnectionId>> {
-        let Some((connection, tip)) = self.observed_selection else {
+        let Some((connection, tip)) = self.current_observation() else {
             return Ok(None);
         };
-        if self.generation != Some(connection) {
-            return Ok(None);
-        }
         Ok(match tip {
             Some(tip) => lock(node)?.knows_head(tip).then_some(connection),
             None => Some(connection),
         })
+    }
+    async fn verified_connection_async(
+        &self,
+        node: &Arc<Mutex<Node>>,
+    ) -> Result<Option<ConnectionId>> {
+        let Some((connection, tip)) = self.current_observation() else {
+            return Ok(None);
+        };
+        let Some(tip) = tip else {
+            return Ok(Some(connection));
+        };
+        let node = node.clone();
+        tokio::task::spawn_blocking(move || Ok(lock(&node)?.knows_head(tip).then_some(connection)))
+            .await
+            .expect("pool peer work failed")
     }
     fn disconnect(&self) {
         if let (Some(handle), Some(connection)) = (&self.handle, self.generation) {
@@ -682,6 +712,12 @@ async fn run_peer_work<T: Send + 'static>(
     .expect("pool peer work failed")
 }
 
+enum PeerTurnOutcome {
+    Idle,
+    Fetch(Key),
+    Validated(Result<EvaluationProgress>),
+}
+
 async fn acquire_turns_async(
     session: &mut Client,
     node: &Arc<Mutex<Node>>,
@@ -696,7 +732,7 @@ async fn acquire_turns_async(
     let use_notice = noticed
         && matches!(session.heads_refresh, HeadsRefresh::Scheduled(_))
         && session.has_live_generation()
-        && session.verified_connection(node)?.is_some();
+        && session.verified_connection_async(node).await?.is_some();
     let mut staged = None;
     if let Some(pushed) = pushed.filter(|_| use_notice) {
         let tip = pushed.core.key.id;
@@ -742,23 +778,28 @@ async fn acquire_turns_async(
             tips.push(tip);
         }
     } else if use_notice {
-        let node = lock(node)?;
-        let mut probe = None;
-        for (index, &tip) in tips.iter().enumerate() {
-            if node.knows_head(tip) {
-                continue;
+        let node = node.clone();
+        tips = run_peer_work(kind, move || -> Result<_> {
+            let node = lock(&node)?;
+            let mut probe = None;
+            for (index, &tip) in tips.iter().enumerate() {
+                if node.knows_head(tip) {
+                    continue;
+                }
+                probe.get_or_insert(index);
+                if !node.peer_tip_is_low_priority(tip)? {
+                    probe = Some(index);
+                    break;
+                }
             }
-            probe.get_or_insert(index);
-            if !node.peer_tip_is_low_priority(tip)? {
-                probe = Some(index);
-                break;
+            if let Some(index) = probe {
+                tips.swap(0, index);
             }
-        }
-        if let Some(index) = probe {
-            tips.swap(0, index);
-        }
-        // A notice may start one probe. Prefer an ordinary tip when possible.
-        tips.truncate(usize::from(probe.is_some()));
+            // A notice may start one probe. Prefer an ordinary tip when possible.
+            tips.truncate(usize::from(probe.is_some()));
+            Ok(tips)
+        })
+        .await?;
     } else {
         tips.clear();
     }
@@ -769,24 +810,25 @@ async fn acquire_turns_async(
     for tip in tips.into_iter().rev() {
         session.remember_tip(tip);
     }
-    let mut seen = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    let active = lock(node)?.acquisition_heads()?;
-    // Try this peer's selection before acquisitions from other branches.
-    for tip in preferred
-        .into_iter()
-        .chain(active)
-        .chain(session.pending.iter().copied())
-    {
-        if seen.insert(tip) {
-            queue.push_back(tip);
-        }
-    }
-    {
-        let guard = lock(node)?;
+    let local = node.clone();
+    let mut pending = session.pending.clone();
+    let (mut queue, pending) = run_peer_work(kind, move || -> Result<_> {
+        let guard = lock(&local)?;
+        let active = guard.acquisition_heads()?;
+        let mut seen = BTreeSet::new();
+        // Try this peer's selection before acquisitions from other branches.
+        let mut queue: VecDeque<_> = preferred
+            .into_iter()
+            .chain(active)
+            .chain(pending.iter().copied())
+            .filter(|&tip| seen.insert(tip))
+            .collect();
         queue.retain(|tip| !guard.knows_head(*tip) || guard.has_pending_native_winner(*tip));
-        session.pending.retain(|tip| !guard.knows_head(*tip));
-    }
+        pending.retain(|tip| !guard.knows_head(*tip));
+        Ok((queue, pending))
+    })
+    .await?;
+    session.pending = pending;
     if let Some(cursor) = session.sync_cursor {
         if let Some(pivot) = queue.iter().position(|tip| *tip == cursor) {
             queue.rotate_left((pivot + 1) % queue.len());
@@ -816,30 +858,41 @@ async fn acquire_turns_async(
         if turns >= max_turns.min(256) || started.elapsed() > Duration::from_secs(3) {
             break;
         }
-        let action = {
-            let mut node = lock(node)?;
-            // A just-fetched core can land here again with its priority known.
-            // Spend time on its branch only after the ordinary queue drains.
-            if !low && node.peer_tip_is_low_priority(tip)? {
-                low_priority.push_back(tip);
-                continue;
-            }
-            node.prepare_peer_turn(tip)?
+        let local = node.clone();
+        let outcome = run_peer_work(kind, move || -> Result<_> {
+            let turn = {
+                let mut guard = lock(&local)?;
+                // A just-fetched core can land here again with its priority known.
+                // Spend time on its branch only after the ordinary queue drains.
+                if !low && guard.peer_tip_is_low_priority(tip)? {
+                    return Ok(None);
+                }
+                guard.prepare_peer_turn(tip)?
+            };
+            Ok(Some(match turn {
+                PeerTurn::Idle => PeerTurnOutcome::Idle,
+                PeerTurn::Fetch(key) => PeerTurnOutcome::Fetch(key),
+                PeerTurn::Validate(turn) => {
+                    let (turn, outcome) = (*turn).run();
+                    // Complete the owned turn even if the peer task is dropped.
+                    PeerTurnOutcome::Validated(
+                        lock(&local).and_then(|mut guard| guard.finish_turn(turn, outcome)),
+                    )
+                }
+            }))
+        })
+        .await?;
+        let Some(outcome) = outcome else {
+            low_priority.push_back(tip);
+            continue;
         };
         session.sync_cursor = Some(tip);
         turns += 1;
-        let missing = match action {
-            PeerTurn::Idle => continue,
-            PeerTurn::Fetch(key) => key,
-            PeerTurn::Validate(turn) => {
+        let missing = match outcome {
+            PeerTurnOutcome::Idle => continue,
+            PeerTurnOutcome::Fetch(key) => key,
+            PeerTurnOutcome::Validated(outcome) => {
                 used_low_turn |= low;
-                let node = node.clone();
-                let outcome = run_peer_work(kind, move || {
-                    let (turn, outcome) = (*turn).run();
-                    // Complete the owned turn even if the peer task is dropped.
-                    lock(&node)?.finish_turn(turn, outcome)
-                })
-                .await;
                 match outcome {
                     Ok(EvaluationProgress::Known) => continue,
                     Ok(EvaluationProgress::Ready(_)) => {
@@ -871,7 +924,12 @@ async fn acquire_turns_async(
                 }
             }
         };
-        let request = lock(node)?.request_missing(tip, session.address, missing);
+        let local = node.clone();
+        let address = session.address;
+        let request = run_peer_work(kind, move || {
+            lock(&local)?.request_missing(tip, address, missing)
+        })
+        .await;
         let (request, lease) = match request {
             Ok(Some(request)) => request,
             Ok(None) | Err(Error::Cancelled) => continue,

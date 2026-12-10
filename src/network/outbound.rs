@@ -119,7 +119,7 @@ impl Connections {
         })
     }
 
-    async fn tick(&mut self, now: Instant) -> Result<()> {
+    async fn tick(&mut self, now: Instant) {
         let reorg = observe_native_reorg(&self.chain, &self.profile, &mut self.last_local_anchor)
             .unwrap_or(false);
         let inbound = self
@@ -262,7 +262,7 @@ impl Connections {
             .take(inbound_slots)
             .collect();
         for (address, generation) in arrivals {
-            self.connect(address, now, Some(generation))?;
+            self.connect(address, now, Some(generation));
         }
 
         let verified = {
@@ -286,7 +286,7 @@ impl Connections {
             .saturating_sub(self.peers.len() + self.retired_outbound.len());
         let slots = OUTBOUND_PENDING.saturating_sub(pending).min(worker_slots);
         if slots == 0 {
-            return Ok(());
+            return;
         }
         let mut attempts = OUTBOUND_PEERS.saturating_sub(self.peers.len());
         if attempts == 0
@@ -322,9 +322,8 @@ impl Connections {
             .unwrap_or_else(|e| e.into_inner())
             .targets(crate::unix_now_i64(), &outbound, attempts.min(slots), verified == 0);
         for address in targets {
-            self.connect(address, now, None)?;
+            self.connect(address, now, None);
         }
-        Ok(())
     }
 
     fn retire_outbound(&mut self, address: SocketAddr, generation: Option<ConnectionId>) {
@@ -336,13 +335,7 @@ impl Connections {
         }
     }
 
-    fn connect(
-        &mut self,
-        address: SocketAddr,
-        now: Instant,
-        inbound: Option<ConnectionId>,
-    ) -> Result<()> {
-        let pool_id = lock(&self.node)?.profile.pool_id;
+    fn connect(&mut self, address: SocketAddr, now: Instant, inbound: Option<ConnectionId>) {
         if inbound.is_none() {
             self.book
                 .write()
@@ -353,7 +346,7 @@ impl Connections {
         let ready = self.send.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
-        let mut client = Client::new(address, pool_id);
+        let mut client = Client::new(address, self.profile.pool_id);
         let transport = self.transport.clone();
         let book = self.book.clone();
         let verified_outbound = self.verified_outbound.clone();
@@ -374,9 +367,8 @@ impl Connections {
                     .last_download(client.generation)
                     .is_some_and(|downloaded| Some(downloaded) != previous_download);
                 let verified = match result {
-                    Ok(_)
-                    | Err(Error::Capacity(_) | Error::EvaluationTime) => {
-                        client.verified_connection(&node).ok().flatten()
+                    Ok(_) | Err(Error::Capacity(_) | Error::EvaluationTime) => {
+                        client.verified_connection_async(&node).await.ok().flatten()
                     }
                     _ => None,
                 };
@@ -448,7 +440,6 @@ impl Connections {
                 progress,
             },
         );
-        Ok(())
     }
 
     fn stop_all(&self) {
@@ -523,20 +514,21 @@ pub(crate) fn maintain(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>) -> Result<
 }
 
 pub(crate) async fn maintain_async(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>) -> Result<()> {
-    let mut connections = Connections::new(node, Instant::now())?;
+    let now = Instant::now();
+    let mut connections = tokio::task::spawn_blocking(move || Connections::new(node, now))
+        .await
+        .expect("pool outbound setup failed")?;
     let mut interval = tokio::time::interval(Duration::from_millis(100));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let result = loop {
+    loop {
         interval.tick().await;
         if stop.load(Ordering::Acquire) {
-            break Ok(());
+            break;
         }
-        if let Err(error) = connections.tick(Instant::now()).await {
-            break Err(error);
-        }
-    };
+        connections.tick(Instant::now()).await;
+    }
     connections.shutdown().await;
-    result
+    Ok(())
 }
 
 #[cfg(test)]
