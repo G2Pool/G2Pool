@@ -55,16 +55,11 @@ impl TestConnections {
         })
     }
 
-    fn tick(&mut self, now: Instant) -> Result<()> {
+    fn tick(&mut self, now: Instant) {
         self.runtime.block_on(self.manager.tick(now))
     }
 
-    fn connect(
-        &mut self,
-        address: SocketAddr,
-        now: Instant,
-        inbound: Option<ConnectionId>,
-    ) -> Result<()> {
+    fn connect(&mut self, address: SocketAddr, now: Instant, inbound: Option<ConnectionId>) {
         let _runtime = self.runtime.enter();
         self.manager.connect(address, now, inbound)
     }
@@ -109,6 +104,49 @@ impl DerefMut for TestConnections {
 }
 
 #[test]
+fn peer_sync_leaves_tokio_worker_responsive_while_node_is_locked() {
+    let (node, _signer, _wallet, _dir) = crate::node::tests::setup();
+    let pool_id = node.profile.pool_id;
+    let node = Arc::new(Mutex::new(node));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_time()
+        .build()
+        .unwrap();
+    let guard = node.lock().unwrap();
+    let (started, start) = std::sync::mpsc::channel();
+    let sync = runtime.spawn({
+        let node = node.clone();
+        async move {
+            let mut client = Client::new("127.0.0.1:3417".parse().unwrap(), pool_id);
+            let stop = AtomicBool::new(false);
+            started.send(()).unwrap();
+            client.synchronize_async(&node, &stop).await
+        }
+    });
+    let timeout = Duration::from_secs(2);
+    start.recv_timeout(timeout).unwrap();
+
+    // Sync starts in the same poll that signals readiness. If it parks the sole
+    // worker, the lock-holding thread can still time out and report the failure.
+    let (timer, fired) = std::sync::mpsc::channel();
+    runtime.spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let _ = timer.send(());
+    });
+    let responsive = fired.recv_timeout(timeout);
+    let sync_pending = !sync.is_finished();
+    drop(guard);
+
+    responsive.expect("Tokio timer stalled while peer sync waited for the node lock");
+    assert!(sync_pending);
+    assert!(matches!(
+        runtime.block_on(sync).unwrap(),
+        Err(Error::Capacity("pool transport is not running"))
+    ));
+}
+
+#[test]
 fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exchange() {
     let (left, _left_signer, _left_wallet, _left_dir) = crate::node::tests::setup();
     let (right, _right_signer, _right_wallet, _right_dir) = crate::node::tests::setup();
@@ -125,12 +163,12 @@ fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exc
     let honest = servers.start(Arc::new(Mutex::new(honest)), [127, 43, 0, 1]);
     let mut connections = TestConnections::new(left.clone(), Instant::now()).unwrap();
     connections.next_probe = Instant::now();
-    connections.tick(Instant::now()).unwrap();
+    connections.tick(Instant::now());
     assert!(connections.peers.is_empty());
     assert!(connections.next_probe > Instant::now());
     lock(&left).unwrap().peers.write().unwrap().seed(addresses[0]).unwrap();
     wait_until(|| {
-        connections.tick(Instant::now()).unwrap();
+        connections.tick(Instant::now());
         connections
             .peers
             .get(&addresses[0])
@@ -138,14 +176,14 @@ fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exc
     });
     let first = connections.peers[&addresses[0]].generation;
     connections.next_probe = Instant::now();
-    connections.tick(Instant::now()).unwrap();
+    connections.tick(Instant::now());
     assert_eq!(connections.peers.len(), 1);
     assert_eq!(connections.peers[&addresses[0]].generation, first);
     for address in &addresses[1..OUTBOUND_PEERS] {
         lock(&left).unwrap().peers.write().unwrap().seed(*address).unwrap();
     }
     wait_until(|| {
-        connections.tick(Instant::now()).unwrap();
+        connections.tick(Instant::now());
         assert!(
             connections
                 .peers
@@ -163,7 +201,7 @@ fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exc
     });
     let original: Vec<_> = connections.peers.keys().copied().collect();
     connections.next_probe = Instant::now();
-    connections.tick(Instant::now()).unwrap();
+    connections.tick(Instant::now());
     assert_eq!(
         connections.peers.keys().copied().collect::<Vec<_>>(),
         original
@@ -178,12 +216,12 @@ fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exc
     for _ in 0..OUTBOUND_PENDING {
         let now = Instant::now();
         connections.next_probe = now;
-        connections.tick(now).unwrap();
+        connections.tick(now);
     }
     // A periodic probe that comes due with every pending slot occupied stays due.
     let due = Instant::now();
     connections.next_probe = due;
-    connections.tick(due).unwrap();
+    connections.tick(due);
     assert_eq!(connections.next_probe, due);
     wait_until(|| {
         connections.transport.connected.load(Ordering::Acquire) == OUTBOUND_PEERS + OUTBOUND_PENDING
@@ -214,7 +252,7 @@ fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exc
         peer.progress.lock().unwrap().download = Some((generation, expired));
     }
     connections.next_probe = expired + peer_interval();
-    connections.tick(expired).unwrap();
+    connections.tick(expired);
     assert_eq!(
         connections.peers.keys().copied().collect::<Vec<_>>(),
         original
@@ -251,16 +289,16 @@ fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exc
     let peer = &connections.peers[&addresses[0]];
     let generation = peer.generation.unwrap();
     peer.progress.lock().unwrap().heads = Some((generation, HeadsReply::Tips(now)));
-    connections.tick(now).unwrap();
+    connections.tick(now);
     assert_eq!(connections.next_probe, scheduled);
     let peer = &connections.peers[&addresses[0]];
     peer.progress.lock().unwrap().heads = Some((generation, HeadsReply::Busy));
-    connections.tick(now).unwrap();
+    connections.tick(now);
     let expedited = now + UNRESPONSIVE_PROBE_DELAY;
     assert_eq!(connections.next_probe, expedited);
     assert!(!connections.peers.contains_key(&honest));
     let now = expedited;
-    connections.tick(now).unwrap();
+    connections.tick(now);
     assert_eq!(connections.verified_outbound.read().unwrap().len(), OUTBOUND_PEERS);
     let ready = connections.recv_ready(honest);
     let generation = ready.1;
@@ -288,7 +326,7 @@ fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exc
             .then_some((generation, now));
     }
     connections.next_probe = now + peer_interval();
-    connections.tick(now).unwrap();
+    connections.tick(now);
     assert_eq!(connections.peers[&honest].generation, Some(generation));
     assert_eq!(connections.peers.len(), OUTBOUND_PEERS);
     assert!(!connections.peers.contains_key(&silent));
@@ -316,10 +354,10 @@ fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exc
         peer.progress.lock().unwrap().bulk_until = (*address != honest)
             .then(|| (peer.generation.unwrap(), now + super::super::transport::MAX_BULK_TIMEOUT));
     }
-    connections.connect(same_route, now, None).unwrap();
+    connections.connect(same_route, now, None);
     let ready = connections.recv_ready(same_route);
     connections.send.try_send(ready).unwrap();
-    connections.tick(now).unwrap();
+    connections.tick(now);
     assert!(!connections.peers.contains_key(&same_route));
     assert_eq!(connections.peers[&honest].generation, honest_generation);
     assert_eq!(connections.peers.len(), OUTBOUND_PEERS);
@@ -335,11 +373,11 @@ fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exc
             peer.progress.lock().unwrap().download =
                 (*address != honest).then(|| (peer.generation.unwrap(), now));
         }
-        connections.connect(candidate, now, None).unwrap();
+        connections.connect(candidate, now, None);
         let ready = connections.recv_ready(candidate);
         let generation = ready.1;
         connections.send.try_send(ready).unwrap();
-        connections.tick(now).unwrap();
+        connections.tick(now);
         assert_eq!(connections.peers[&candidate].generation, Some(generation));
         assert_eq!(connections.peers[&honest].generation, honest_generation);
         assert_eq!(connections.peers.len(), OUTBOUND_PEERS);
@@ -373,7 +411,7 @@ fn busy_bootstrap_seeds_make_room_for_a_known_alternate() {
     }
     let started = Instant::now();
     let mut connections = TestConnections::new(target, started).unwrap();
-    connections.tick(started).unwrap();
+    connections.tick(started);
     assert!(seeds
         .iter()
         .all(|seed| connections.peers.contains_key(seed)));
@@ -400,14 +438,14 @@ fn busy_bootstrap_seeds_make_room_for_a_known_alternate() {
             .collect(),
     );
     let flight = slow_client.track_bulk(&request).unwrap();
-    connections.tick(idle_at).unwrap();
+    connections.tick(idle_at);
     assert!(connections.peers.contains_key(&slow));
     assert!(connections.peers.contains_key(&alternate));
     drop(flight);
-    connections.tick(idle_at).unwrap();
+    connections.tick(idle_at);
     assert!(!connections.peers.contains_key(&slow));
     wait_until(|| {
-        connections.tick(Instant::now()).unwrap();
+        connections.tick(Instant::now());
         connections
             .peers
             .get(&alternate)
@@ -446,10 +484,10 @@ fn inbound_miner_sharing_the_seed_ip_leaves_the_seed_reachable() {
     assert_eq!(source.ip(), seed_address.ip());
     assert_ne!(source, seed_address);
 
-    connections.tick(Instant::now()).unwrap();
+    connections.tick(Instant::now());
     assert!(connections.peers.contains_key(&seed_address));
     wait_until(|| {
-        connections.tick(Instant::now()).unwrap();
+        connections.tick(Instant::now());
         connections.peers[&seed_address].generation.is_some()
             && lock(&target).unwrap().selected_tip() == Some(tip)
     });
@@ -597,7 +635,7 @@ fn idle_verified_outbound_routes_qualify_without_winning_a_share() {
     lock(&left).unwrap().peers.write().unwrap().learn_from(address, address);
     let mut connections = TestConnections::new(left.clone(), Instant::now()).unwrap();
     wait_until(|| {
-        connections.tick(Instant::now()).unwrap();
+        connections.tick(Instant::now());
         // A learned route with transport reachability alone expires after a
         // day. The verified exchange also earns the longer success lifetime,
         // which lets us observe qualification using real loopback transport
@@ -638,7 +676,7 @@ fn unverified_outbound_announcements_do_not_qualify_the_route() {
     lock(&left).unwrap().peers.write().unwrap().learn_from(address, address);
     let mut connections = TestConnections::new(left.clone(), Instant::now()).unwrap();
     wait_until(|| {
-        connections.tick(Instant::now()).unwrap();
+        connections.tick(Instant::now());
         connections.transport.dialed_generation(address).is_some()
     });
     // Let a complete synchronization return after the unverified tip's
@@ -698,7 +736,7 @@ fn inbound_listener_hint_is_gossiped_after_outbound_verification() {
 
     let mut connections = TestConnections::new(center, Instant::now()).unwrap();
     wait_until(|| {
-        connections.tick(Instant::now()).unwrap();
+        connections.tick(Instant::now());
         connections.verified_outbound.read().unwrap().contains(&leaf_address)
     });
     wait_until(|| advertised() == Some(true));
@@ -730,8 +768,8 @@ fn newcomer_follows_new_work_over_a_discovered_route_after_its_only_seed_stops()
     let mut seed_connections = TestConnections::new(seed, Instant::now()).unwrap();
     let mut relay_connections = TestConnections::new(relay.clone(), Instant::now()).unwrap();
     wait_until(|| {
-        seed_connections.tick(Instant::now()).unwrap();
-        relay_connections.tick(Instant::now()).unwrap();
+        seed_connections.tick(Instant::now());
+        relay_connections.tick(Instant::now());
         seed_connections.verified_outbound.read().unwrap().contains(&relay_address)
             && lock(&relay).unwrap().selected_tip() == Some(tip)
     });
@@ -740,9 +778,9 @@ fn newcomer_follows_new_work_over_a_discovered_route_after_its_only_seed_stops()
     lock(&newcomer).unwrap().peers.write().unwrap().seed(seed_address).unwrap();
     let mut newcomer_connections = TestConnections::new(newcomer.clone(), Instant::now()).unwrap();
     wait_until(|| {
-        seed_connections.tick(Instant::now()).unwrap();
-        relay_connections.tick(Instant::now()).unwrap();
-        newcomer_connections.tick(Instant::now()).unwrap();
+        seed_connections.tick(Instant::now());
+        relay_connections.tick(Instant::now());
+        newcomer_connections.tick(Instant::now());
         let routes = newcomer_connections.verified_outbound.read().unwrap();
         routes.contains(&seed_address)
             && routes.contains(&relay_address)
@@ -753,14 +791,14 @@ fn newcomer_follows_new_work_over_a_discovered_route_after_its_only_seed_stops()
     drop(seed_connections);
     drop(bootstrap);
     wait_until(|| {
-        newcomer_connections.tick(Instant::now()).unwrap();
+        newcomer_connections.tick(Instant::now());
         !newcomer_connections.verified_outbound.read().unwrap().contains(&seed_address)
     });
     let (child, template) = share(&mut lock(&relay).unwrap(), &relay_signer, &relay_wallet);
     assert_eq!(template.job.parent, Parent::Receipt(tip));
     wait_until(|| {
-        relay_connections.tick(Instant::now()).unwrap();
-        newcomer_connections.tick(Instant::now()).unwrap();
+        relay_connections.tick(Instant::now());
+        newcomer_connections.tick(Instant::now());
         lock(&newcomer).unwrap().selected_tip() == Some(child)
     });
     assert_eq!(newcomer_connections.peers[&relay_address].generation, Some(relay_connection));
@@ -805,8 +843,8 @@ fn outbound_only_miner_exchanges_shares_over_its_single_connection() {
     let mut outgoing = TestConnections::new(left.clone(), Instant::now()).unwrap();
     let mut incoming = TestConnections::new(right.clone(), Instant::now()).unwrap();
     wait_until(|| {
-        outgoing.tick(Instant::now()).unwrap();
-        incoming.tick(Instant::now()).unwrap();
+        outgoing.tick(Instant::now());
+        incoming.tick(Instant::now());
         outgoing
             .peers
             .values()
@@ -815,15 +853,15 @@ fn outbound_only_miner_exchanges_shares_over_its_single_connection() {
     });
     let tip = crate::node::tests::share(&mut lock(&left).unwrap(), &left_signer, &left_wallet).0;
     wait_until(|| {
-        outgoing.tick(Instant::now()).unwrap();
-        incoming.tick(Instant::now()).unwrap();
+        outgoing.tick(Instant::now());
+        incoming.tick(Instant::now());
         lock(&right).unwrap().knows_head(tip)
     });
     let child =
         crate::node::tests::share(&mut lock(&right).unwrap(), &right_signer, &right_wallet).0;
     wait_until(|| {
-        outgoing.tick(Instant::now()).unwrap();
-        incoming.tick(Instant::now()).unwrap();
+        outgoing.tick(Instant::now());
+        incoming.tick(Instant::now());
         lock(&left).unwrap().knows_head(child)
     });
     assert!(incoming.peers.is_empty());
@@ -833,7 +871,7 @@ fn outbound_only_miner_exchanges_shares_over_its_single_connection() {
     let connection = worker.generation.unwrap();
     incoming.transport.disconnect(address, connection);
     wait_until(|| {
-        incoming.tick(Instant::now()).unwrap();
+        incoming.tick(Instant::now());
         incoming.inbound.is_empty()
     });
     assert!(incoming.transport.inbound.lock().unwrap().is_empty());
@@ -864,7 +902,7 @@ fn concurrent_inbound_and_outbound_peer_tasks_sync_and_stop_promptly() {
 
     let mut connections = TestConnections::new(relay.clone(), Instant::now()).unwrap();
     wait_until(|| {
-        connections.tick(Instant::now()).unwrap();
+        connections.tick(Instant::now());
         connections.verified_outbound.read().unwrap().contains(&seed_address)
     });
     assert!(lock(&relay).unwrap().knows_head(tip));
@@ -883,7 +921,7 @@ fn concurrent_inbound_and_outbound_peer_tasks_sync_and_stop_promptly() {
     });
     let child = share(&mut lock(&leaf).unwrap(), &leaf_signer, &leaf_wallet).0;
     wait_until(|| {
-        connections.tick(Instant::now()).unwrap();
+        connections.tick(Instant::now());
         lock(&relay).unwrap().knows_head(child)
     });
     assert_eq!(connections.inbound.len(), 1);
