@@ -36,7 +36,7 @@ jobs:
             bin: g2pool.exe
             asset: x86_64-windows.exe
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux build tools
         if: runner.os == 'Linux'
@@ -61,7 +61,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$asset"
           echo "ASSET=$asset" >> "$GITHUB_ENV"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: g2pool-${{ matrix.target }}
           path: ${{ env.ASSET }}
@@ -77,7 +77,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -87,7 +87,7 @@ jobs:
         run: sha256sum g2pool-* > SHA256SUMS.txt
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/g2pool-*
 
