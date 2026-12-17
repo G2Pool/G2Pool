@@ -1,6 +1,5 @@
 use super::*;
 use grin_core::core::{hash::Hash, Block, BlockHeader, Transaction};
-use grin_keychain::BlindingFactor;
 
 pub(super) struct AppendParent {
     header: BlockHeader,
@@ -27,6 +26,9 @@ impl<S: Source> Validator<'_, '_, S> {
             .map_err(native::candidate_data_error)?;
         if !finder.is_coinbase() || !kernel.is_coinbase() {
             return Err(Error::CandidateRejected("finder reward features"));
+        }
+        if !native::kernel_passes_floor(&kernel) {
+            return Err(Error::CandidateRejected("finder kernel floor"));
         }
         if work.job.finder_value < minimum {
             return Err(Error::CandidateRejected("finder allocation"));
@@ -57,18 +59,18 @@ impl<S: Source> Validator<'_, '_, S> {
         let finder = self.check_finder(&work, settlement.finder)?;
         let parent = self.append_parent(&work.job.anchor)?;
         let counts = native::appended_counts(&work.header, &parent.header)?;
-        let binding = native::binding_kernel(
-            &work.header.total_kernel_offset,
-            &parent.header.total_kernel_offset,
-            &BlindingFactor::from_slice(&work.job.tx_offset),
-        )
-        .map_err(native::candidate_data_error)?;
+        let binding = native::Binding::from_job(work.binding_job)
+            .and_then(|binding| Ok([binding.positive(work.bind_nonce)?, binding.negative()?]))
+            .map_err(native::candidate_data_error)?;
         let proof: RewardAppend = self.object(work.job.reward_append)?;
         let expected: Vec<_> = std::iter::once(finder)
             .chain(settlement.coupons.iter().copied())
             .collect();
-        let (outputs, mut kernels): (Vec<_>, Vec<_>) = expected.iter().copied().unzip();
-        kernels.push(binding);
+        let outputs: Vec<_> = expected.iter().map(|(output, _)| *output).collect();
+        let kernels: Vec<_> = binding
+            .into_iter()
+            .chain(expected.iter().map(|(_, kernel)| *kernel))
+            .collect();
         let append = proof.verify(
             &parent.header,
             &parent.peaks,
@@ -127,7 +129,7 @@ impl<S: Source> Validator<'_, '_, S> {
         if counts
             != (
                 tx.outputs().len() as u64 + reward_pairs,
-                tx.kernels().len() as u64 + reward_pairs + 1,
+                tx.kernels().len() as u64 + reward_pairs + BINDING_KERNEL_COUNT,
             )
         {
             return Err(Error::CandidateRejected("native sizes"));

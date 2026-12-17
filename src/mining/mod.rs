@@ -15,13 +15,15 @@ use grin_core::{
     core::{hash::Hashed, Block, BlockHeader, Transaction, TxKernel, Weighting},
     pow::{Proof, ProofOfWork},
 };
-use grin_keychain::BlindingFactor;
 use std::collections::BTreeSet;
 
 pub struct Template {
     pub revision: Revision,
     pub job: Job,
     pub(crate) job_signature: Sig,
+    pub(crate) bind_nonce: u32,
+    pub(crate) binding_path: Vec<Id>,
+    pub(crate) native_parent: BlockHeader,
     // This target belongs to the template's fixed native parent.
     native_target: u64,
     pub block: Block,
@@ -322,7 +324,7 @@ impl Preparation {
         drop(store);
         drop(self.source);
         // Grin reserves the ordinary finder output/kernel in its transaction selector.
-        // Only foreign coupon pairs and the binding kernel need extra space.
+        // Only foreign coupon pairs and the binding kernels need extra space.
         let reward_count = 1 + settlement.coupons.len();
         let pairs = settlement.coupons.len() as u64;
         let native_limit = grin_core::global::max_block_weight();
@@ -333,48 +335,6 @@ impl Preparation {
                 pairs + BINDING_KERNEL_COUNT,
             ))
             .ok_or(Error::Invalid("payout exceeds native block weight"))?;
-        let transaction = select_transactions(&view, selector_limit, reward_count)?;
-        check_selection()?;
-        view.check()?;
-        if !RewardAppend::fits_transaction(reward_count, &transaction) {
-            return Err(Error::Invalid("reward append size"));
-        }
-        if transaction != Transaction::empty() {
-            // Grin checks signatures and proofs in the completed block.
-            transaction
-                .body
-                .verify_features()
-                .and_then(|_| {
-                    transaction
-                        .body
-                        .validate_read(Weighting::AsLimitedTransaction(selector_limit))
-                })
-                .map_err(|_| Error::Invalid("template transaction body"))?;
-        }
-        let finder_value = settlement.finder_with_fees(transaction.fee())?;
-        let tx = Object::content(&TxOnly {
-            native: Blob(native::native_bytes(&transaction)?),
-        })?;
-        // The revision fixes the native anchor and pool parent. Keep their
-        // existing signed work if the optional inputs did not change it.
-        if current.is_some_and(|(template, refresh)| {
-            std::time::Instant::now() < refresh
-                && template.revision == revision
-                && template.job.inventory == inventory_id
-                && template.job.inventory_revision == own_registration.revision
-                && template.job.difficulty == difficulty
-                && template.job.uncles.0 == uncles
-                && template.job.transaction_only == tx.key.id
-                && template.job.finder_value == finder_value
-        }) {
-            return Ok(None);
-        }
-        // The selector and finder proof generation hold no pool database snapshot.
-        let reward = payments.finder_reward(wallet, &view.head, finder_value)?;
-        let finder = Object::content(&Reward {
-            output: Blob(native::native_bytes(&reward.output)?),
-            kernel: Blob(native::native_bytes(&reward.kernel)?),
-        })?;
         let native_parent = view.anchor(&view.head)?;
         let target = view.target(&view.head)?;
         let timestamp = view.now.max(
@@ -385,125 +345,209 @@ impl Preparation {
                 .ok_or(Error::Invalid("timestamp overflow"))?,
         );
         let height = native_parent.height + 1;
-        let expected_outputs: Vec<_> = std::iter::once(reward.output)
-            .chain(settlement.coupons.iter().map(|(output, _)| *output))
-            .collect();
-        let mut block_outputs = transaction.outputs().to_vec();
-        block_outputs.extend_from_slice(&expected_outputs);
-        block_outputs.sort_unstable();
-        let bitmap_root = view.preview_bitmap_root(
-            &native_parent,
-            &transaction.body.inputs,
-            &block_outputs,
-            height,
-        )?;
-        let reward_append = RewardAppend::from_parts(
-            &native_parent,
-            &block_outputs,
-            &expected_outputs,
-            transaction.kernels(),
-            bitmap_root,
-        )?;
-        let append = Object::content(&reward_append)?;
-        let job = Job {
-            pool_id: profile.pool_id,
-            anchor: view.head.clone(),
-            timestamp,
-            parent,
-            account: wallet.account(),
-            inventory: inventory_id,
-            inventory_revision: own_registration.revision,
-            difficulty,
-            uncles: List(uncles),
-            tx_offset: transaction.offset.as_ref().try_into().unwrap(),
-            transaction_only: tx.key.id,
-            finder_value,
-            finder_reward: finder.key.id,
-            reward_append: append.key.id,
-        };
-        let (job_signature, offset, binding) = bind_job(
-            &job,
-            &native_parent.total_kernel_offset,
-            &transaction.offset,
-            || {
-                check_selection()?;
-                wallet.sign_job(&job)
-            },
-        )?;
-        let mut block = Block {
-            header: BlockHeader {
-                version: consensus::header_version(height),
+        let mut transaction = select_transactions(&view, selector_limit, reward_count)?;
+        loop {
+            let empty = transaction == Transaction::empty();
+            let tx_offset = transaction.offset.as_ref().try_into().unwrap();
+            let Some(offset) =
+                native::cumulative_offset(&native_parent.total_kernel_offset, &tx_offset)?
+            else {
+                if !empty {
+                    transaction = Transaction::empty();
+                    continue;
+                }
+                return Err(Error::NativeUnavailable(
+                    "cumulative offset cancellation".into(),
+                ));
+            };
+            check_selection()?;
+            view.check()?;
+            if !RewardAppend::fits_transaction(reward_count, &transaction) {
+                return Err(Error::Invalid("reward append size"));
+            }
+            if transaction != Transaction::empty() {
+                // Grin checks signatures and proofs in the completed block.
+                transaction
+                    .body
+                    .verify_features()
+                    .and_then(|_| {
+                        transaction
+                            .body
+                            .validate_read(Weighting::AsLimitedTransaction(selector_limit))
+                    })
+                    .map_err(|_| Error::Invalid("template transaction body"))?;
+            }
+            let finder_value = settlement.finder_with_fees(transaction.fee())?;
+            let tx = Object::content(&TxOnly {
+                native: Blob(native::native_bytes(&transaction)?),
+            })?;
+            // The revision fixes the native anchor and pool parent. Keep their
+            // existing signed work if the optional inputs did not change it.
+            if current.is_some_and(|(template, refresh)| {
+                std::time::Instant::now() < refresh
+                    && template.revision == revision
+                    && template.job.inventory == inventory_id
+                    && template.job.inventory_revision == own_registration.revision
+                    && template.job.difficulty == difficulty
+                    && template.job.uncles.0 == uncles
+                    && template.job.transaction_only == tx.key.id
+                    && template.job.finder_value == finder_value
+            }) {
+                return Ok(None);
+            }
+            // The selector and finder proof generation hold no pool database snapshot.
+            let reward = payments.finder_reward(wallet, &view.head, finder_value)?;
+            let finder = Object::content(&Reward {
+                output: Blob(native::native_bytes(&reward.output)?),
+                kernel: Blob(native::native_bytes(&reward.kernel)?),
+            })?;
+            let expected_outputs: Vec<_> = std::iter::once(reward.output)
+                .chain(settlement.coupons.iter().map(|(output, _)| *output))
+                .collect();
+            let mut block_outputs = transaction.outputs().to_vec();
+            block_outputs.extend_from_slice(&expected_outputs);
+            block_outputs.sort_unstable();
+            let bitmap_root = view.preview_bitmap_root(
+                &native_parent,
+                &transaction.body.inputs,
+                &block_outputs,
                 height,
-                timestamp: chrono::DateTime::from_timestamp(timestamp, 0)
-                    .ok_or(Error::Invalid("timestamp"))?,
-                prev_hash: native_parent.hash(),
-                total_kernel_offset: offset,
-                pow: ProofOfWork {
-                    total_difficulty: native_parent.total_difficulty() + target.difficulty,
-                    secondary_scaling: target.secondary_scaling,
-                    nonce: 0,
-                    proof: Proof {
-                        edge_bits: profile.edge_bits,
-                        nonces: vec![0; profile.proof_size as usize],
+            )?;
+            let reward_append = RewardAppend::from_parts(
+                &native_parent,
+                &block_outputs,
+                &expected_outputs,
+                transaction.kernels(),
+                bitmap_root,
+            )?;
+            let append = Object::content(&reward_append)?;
+            let job = Job {
+                pool_id: profile.pool_id,
+                anchor: view.head.clone(),
+                timestamp,
+                parent: parent.clone(),
+                account: wallet.account(),
+                inventory: inventory_id,
+                inventory_revision: own_registration.revision,
+                difficulty,
+                uncles: List(uncles.clone()),
+                tx_offset,
+                transaction_only: tx.key.id,
+                finder_value,
+                finder_reward: finder.key.id,
+                reward_append: append.key.id,
+            };
+            check_selection()?;
+            let job_signature = wallet.sign_job(&job)?;
+            let binding = native::Binding::new(&encode(&job)?, &job_signature)?;
+            let e2 = binding.negative()?;
+            let smallest = transaction
+                .kernels()
+                .first()
+                .into_iter()
+                .chain(settlement.coupons.iter().map(|(_, kernel)| kernel))
+                .chain([&reward.kernel, &e2])
+                .map(Hashed::hash)
+                .min()
+                .expect("finder and negative binding kernel");
+            let Some((bind_nonce, e1)) = grind_binding(&binding, smallest, check_selection)? else {
+                if !empty {
+                    transaction = Transaction::empty();
+                    continue;
+                }
+                return Err(Error::NativeUnavailable(
+                    "binding nonce search exhausted".into(),
+                ));
+            };
+            let mut block = Block {
+                header: BlockHeader {
+                    version: consensus::header_version(height),
+                    height,
+                    timestamp: chrono::DateTime::from_timestamp(timestamp, 0)
+                        .ok_or(Error::Invalid("timestamp"))?,
+                    prev_hash: native_parent.hash(),
+                    total_kernel_offset: offset,
+                    pow: ProofOfWork {
+                        total_difficulty: native_parent.total_difficulty() + target.difficulty,
+                        secondary_scaling: target.secondary_scaling,
+                        nonce: 0,
+                        proof: Proof {
+                            edge_bits: profile.edge_bits,
+                            nonces: vec![0; profile.proof_size as usize],
+                        },
                     },
+                    ..BlockHeader::default()
                 },
-                ..BlockHeader::default()
-            },
-            body: native::add_pool_rewards(
-                transaction.body,
-                binding,
-                (reward.output, reward.kernel),
-                settlement.coupons,
-            )?,
-        };
-        check_selection()?;
-        if native::hash_bytes(view.finish_template(&mut block)?) != reward_append.bitmap_root {
-            return Err(Error::Invalid("template bitmap preview mismatch"));
+                body: native::add_pool_rewards(
+                    transaction.body,
+                    [e1, e2],
+                    (reward.output, reward.kernel),
+                    settlement.coupons,
+                )?,
+            };
+            check_selection()?;
+            if native::hash_bytes(view.finish_template(&mut block)?) != reward_append.bitmap_root {
+                return Err(Error::Invalid("template bitmap preview mismatch"));
+            }
+            if block.kernels().first() != Some(&e1) {
+                return Err(Error::Invalid("template binding kernel position"));
+            }
+            let parent_peaks = view.parent_peaks(&native_parent)?;
+            let (kernel_root, kernel_size, binding_path) =
+                native::kernel_first_leaf_proof(&parent_peaks, block.kernels())?;
+            if (kernel_root, kernel_size)
+                != (block.header.kernel_root, block.header.kernel_mmr_size)
+            {
+                return Err(Error::Invalid("template kernel proof mismatch"));
+            }
+            let material = vec![tx, finder, append];
+            // The job owns these bytes and hands them to submission. A match
+            // with historical material needs no separate storage pin or binding.
+            for object in &material {
+                bindings.remove(&object.key);
+                dependencies.remove(&object.key);
+            }
+            view.check()?;
+            let template = Template {
+                revision,
+                job,
+                job_signature,
+                bind_nonce,
+                binding_path,
+                native_parent,
+                native_target: target.difficulty.to_num(),
+                block,
+                material,
+                parent_dependencies,
+                dependencies,
+            };
+            return Ok(Some(Prepared {
+                template,
+                registration: registration.bytes,
+                bindings,
+                checked_at: view.now,
+            }));
         }
-        let material = vec![tx, finder, append];
-        // The job owns these bytes and hands them to submission. A match
-        // with historical material needs no separate storage pin or binding.
-        for object in &material {
-            bindings.remove(&object.key);
-            dependencies.remove(&object.key);
-        }
-        view.check()?;
-        let template = Template {
-            revision,
-            job,
-            job_signature,
-            native_target: target.difficulty.to_num(),
-            block,
-            material,
-            parent_dependencies,
-            dependencies,
-        };
-        Ok(Some(Prepared {
-            template,
-            registration: registration.bytes,
-            bindings,
-            checked_at: view.now,
-        }))
     }
 }
 
-fn bind_job(
-    job: &Job,
-    parent_offset: &BlindingFactor,
-    tx_offset: &BlindingFactor,
-    mut sign_job: impl FnMut() -> Result<Sig>,
-) -> Result<(Sig, BlindingFactor, TxKernel)> {
-    loop {
-        let signature = sign_job()?;
-        let offset = BlindingFactor::from_slice(&job.offset(&signature)?);
-        match native::binding_kernel(&offset, parent_offset, tx_offset) {
-            Ok(binding) => return Ok((signature, offset, binding)),
-            // Grin's blind_sum rejects a zero result after scalar validation.
-            // A fresh signature nonce gives this unpublished job a new offset.
-            Err(Error::Invalid("binding offset")) => {}
-            Err(error) => return Err(error),
+const MAX_BIND_NONCES: u32 = 4_096;
+
+pub(crate) fn grind_binding(
+    binding: &native::Binding,
+    smallest: grin_core::core::hash::Hash,
+    check_selection: impl Fn() -> Result<()>,
+) -> Result<Option<(u32, TxKernel)>> {
+    for nonce in 0..MAX_BIND_NONCES {
+        if nonce % 64 == 0 {
+            check_selection()?;
+        }
+        let kernel = binding.positive(nonce)?;
+        if kernel.hash() < smallest {
+            return Ok(Some((nonce, kernel)));
         }
     }
+    Ok(None)
 }
 
 impl Template {

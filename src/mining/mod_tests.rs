@@ -1,33 +1,17 @@
 use super::*;
 
 #[test]
-fn unpublished_job_retries_a_zero_binding_offset() {
-    use crate::node::tests::{prepare_template, setup};
-
-    let (mut node, wallet, payments, _dir) = setup();
-    let template = prepare_template(&mut node, &wallet, &payments, Transaction::empty()).unwrap();
-    let job = template.job;
-    let parent_offset = template.block.header.total_kernel_offset;
-    let tx_offset = BlindingFactor::zero();
+fn binding_grind_stops_at_its_nonce_bound() {
+    let binding = native::Binding::new(b"test job", &[0; 64]).unwrap();
+    assert!(grind_binding(&binding, grin_core::core::hash::ZERO_HASH, || Ok(()))
+        .unwrap()
+        .is_none());
     assert!(matches!(
-        native::binding_kernel(&parent_offset, &parent_offset, &tx_offset),
-        Err(Error::Invalid("binding offset"))
+        grind_binding(&binding, grin_core::core::hash::ZERO_HASH, || Err(
+            Error::Cancelled
+        )),
+        Err(Error::Cancelled)
     ));
-
-    let replacement = wallet.sign_job(&job).unwrap();
-    let mut signatures = [template.job_signature, replacement].into_iter();
-    let (signature, offset, binding) = bind_job(&job, &parent_offset, &tx_offset, || {
-        Ok(signatures
-            .next()
-            .expect("a fresh signature resolves the collision"))
-    })
-    .unwrap();
-    assert_eq!(signature, replacement);
-    assert_eq!(offset.as_ref(), job.offset(&signature).unwrap());
-    assert_eq!(
-        binding,
-        native::binding_kernel(&offset, &parent_offset, &tx_offset).unwrap()
-    );
 }
 
 #[test]
@@ -475,8 +459,8 @@ mod phase_tests {
         assert_eq!(replacement.job.finder_reward, current.job.finder_reward);
         assert_ne!(replacement.job_signature, current.job_signature);
         assert_ne!(
-            replacement.block.header.total_kernel_offset,
-            current.block.header.total_kernel_offset
+            replacement.block.header.kernel_root,
+            current.block.header.kernel_root
         );
 
         let mut node = node.lock().unwrap();
@@ -506,15 +490,19 @@ mod phase_tests {
                 .unwrap();
         }
         let subsidy = node.profile.subsidy;
-        let fee = tx_fee(10, 10, 1);
+        let fee = tx_fee(7, 10, 1);
         let (keys, _) = native_reward_key(funding);
         let mut transfers = Vec::new();
-        for index in 0..10 {
+        for index in 0..7 {
             let (_, input) = native_reward_key(funding + index);
-            let (_, output) = native_reward_key(funding + 100 + index);
             transfers.push(build::coinbase_input(subsidy, input));
+        }
+        for index in 0..10 {
+            let (_, output) = native_reward_key(funding + 100 + index);
+            let value = (7 * subsidy - fee) / 10;
+            let remainder = (7 * subsidy - fee) % 10;
             transfers.push(build::output(
-                if index == 0 { subsidy - fee } else { subsidy },
+                value + if index == 0 { remainder } else { 0 },
                 output,
             ));
         }
@@ -529,21 +517,22 @@ mod phase_tests {
         .unwrap();
         let kernel = transaction.kernels()[0];
         let node = std::sync::Arc::new(std::sync::Mutex::new(node));
-        let prepared = Template::prepare_unpublished(&node, &signer, &payments, None, |_, limit, _| {
-            assert_eq!(transaction.weight(), 223);
-            assert_eq!(limit, 247);
-            transaction
-                .body
-                .validate_read(Weighting::AsLimitedTransaction(limit))
-                .unwrap();
-            assert!(transaction
-                .body
-                .validate_read(Weighting::AsLimitedTransaction(limit - 1))
-                .is_err());
-            Ok(transaction)
-        })
-        .unwrap()
-        .unwrap();
+        let prepared =
+            Template::prepare_unpublished(&node, &signer, &payments, None, |_, limit, _| {
+                assert_eq!(transaction.weight(), 220);
+                assert_eq!(limit, 244);
+                transaction
+                    .body
+                    .validate_read(Weighting::AsLimitedTransaction(limit))
+                    .unwrap();
+                assert!(transaction
+                    .body
+                    .validate_read(Weighting::AsLimitedTransaction(limit - 1))
+                    .is_err());
+                Ok(transaction.clone())
+            })
+            .unwrap()
+            .unwrap();
         let mut node = node.lock().unwrap();
         let template = prepared.finish(&mut node).unwrap();
         assert_eq!(

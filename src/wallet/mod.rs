@@ -193,8 +193,11 @@ pub fn sign(secret: &secp::key::SecretKey, message: Id) -> Result<Sig> {
         .try_into()
         .map_err(|_| Error::Invalid("signature width"))
 }
-pub fn kernel(secret: secp::key::SecretKey, features: KernelFeatures) -> Result<TxKernel> {
-    native::sign_kernel(&static_secp_instance().lock(), secret, features, None)
+#[cfg(test)]
+pub(crate) fn kernel(secret: secp::key::SecretKey, features: KernelFeatures) -> Result<TxKernel> {
+    let secp = static_secp_instance();
+    let secp = secp.lock();
+    native::KernelSigner::new(&secp, secret, features)?.sign(&secp, None)
 }
 impl Signer {
     pub(crate) fn resume_catalogue_allocator<C: grin_wallet_libwallet::NodeClient + 'static>(
@@ -340,9 +343,22 @@ impl Signer {
             .keychain
             .derive_key(value, &path, switch)
             .map_err(|_| Error::Invalid("reward derivation"))?;
+        let secp = static_secp_instance();
+        let secp = secp.lock();
+        let signer = native::KernelSigner::new(&secp, secret, KernelFeatures::Coinbase)?;
+        let kernel = (0..native::MAX_KERNEL_FLOOR_ATTEMPTS)
+            .find_map(|_| match signer.sign(&secp, None) {
+                Ok(kernel) if native::kernel_passes_floor(&kernel) => Some(Ok(kernel)),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .transpose()?
+            .ok_or_else(|| {
+                Error::NativeUnavailable("reward kernel floor search exhausted".into())
+            })?;
         let reward = Reward {
             output: Output::new(OutputFeatures::Coinbase, commitment, proof),
-            kernel: kernel(secret, KernelFeatures::Coinbase)?,
+            kernel,
             path,
         };
         Ok(reward)

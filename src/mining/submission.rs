@@ -188,11 +188,13 @@ impl Solutions {
         block: &Block,
         wake: impl FnOnce(&[Object]),
     ) -> Result<Id> {
-        let below_target = below_pool_target(&template.job, &template.job_signature, &block.header)?;
+        let core = signed_core(template, &block.header)?;
+        let below_target =
+            below_pool_target(&core, &template.job, &block.header, &template.native_parent)?;
+        let core = core_object(&core)?;
         let objects = if below_target {
             // Replay needs the signed binding to classify this winner, but
             // there is no pool share to reconstruct.
-            let core = signed_core(template, &block.header)?;
             let tx_key = Key::new(Kind::Transaction, template.job.transaction_only);
             let tx = template
                 .material
@@ -201,7 +203,7 @@ impl Solutions {
                 .ok_or(Error::Unavailable(tx_key))?;
             vec![core, tx.clone()]
         } else {
-            material(template, &block.header)?
+            share_objects(template, &block.header, core)
         };
         let (id, staged) = self.save_block(
             block,
@@ -441,7 +443,7 @@ impl Solutions {
                 return Err(Error::Cancelled);
             }
             // Local materialization errors leave the journal entry for replay.
-            let accounting = match self.accounting_objects(node, id, &header) {
+            let accounting = match self.accounting_objects(node, &chain, id, &header) {
                 Ok(None) => {
                     // Native acceptance completes a winner that never met the
                     // pool target. Retrying pool accounting cannot credit it.
@@ -544,6 +546,7 @@ impl Solutions {
     fn accounting_objects(
         &self,
         node: &Arc<Mutex<Node>>,
+        chain: &grin_chain::Chain,
         id: Id,
         header: &grin_core::core::BlockHeader,
     ) -> Result<Option<Vec<Object>>> {
@@ -559,10 +562,15 @@ impl Solutions {
         let job: codec::Job = codec::decode(&decoded.job.0)?;
         // Only a job bound to this accepted native header can establish the
         // terminal below-target case. Other semantic failures go to accounting.
-        if decoded.header.0 == native::native_bytes(header)?
-            && below_pool_target(&job, &decoded.signature, header)?
+        if header.pow.to_difficulty(header.height).to_num() < job.difficulty
+            && decoded.header.0 == native::native_bytes(header)?
         {
-            return Ok(None);
+            let parent = chain
+                .get_previous_header(header)
+                .map_err(|error| Error::NativeUnavailable(error.to_string()))?;
+            if below_pool_target(&decoded, &job, header, &parent)? {
+                return Ok(None);
+            }
         }
         let mut objects = vec![Object::new(core, bytes)?];
         for key in [
@@ -577,25 +585,59 @@ impl Solutions {
 fn retention(id: Id) -> Id {
     codec::hash("SOLUTION_RETENTION", &id)
 }
-fn below_pool_target(job: &codec::Job, signature: &codec::Sig, header: &BlockHeader) -> Result<bool> {
-    Ok(header.pow.to_difficulty(header.height).to_num() < job.difficulty
-        && header.total_kernel_offset.as_ref() == job.offset(signature)?)
+fn below_pool_target(
+    core: &codec::Core,
+    job: &codec::Job,
+    header: &BlockHeader,
+    parent: &BlockHeader,
+) -> Result<bool> {
+    if header.pow.to_difficulty(header.height).to_num() >= job.difficulty {
+        return Ok(false);
+    }
+    let Ok(account) = native::public_key(job.account) else {
+        return Ok(false);
+    };
+    if !native::signature_valid(core.signature, codec::id(job)?, &account) {
+        return Ok(false);
+    }
+    match native::verify_header_binding(
+        header,
+        parent,
+        &core.job.0,
+        job,
+        &core.signature,
+        core.bind_nonce,
+        &core.binding_path.0,
+    ) {
+        Ok(_) => Ok(true),
+        Err(Error::CandidateRejected(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
-fn signed_core(template: &Template, header: &BlockHeader) -> Result<Object> {
-    let header = native::native_bytes(header)?;
-    let id = codec::hash("WORK_ID", &header);
-    let core = codec::Core {
-        header: codec::Blob(header),
+
+fn signed_core(template: &Template, header: &BlockHeader) -> Result<codec::Core> {
+    Ok(codec::Core {
+        header: codec::Blob(native::native_bytes(header)?),
         job: codec::Blob(codec::encode(&template.job)?),
         signature: template.job_signature,
-    };
-    Object::new(Key::new(Kind::Core, id), codec::encode(&core)?)
+        bind_nonce: template.bind_nonce,
+        binding_path: codec::List(template.binding_path.clone()),
+    })
 }
-pub(crate) fn material(template: &Template, header: &BlockHeader) -> Result<Vec<Object>> {
-    let core = signed_core(template, header)?;
+
+fn core_object(core: &codec::Core) -> Result<Object> {
+    Object::new(Key::new(Kind::Core, core.work_id()), codec::encode(core)?)
+}
+
+fn share_objects(template: &Template, header: &BlockHeader, core: Object) -> Vec<Object> {
     let mut objects: Vec<_> = template.share_material(header).cloned().collect();
     objects.push(core);
-    Ok(objects)
+    objects
+}
+
+pub(crate) fn material(template: &Template, header: &BlockHeader) -> Result<Vec<Object>> {
+    let core = core_object(&signed_core(template, header)?)?;
+    Ok(share_objects(template, header, core))
 }
 
 fn account(node: &Arc<Mutex<Node>>, id: Id, objects: Vec<Object>) -> Result<()> {

@@ -704,10 +704,16 @@ fn wan_multihop_propagation_and_uncle_rate() {
             // Three miners contribute per round. Space the logical receipt
             // timestamps to keep their combined rate near the pool target.
             let timestamp = stamp + 50 + round * 30 + offset;
-            template.job.timestamp = timestamp;
-            template.block.header.timestamp =
-                chrono::DateTime::from_timestamp(timestamp, 0).unwrap();
-            tests::rebind_template(&lock(&miner.node).unwrap(), &miner.signer, &mut template);
+            tests::rebind_template(
+                &lock(&miner.node).unwrap(),
+                &miner.signer,
+                &mut template,
+                |template| {
+                    template.job.timestamp = timestamp;
+                    template.block.header.timestamp =
+                        chrono::DateTime::from_timestamp(timestamp, 0).unwrap();
+                },
+            );
             (miner, template)
         });
         let round_shares = thread::scope(|scope| {
@@ -1081,34 +1087,35 @@ fn invalid_native_candidates() {
     for reason in ["reward append roots", "transaction offset"] {
         let mut template =
             tests::prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
-        let replacement = if reason == "reward append roots" {
-            let append = template
-                .material
-                .iter()
-                .find(|item| item.key.kind == Kind::RewardAppend)
+        tests::rebind_template(&node, &signer, &mut template, |template| {
+            let replacement = if reason == "reward append roots" {
+                let append = template
+                    .material
+                    .iter()
+                    .find(|item| item.key.kind == Kind::RewardAppend)
+                    .unwrap();
+                let mut append: RewardAppend = decode(&append.bytes).unwrap();
+                append.output_slots.0[0] = u16::MAX;
+                let object = Object::content(&append).unwrap();
+                template.job.reward_append = object.key.id;
+                object
+            } else {
+                let transaction = Transaction {
+                    offset: BlindingFactor::from_secret_key(ONE_KEY),
+                    ..Transaction::empty()
+                };
+                let object = Object::content(&TxOnly {
+                    native: Blob(native::native_bytes(&transaction).unwrap()),
+                })
                 .unwrap();
-            let mut append: RewardAppend = decode(&append.bytes).unwrap();
-            append.output_slots.0[0] = u16::MAX;
-            let object = Object::content(&append).unwrap();
-            template.job.reward_append = object.key.id;
-            object
-        } else {
-            let transaction = Transaction {
-                offset: BlindingFactor::from_secret_key(ONE_KEY),
-                ..Transaction::empty()
+                template.job.transaction_only = object.key.id;
+                object
             };
-            let object = Object::content(&TxOnly {
-                native: Blob(native::native_bytes(&transaction).unwrap()),
-            })
-            .unwrap();
-            template.job.transaction_only = object.key.id;
-            object
-        };
-        template
-            .material
-            .retain(|item| item.key.kind != replacement.key.kind);
-        template.material.push(replacement);
-        tests::rebind_template(&node, &signer, &mut template);
+            template
+                .material
+                .retain(|item| item.key.kind != replacement.key.kind);
+            template.material.push(replacement);
+        });
         let (tip, objects) = tests::mine_winning_template(&mut template);
         let checked = node.prepare_stage(objects).unwrap().run().unwrap();
         node.finish_stage(checked).unwrap();

@@ -4,6 +4,7 @@ use grin_chain::types::OutputRoots;
 use grin_core::{
     core::{
         hash::{Hash, Hashed, ZERO_HASH},
+        merkle_proof::MerkleProof,
         pmmr::{insertion_to_pmmr_index, n_leaves},
         Block, BlockHeader, KernelFeatures, Output, TxKernel,
     },
@@ -15,6 +16,7 @@ pub(crate) struct ParentPeaks {
     pub(super) outputs: Vec<Hash>,
     pub(super) rangeproofs: Vec<Hash>,
     pub(super) kernels: Vec<Hash>,
+    pub(super) kernel_size: u64,
 }
 
 pub(crate) struct VerifiedAppend {
@@ -23,29 +25,107 @@ pub(crate) struct VerifiedAppend {
 }
 
 pub(super) fn bag_peaks(size: u64, peaks: &[Hash]) -> Hash {
+    bag_hashes(size, peaks.iter().copied())
+}
+
+fn bag_hashes(size: u64, peaks: impl DoubleEndedIterator<Item = Hash>) -> Hash {
     peaks
-        .iter()
         .rev()
-        .copied()
         .reduce(|right, left| (left, right).hash_with_index(size))
         .unwrap_or(ZERO_HASH)
 }
 
+struct Peak {
+    hash: Hash,
+    contains_binding: bool,
+}
+
+pub(super) fn append_root(size: u64, peaks: &[Hash], leaves: impl Iterator<Item = Hash>) -> Hash {
+    let (size, frontier) = append_peaks(size, peaks, leaves, None);
+    bag_hashes(size, frontier.iter().map(|peak| peak.hash))
+}
+
 // A new leaf merges with one peak for each trailing 1 in the old leaf
 // count. Grin hashes each resulting node at its zero-based PMMR position.
-pub(super) fn append_root(size: u64, peaks: &[Hash], leaves: impl Iterator<Item = Hash>) -> Hash {
+fn append_peaks(
+    size: u64,
+    peaks: &[Hash],
+    leaves: impl Iterator<Item = Hash>,
+    mut path: Option<&mut Vec<Hash>>,
+) -> (u64, Vec<Peak>) {
     let mut position = size;
-    let mut frontier = peaks.to_vec();
-    for (count, mut hash) in (n_leaves(size)..).zip(leaves) {
+    let mut frontier: Vec<_> = peaks
+        .iter()
+        .map(|&hash| Peak {
+            hash,
+            contains_binding: false,
+        })
+        .collect();
+    for (slot, (count, hash)) in (n_leaves(size)..).zip(leaves).enumerate() {
+        let mut peak = Peak {
+            hash,
+            contains_binding: path.is_some() && slot == 0,
+        };
         position += 1;
         for _ in 0..count.trailing_ones() {
             let left = frontier.pop().expect("complete parent peaks");
-            hash = (left, hash).hash_with_index(position);
+            if let Some(path) = path.as_deref_mut() {
+                if peak.contains_binding {
+                    path.push(left.hash);
+                } else if left.contains_binding {
+                    path.push(peak.hash);
+                }
+            }
+            peak = Peak {
+                hash: (left.hash, peak.hash).hash_with_index(position),
+                contains_binding: left.contains_binding || peak.contains_binding,
+            };
             position += 1;
         }
-        frontier.push(hash);
+        frontier.push(peak);
     }
-    bag_peaks(position, &frontier)
+    (position, frontier)
+}
+
+pub(crate) fn kernel_first_leaf_proof(
+    parent_peaks: &ParentPeaks,
+    sorted_kernels: &[TxKernel],
+) -> Result<(Hash, u64, Vec<Id>)> {
+    let first = sorted_kernels.first().ok_or_else(rejected)?;
+    let size = parent_peaks.kernel_size;
+    let parent_leaves = n_leaves(size);
+    let mut path = Vec::new();
+    let (child_size, frontier) = append_peaks(
+        size,
+        &parent_peaks.kernels,
+        sorted_kernels.iter().enumerate().map(|(slot, kernel)| {
+            kernel.hash_with_index(insertion_to_pmmr_index(parent_leaves + slot as u64))
+        }),
+        Some(&mut path),
+    );
+    let index = frontier
+        .iter()
+        .position(|peak| peak.contains_binding)
+        .ok_or_else(rejected)?;
+    let right = &frontier[index + 1..];
+    if !right.is_empty() {
+        path.push(bag_hashes(child_size, right.iter().map(|peak| peak.hash)));
+    }
+    path.extend(frontier[..index].iter().rev().map(|peak| peak.hash));
+
+    let root = bag_hashes(child_size, frontier.iter().map(|peak| peak.hash));
+    let proof = MerkleProof {
+        mmr_size: child_size,
+        path,
+    };
+    proof
+        .verify(root, first, insertion_to_pmmr_index(parent_leaves))
+        .map_err(|_| rejected())?;
+    Ok((
+        root,
+        child_size,
+        proof.path.into_iter().map(hash_bytes).collect(),
+    ))
 }
 
 fn output_hashes(position: u64, output: &Output) -> [Id; 2] {
@@ -240,12 +320,13 @@ impl RewardAppend {
         parent: &BlockHeader,
         block: &Block,
         expected: &[(Output, TxKernel)],
-        binding: &TxKernel,
+        binding: &[TxKernel; 2],
         bitmap_root: Hash,
     ) -> Result<Self> {
         if appended_counts(&block.header, parent)?
             != (block.outputs().len() as u64, block.kernels().len() as u64)
             || expected.len() > MAX_REWARD_SLOTS
+            || block.kernels().first() != Some(&binding[0])
         {
             return Err(rejected());
         }
@@ -253,9 +334,9 @@ impl RewardAppend {
         let mut present: BTreeSet<_> = expected
             .iter()
             .map(|(_, kernel)| kernel.hash())
-            .chain(std::iter::once(binding.hash()))
+            .chain(binding.iter().map(Hashed::hash))
             .collect();
-        if present.len() != expected.len() + 1 {
+        if present.len() != expected.len() + binding.len() {
             return Err(rejected());
         }
         let hidden_kernels: Vec<_> = block
@@ -286,7 +367,7 @@ impl RewardAppend {
     ) -> Result<VerifiedAppend> {
         let (outputs, kernels) = appended_counts(child, parent)?;
         let hidden_count = Self::kernel_count(&self.hidden_kernels.0).map_err(|_| rejected())?;
-        if expected_kernels.len() != expected_outputs.len() + 1
+        if expected_kernels.len() != expected_outputs.len() + BINDING_KERNEL_COUNT as usize
             || expected_kernels.len() + hidden_count != kernels as usize
         {
             return Err(rejected());
@@ -311,7 +392,9 @@ impl RewardAppend {
                 .map(|kernel| (kernel.hash(), *kernel)),
         );
         kernel_leaves.sort_unstable_by_key(|(hash, _)| *hash);
-        if kernel_leaves.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+        if kernel_leaves[0].1 != expected_kernels[0]
+            || kernel_leaves.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+        {
             return Err(rejected());
         }
         let output_leaves = reveal_outputs(

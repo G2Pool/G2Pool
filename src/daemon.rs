@@ -315,29 +315,48 @@ impl TransactionSelection {
         if pool.entries.is_empty() {
             return Ok(Transaction::empty());
         }
-        // Including every entry makes fee ordering unnecessary. The sum of
-        // their weights plus Grin's coinbase is an upper bound before cut-through.
+        // Including every passing entry makes fee ordering unnecessary. The sum
+        // of their weights plus Grin's coinbase is an upper bound before cut-through.
+        // Filter out kernels below the local floor before Grin builds dependency
+        // buckets; its native input validation also drops children of skipped parents.
         let coinbase = Transaction::weight_by_iok(0, 1, 1);
         let native_limit = global::max_block_weight();
-        let weight = pool.entries.iter().try_fold(coinbase, |weight, entry| {
-            weight
-                .checked_add(entry.tx.weight())
-                .filter(|sum| *sum <= native_limit)
-        });
-        let Some(weight) = weight else {
+        let mut weight = Some(coinbase);
+        let mut filtered = false;
+        for entry in &pool.entries {
+            if !entry.tx.kernels().iter().all(native::kernel_passes_floor) {
+                filtered = true;
+                continue;
+            }
+            weight = weight
+                .and_then(|sum| sum.checked_add(entry.tx.weight()))
+                .filter(|&sum| sum <= native_limit);
+        }
+        if !filtered && weight.is_none() {
             // Avoid copying an unbounded number of native blocks' worth of
             // transactions just to release the read lock in this case.
             return Self::select_ordered(&pool, view, limit, reward_count);
-        };
+        }
         let snapshot = grin_pool::Pool {
-            entries: pool.entries.clone(),
+            entries: if filtered {
+                pool.entries
+                    .iter()
+                    .filter(|entry| entry.tx.kernels().iter().all(native::kernel_passes_floor))
+                    .cloned()
+                    .collect()
+            } else {
+                pool.entries.clone()
+            },
             blockchain: pool.blockchain.clone(),
             name: pool.name.clone(),
         };
         // The caller can pass a mapped mempool read guard. Drop it before
         // aggregating, verifying proofs or taking native chain locks.
         drop(pool);
-        if weight <= limit {
+        if snapshot.entries.is_empty() {
+            return Ok(Transaction::empty());
+        }
+        if weight.is_some_and(|sum| sum <= limit) {
             let candidate = match aggregate(&snapshot.all_transactions()) {
                 Ok(candidate) => candidate,
                 Err(error) => return Self::empty_fallback(view, error),

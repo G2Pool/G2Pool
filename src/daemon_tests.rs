@@ -31,6 +31,15 @@ fn ensure_owner_api_secret_preserves_valid_files_and_rejects_invalid_files() {
     }
 }
 
+fn passing_transaction(mut build: impl FnMut() -> Transaction) -> Transaction {
+    loop {
+        let tx = build();
+        if tx.kernels().iter().all(native::kernel_passes_floor) {
+            return tx;
+        }
+    }
+}
+
 #[test]
 fn mempool_failure_builds_an_empty_template_only_while_the_view_is_current() {
     use crate::node::tests::{native_block, setup};
@@ -42,22 +51,24 @@ fn mempool_failure_builds_an_empty_template_only_while_the_view_is_current() {
     let fallback = |view: &native::View<'_>| {
         TransactionSelection::empty_fallback(view, grin_pool::PoolError::DuplicateCommitment)
     };
-    let prepared =
-        Template::prepare_unpublished(&node, &signer, &wallet, None, |view, _, _| fallback(view))
-            .unwrap()
-            .unwrap();
+    let prepared = Template::prepare_unpublished(&node, &signer, &wallet, None, |view, _, _| {
+        fallback(view)
+    })
+    .unwrap()
+    .unwrap();
     let template = prepared.finish(&mut node.lock().unwrap()).unwrap();
     assert!(template.block.inputs().is_empty());
     assert!(template.block.outputs().iter().all(grin_core::core::Output::is_coinbase));
     assert_eq!(
         template.block.kernels().len(),
-        template.block.outputs().len() + 1
+        template.block.outputs().len() + crate::codec::BINDING_KERNEL_COUNT as usize
     );
 
-    let cancelled = Template::prepare_unpublished(&node, &signer, &wallet, None, |view, _, _| {
-        cancel.store(true, Ordering::Release);
-        fallback(view)
-    });
+    let cancelled =
+        Template::prepare_unpublished(&node, &signer, &wallet, None, |view, _, _| {
+            cancel.store(true, Ordering::Release);
+            fallback(view)
+        });
     assert!(matches!(cancelled, Err(Error::Cancelled)));
     cancel.store(false, Ordering::Release);
 
@@ -185,18 +196,20 @@ fn transaction_selection_keeps_fitting_transfers_and_skips_spent_entries() {
         let (_, output) = native_reward_key(funding + 10 + index);
         let value = node.profile.subsidy;
         let fee = tx_fee(1, 1, 1) * u64::from(index + 1);
-        let transaction = build::transaction(
-            KernelFeatures::Plain {
-                fee: FeeFields::new(0, fee).unwrap(),
-            },
-            &[
-                build::coinbase_input(value, input),
-                build::output(value - fee, output),
-            ],
-            &keys,
-            &ProofBuilder::new(&keys),
-        )
-        .unwrap();
+        let transaction = passing_transaction(|| {
+            build::transaction(
+                KernelFeatures::Plain {
+                    fee: FeeFields::new(0, fee).unwrap(),
+                },
+                &[
+                    build::coinbase_input(value, input.clone()),
+                    build::output(value - fee, output.clone()),
+                ],
+                &keys,
+                &ProofBuilder::new(&keys),
+            )
+            .unwrap()
+        });
         pool.add_to_pool(
             PoolEntry::new(transaction.clone(), TxSource::PushApi),
             None,
@@ -309,7 +322,7 @@ fn transaction_selection_rechecks_cached_nrd_eligibility_after_a_reorg() {
         common = mine_kernel_test_block(&node, &common, key, &[]);
     }
     let old_head = mine_kernel_test_block(&node, &common, funding + 8, &[]);
-    let tx = transfer_with_shared_excess(funding, nrd_features(3));
+    let tx = passing_transaction(|| transfer_with_shared_excess(funding, nrd_features(3)));
     let adapter = Arc::new(PoolToChainAdapter::new());
     adapter.set_chain(node.chain.clone());
     let mut pool = grin_pool::Pool::new(adapter, "reorg NRD".into());
@@ -323,12 +336,18 @@ fn transaction_selection_rechecks_cached_nrd_eligibility_after_a_reorg() {
     let limit = global::max_block_weight();
     let old_view = node.view().unwrap();
     assert_eq!(
-        selection.select(&pool, &old_view, limit, 1).unwrap().kernels(),
+        selection
+            .select(&pool, &old_view, limit, 1)
+            .unwrap()
+            .kernels(),
         tx.kernels()
     );
     assert!(selection.checked.is_some());
     assert_eq!(
-        selection.select(&pool, &old_view, limit, 1).unwrap().kernels(),
+        selection
+            .select(&pool, &old_view, limit, 1)
+            .unwrap()
+            .kernels(),
         tx.kernels()
     );
     global::set_local_nrd_enabled(false);
@@ -363,7 +382,10 @@ fn transaction_selection_rechecks_cached_nrd_eligibility_after_a_reorg() {
     let view = node.view().unwrap();
     assert!(view.transaction_eligible(&tx).unwrap());
     assert_eq!(
-        selection.select(&pool, &view, limit, 1).unwrap().kernels(),
+        selection
+            .select(&pool, &view, limit, 1)
+            .unwrap()
+            .kernels(),
         tx.kernels()
     );
     assert_eq!(pool.entries.len(), 1);
@@ -444,16 +466,18 @@ fn transaction_selection_trims_reward_appends_and_rechecks_cached_bodies() {
         .enumerate()
         .map(|(index, count)| {
             let fee = tx_fee(1, 1, count as usize);
-            let mut tx = build::transaction(
-                features(fee - u64::from(count - 1)),
-                &[
-                    build::input(value, paths[index].clone()),
-                    build::output(value - fee, paths[index + 1].clone()),
-                ],
-                &keys,
-                &builder,
-            )
-            .unwrap();
+            let mut tx = passing_transaction(|| {
+                build::transaction(
+                    features(fee - u64::from(count - 1)),
+                    &[
+                        build::input(value, paths[index].clone()),
+                        build::output(value - fee, paths[index + 1].clone()),
+                    ],
+                    &keys,
+                    &builder,
+                )
+                .unwrap()
+            });
             value -= fee;
             // Add signed kernels while keeping the commitment sum and total fee.
             let mut offsets = Vec::new();
@@ -462,9 +486,13 @@ fn transaction_selection_trims_reward_appends_and_rechecks_cached_bodies() {
                 bytes[28..].copy_from_slice(&index.to_be_bytes());
                 let secret = SecretKey(bytes);
                 offsets.push(BlindingFactor::from_secret_key(secret.clone()));
-                tx.body
-                    .kernels
-                    .push(crate::wallet::kernel(secret, features(1)).unwrap());
+                let kernel = loop {
+                    let kernel = crate::wallet::kernel(secret.clone(), features(1)).unwrap();
+                    if native::kernel_passes_floor(&kernel) {
+                        break kernel;
+                    }
+                };
+                tx.body.kernels.push(kernel);
             }
             tx.body.kernels.sort_unstable();
             tx.offset = sum_kernel_offsets(vec![tx.offset], offsets).unwrap();
@@ -490,7 +518,10 @@ fn transaction_selection_trims_reward_appends_and_rechecks_cached_bodies() {
         parent_and_child
     );
     assert_eq!(
-        selection.select(&pool, &view, limit, 12).unwrap().kernels(),
+        selection
+            .select(&pool, &view, limit, 12)
+            .unwrap()
+            .kernels(),
         transactions[0].kernels()
     );
 
@@ -553,16 +584,18 @@ fn mining_omits_immature_and_height_locked_transfers_after_a_shorter_reorg() {
         let child = funding + index as u32;
         let (keys, input) = native_reward_key(child);
         let (_, output) = native_reward_key(child + 100);
-        let tx = build::transaction(
-            features,
-            &[
-                build::coinbase_input(value, input),
-                build::output(value - fee, output),
-            ],
-            &keys,
-            &ProofBuilder::new(&keys),
-        )
-        .unwrap();
+        let tx = passing_transaction(|| {
+            build::transaction(
+                features,
+                &[
+                    build::coinbase_input(value, input.clone()),
+                    build::output(value - fee, output.clone()),
+                ],
+                &keys,
+                &ProofBuilder::new(&keys),
+            )
+            .unwrap()
+        });
         assert!(node.view().unwrap().transaction_eligible(&tx).unwrap());
         pool.add_to_pool(PoolEntry::new(tx.clone(), TxSource::PushApi), None, &tall)
             .unwrap();
@@ -659,18 +692,20 @@ fn transaction_selection_uses_the_body_maturity_cutoff_during_a_header_fork() {
     let body_head = node.chain.head_header().unwrap();
     let (_, output) = native_reward_key(funding + 100);
     let fee = tx_fee(1, 1, 1);
-    let tx = build::transaction(
-        KernelFeatures::Plain {
-            fee: FeeFields::new(0, fee).unwrap(),
-        },
-        &[
-            build::coinbase_input(value, input),
-            build::output(value - fee, output),
-        ],
-        &keys,
-        &ProofBuilder::new(&keys),
-    )
-    .unwrap();
+    let tx = passing_transaction(|| {
+        build::transaction(
+            KernelFeatures::Plain {
+                fee: FeeFields::new(0, fee).unwrap(),
+            },
+            &[
+                build::coinbase_input(value, input.clone()),
+                build::output(value - fee, output.clone()),
+            ],
+            &keys,
+            &ProofBuilder::new(&keys),
+        )
+        .unwrap()
+    });
     let adapter = Arc::new(PoolToChainAdapter::new());
     adapter.set_chain(node.chain.clone());
     let mut pool = grin_pool::Pool::new(adapter, "header fork transactions".into());
@@ -703,12 +738,15 @@ fn transaction_selection_uses_the_body_maturity_cutoff_during_a_header_fork() {
 
     let node = Arc::new(Mutex::new(node));
     let mut selection = TransactionSelection::default();
-    let prepared =
-        Template::prepare_unpublished(&node, &signer, &wallet, None, |view, limit, reward_count| {
-            selection.select(&pool, view, limit, reward_count)
-        })
-        .unwrap()
-        .unwrap();
+    let prepared = Template::prepare_unpublished(
+        &node,
+        &signer,
+        &wallet,
+        None,
+        |view, limit, reward_count| selection.select(&pool, view, limit, reward_count),
+    )
+    .unwrap()
+    .unwrap();
     let template = prepared.finish(&mut node.lock().unwrap()).unwrap();
     assert_eq!(template.block.header.prev_hash, body_head.hash());
     assert!(template.block.kernels().contains(&tx.kernels()[0]));
@@ -1197,4 +1235,95 @@ fn grin_api_serves_foreign_requests_and_protects_owner_requests() {
     assert_eq!(fs::read_to_string(&secret_path).unwrap(), secret);
     check_owner(api_address);
     daemon.stop();
+}
+
+#[test]
+fn transaction_selection_skips_low_kernels_and_their_dependents() {
+    use crate::{
+        node::tests::{native_block, native_reward_key, setup},
+        wallet,
+    };
+    use grin_core::{
+        core::{FeeFields, KernelFeatures},
+        libtx::{build, tx_fee, ProofBuilder},
+    };
+    use grin_keychain::BlindingFactor;
+    use grin_pool::{PoolEntry, TxSource};
+    use grin_servers::common::adapters::PoolToChainAdapter;
+    use grin_util::secp::key::ONE_KEY;
+
+    let (node, _, _, _dir) = setup();
+    let funding = 94_700;
+    for key in funding..funding + 7 {
+        let block = native_block(&node, &node.chain.head_header().unwrap(), key);
+        node.chain
+            .process_block(block, grin_chain::Options::NONE)
+            .unwrap();
+    }
+    let value = node.profile.subsidy;
+    let fee = tx_fee(1, 1, 1);
+    let features = KernelFeatures::Plain {
+        fee: FeeFields::new(0, fee).unwrap(),
+    };
+    let transfer = |input, output, coinbase, low| {
+        let (keys, input) = native_reward_key(input);
+        let (_, output) = native_reward_key(output);
+        let kernel = loop {
+            let kernel = wallet::kernel(ONE_KEY, features).unwrap();
+            if native::kernel_passes_floor(&kernel) != low {
+                break kernel;
+            }
+        };
+        let (input, value) = if coinbase {
+            (build::coinbase_input(value, input), value)
+        } else {
+            (build::input(value - fee, input), value - fee)
+        };
+        let builder = ProofBuilder::new(&keys);
+        let parts = [input, build::output(value - fee, output)];
+        build::transaction_with_kernel(
+            &parts,
+            kernel,
+            BlindingFactor::from_secret_key(ONE_KEY),
+            &keys,
+            &builder,
+        )
+        .unwrap()
+    };
+    let parent = transfer(funding, funding + 10, true, true);
+    let child = transfer(funding + 10, funding + 11, false, false);
+    let independent = transfer(funding + 1, funding + 12, true, false);
+    let second = transfer(funding + 2, funding + 13, true, false);
+    let adapter = Arc::new(PoolToChainAdapter::new());
+    adapter.set_chain(node.chain.clone());
+    let mut pool = grin_pool::Pool::new(adapter, "binding filtering".into());
+    let head = node.chain.head_header().unwrap();
+    for tx in [parent, child, independent.clone()] {
+        pool.add_to_pool(PoolEntry::new(tx, TxSource::PushApi), None, &head)
+            .unwrap();
+    }
+    let view = node.view().unwrap();
+    let limit = global::max_block_weight()
+        - crate::codec::BINDING_KERNEL_COUNT * grin_core::consensus::KERNEL_WEIGHT;
+    let mut selector = TransactionSelection::default();
+    assert_eq!(
+        selector.select(&pool, &view, limit, 1).unwrap(),
+        independent
+    );
+    assert_eq!(
+        selector.select(&pool, &view, limit, 1).unwrap(),
+        independent
+    );
+
+    pool.add_to_pool(
+        PoolEntry::new(second.clone(), TxSource::PushApi),
+        None,
+        &head,
+    )
+    .unwrap();
+    let both = aggregate(&[independent, second]).unwrap();
+    assert_eq!(selector.select(&pool, &view, limit, 1).unwrap(), both);
+
+    pool.entries.remove(0);
+    assert_eq!(selector.select(&pool, &view, limit, 1).unwrap(), both);
 }
