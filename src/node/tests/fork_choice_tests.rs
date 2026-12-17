@@ -141,6 +141,120 @@ fn disconnected_branch_can_return_when_its_newest_receipt_is_trimmed() {
 }
 
 #[test]
+fn disconnected_undecided_forks_converge_after_their_boundaries_age_out() {
+    use ForkComparison::{PreferLeft, PreferRight, Undecided};
+
+    let (mut left, signer, payments, dir) =
+        setup_with_limits(Some(1_024), StorageLimits::default());
+    left.profile.extend_finance_fixture(4);
+    left.profile.set_receipt_windows(4);
+    left.profile.fixture_score_receipts = Some(4);
+    left.store
+        .attach_native(left.chain.clone(), left.profile.clone())
+        .unwrap();
+    let mut store = Store::open(
+        &dir.path().join("undecided-right"),
+        left.profile.pool_id,
+        StorageLimits::default(),
+    )
+    .unwrap();
+    store.bind_wallet(signer.account()).unwrap();
+    let mut right = Node::start(
+        left.chain.clone(),
+        left.profile.clone(),
+        store,
+        Limits::default(),
+        synchronized(),
+    )
+    .unwrap();
+
+    let advance_grin = |node: &Node, child| {
+        let parent = node.chain.head_header().unwrap();
+        let block = native_block(node, &parent, child);
+        node.chain
+            .process_block(block, grin_chain::Options::MINE)
+            .unwrap();
+    };
+    let mine = |node: &mut Node, offset, count| {
+        let start = node.chain.head_header().unwrap().timestamp.timestamp() + offset;
+        (0..count)
+            .map(|step| share_at(node, &signer, &payments, Some(start + 10 * step)).0)
+            .last()
+            .unwrap()
+    };
+
+    // Both branches exhaust the cap at height 1. B has more work at height 2.
+    advance_grin(&left, 1);
+    mine(&mut left, 5, 5);
+    mine(&mut right, 10, 5);
+    advance_grin(&left, 2);
+    let a = mine(&mut left, 5, 1);
+    let b = mine(&mut right, 10, 2);
+
+    let assert_comparisons = |left: &Node, right: &Node, ab, ba| {
+        let height = left.view().unwrap().head.height;
+        let (_, a_facts) = left.evaluate_cached(a).unwrap();
+        let (_, b_facts) = right.evaluate_cached(b).unwrap();
+        let a_branch = a_facts.branch().unwrap();
+        let b_branch = b_facts.branch().unwrap();
+        assert!(a_branch.common_primary(b_branch).is_none());
+        assert_eq!(
+            left.compare_verified_branches(height, a, &a_facts, b, &b_facts)
+                .unwrap(),
+            ab
+        );
+        assert_eq!(
+            right
+                .compare_verified_branches(height, b, &b_facts, a, &a_facts)
+                .unwrap(),
+            ba
+        );
+    };
+    let assert_incumbent = |node: &Node, incumbent, rival| {
+        assert_eq!(node.parent().unwrap(), Parent::Receipt(incumbent));
+        let heads = &node.published.read().unwrap().heads;
+        assert_eq!(heads.len(), 2);
+        assert!(heads.contains(&incumbent) && heads.contains(&rival));
+    };
+
+    let low = left.profile.work_low(2);
+    assert_eq!(low, 0);
+    assert_comparisons(&left, &right, Undecided, Undecided);
+    acquire(&right, &mut left, b);
+    acquire(&left, &mut right, a);
+    assert_incumbent(&left, a, b);
+    assert_incumbent(&right, b, a);
+    for tip in [a, b] {
+        let score = &left.retained_scores[&tip];
+        assert_eq!(score.incomplete_at, Some(1));
+        assert!(!score.at(low).unwrap().1);
+    }
+
+    // The lower edge of the scoring window still includes height 1.
+    advance_grin(&left, 3);
+    advance_grin(&left, 4);
+    recover(&mut left);
+    recover(&mut right);
+    let low = left.profile.work_low(left.view().unwrap().head.height);
+    assert_eq!(low, 1);
+    assert_incumbent(&left, a, b);
+    assert_incumbent(&right, b, a);
+    assert!(!left.retained_scores[&a].at(low).unwrap().1);
+    assert!(!left.retained_scores[&b].at(low).unwrap().1);
+    assert_comparisons(&left, &right, Undecided, Undecided);
+
+    advance_grin(&left, 5);
+    recover(&mut left);
+    recover(&mut right);
+    let low = left.profile.work_low(left.view().unwrap().head.height);
+    assert_eq!(low, 2);
+    assert_comparisons(&left, &right, PreferRight, PreferLeft);
+    for node in [&left, &right] {
+        assert_eq!(node.parent().unwrap(), Parent::Receipt(b));
+    }
+}
+
+#[test]
 fn short_branches_preserve_the_preferred_tip_across_refresh_and_restart() {
     let (mut left, signer, payments, dir) = setup();
     let object_limit = 500;
