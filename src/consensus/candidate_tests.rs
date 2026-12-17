@@ -43,10 +43,13 @@ fn native_winner_rejects_a_transaction_offset_that_changes_the_proved_body() {
         native: Blob(native::native_bytes(&transaction).unwrap()),
     })
     .unwrap();
-    template.material.retain(|object| object.key.kind != Kind::Transaction);
-    template.job.transaction_only = object.key.id;
-    template.material.push(object);
-    rebind_template(&node, &signer, &mut template);
+    rebind_template(&node, &signer, &mut template, |template| {
+        template
+            .material
+            .retain(|object| object.key.kind != Kind::Transaction);
+        template.job.transaction_only = object.key.id;
+        template.material.push(object);
+    });
     let (tip, objects) = mine_winning_template(&mut template);
     let staged = node.prepare_stage(objects).unwrap().run().unwrap();
     node.finish_stage(staged).unwrap();
@@ -109,23 +112,14 @@ fn losing_share_rejects_inflated_finder_fees_without_matching_hidden_kernels() {
     template.job.reward_append = proof_obj.key.id;
     template.material.push(finder_obj);
     template.material.push(proof_obj);
-    template.job_signature = signer.sign_job(&template.job).unwrap();
-    let offset = BlindingFactor::from_slice(
-        &template.job.offset(&template.job_signature).unwrap(),
-    );
-    let binding = native::binding_kernel(
-        &offset,
-        &parent.total_kernel_offset,
-        &BlindingFactor::from_slice(&template.job.tx_offset),
-    )
-    .unwrap();
-    template.block.header.total_kernel_offset = offset;
-    proof.apply_roots_for_test(
-        &parent,
-        &peaks,
-        &mut template.block.header,
+    bind_losing_header(
+        &signer,
+        &mut template,
+        &proof,
+        (&parent, &peaks),
         &[inflated.output],
-        &[inflated.kernel, binding],
+        inflated.kernel,
+        &[],
     );
 
     let (tip, objects) = mine_template(&mut template);
@@ -176,7 +170,6 @@ fn stage_losing_share_with_hidden_kernel(
     hidden: TxKernel,
 ) -> Id {
     use crate::node::tests::mine_losing_template;
-    use grin_core::core::pmmr::{insertion_to_pmmr_index, n_leaves};
 
     let view = node.view().unwrap();
     let parent = view.anchor(&template.job.anchor).unwrap();
@@ -198,30 +191,58 @@ fn stage_losing_share_with_hidden_kernel(
     .unwrap();
     *old_append = Object::content(&proof).unwrap();
     template.job.reward_append = old_append.key.id;
-    template.job_signature = signer.sign_job(&template.job).unwrap();
-    let offset = BlindingFactor::from_slice(&template.job.offset(&template.job_signature).unwrap());
-    let binding = native::binding_kernel(
-        &offset,
-        &parent.total_kernel_offset,
-        &BlindingFactor::zero(),
+    let reward: Reward = decode(
+        &template
+            .material
+            .iter()
+            .find(|obj| obj.key.kind == Kind::Finder)
+            .unwrap()
+            .bytes,
     )
     .unwrap();
-    let mut expected_kernels: Vec<_> = template
-        .block
-        .kernels()
-        .iter()
-        .copied()
-        .filter(TxKernel::is_coinbase)
-        .collect();
-    expected_kernels.push(binding);
-    let header = &mut template.block.header;
-    header.total_kernel_offset = offset;
-    header.kernel_mmr_size = insertion_to_pmmr_index(n_leaves(header.kernel_mmr_size) + 1);
-    proof.apply_roots_for_test(&parent, &peaks, header, &outputs, &expected_kernels);
+    let finder = native::parse(&reward.kernel.0).unwrap();
+    bind_losing_header(
+        signer,
+        template,
+        &proof,
+        (&parent, &peaks),
+        &outputs,
+        finder,
+        &[hidden],
+    );
     let (tip, objects) = mine_losing_template(template);
     let staged = node.prepare_stage(objects).unwrap().run().unwrap();
     node.finish_stage(staged).unwrap();
     tip
+}
+
+fn bind_losing_header(
+    signer: &Signer,
+    template: &mut Template,
+    proof: &RewardAppend,
+    (parent, peaks): (&BlockHeader, &native::ParentPeaks),
+    outputs: &[Output],
+    finder: TxKernel,
+    hidden: &[TxKernel],
+) {
+    let mut kernels = [hidden, &[finder]].concat();
+    let (signature, nonce, binding) =
+        crate::node::tests::sign_test_binding(signer, &template.job, &kernels);
+    template.job_signature = signature;
+    template.bind_nonce = nonce;
+    kernels.extend(binding);
+    kernels.sort_unstable();
+    let header = &mut template.block.header;
+    let (_, size, path) = native::kernel_first_leaf_proof(peaks, &kernels).unwrap();
+    header.kernel_mmr_size = size;
+    template.binding_path = path;
+    proof.apply_roots_for_test(
+        parent,
+        peaks,
+        header,
+        outputs,
+        &[binding[0], binding[1], finder],
+    );
 }
 
 #[test]
@@ -335,4 +356,81 @@ fn mined_template_preserves_grin_kernels_with_shared_excess() {
         native::native_bytes(&reconstructed).unwrap(),
         native::native_bytes(&template.block).unwrap()
     );
+}
+
+#[test]
+fn binding_rejects_noncanonical_evidence_and_low_finder_kernels() {
+    use crate::node::tests::{mine_template, native_reward_key, prepare_template, setup};
+    use grin_core::{
+        core::KernelFeatures,
+        libtx::{reward, ProofBuilder},
+    };
+    use grin_keychain::{Keychain, SwitchCommitmentType};
+
+    let (mut node, signer, payments, _dir) = setup();
+    let mut template =
+        prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
+    let (_, objects) = mine_template(&mut template);
+    let core: Core = decode(
+        &objects
+            .iter()
+            .find(|obj| obj.key.kind == Kind::Core)
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    let view = node.view().unwrap();
+    let mut work = Work::verify(&encode(&core).unwrap(), &view).unwrap();
+    let verify = |core: &Core| Work::verify(&encode(core).unwrap(), &view);
+    let mut changed = core.clone();
+    changed.binding_path.0.push([0; 32]);
+    assert!(matches!(
+        verify(&changed),
+        Err(Error::CandidateRejected("binding proof length"))
+    ));
+    let mut changed = core.clone();
+    changed.bind_nonce ^= 1;
+    assert!(matches!(
+        verify(&changed),
+        Err(Error::CandidateRejected("binding proof root"))
+    ));
+    let mut changed = core;
+    let mut job = template.job.clone();
+    job.tx_offset = [0xff; 32];
+    changed.job = Blob(encode(&job).unwrap());
+    changed.signature = signer.sign_job(&job).unwrap();
+    assert!(matches!(
+        verify(&changed),
+        Err(Error::CandidateRejected("transaction offset scalar"))
+    ));
+
+    let (keys, path) = native_reward_key(96_900);
+    let (output, _) = reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
+    let value = node.profile.subsidy;
+    let secret = keys
+        .derive_key(value, &path, SwitchCommitmentType::Regular)
+        .unwrap();
+    let kernel = loop {
+        let kernel = crate::wallet::kernel(secret.clone(), KernelFeatures::Coinbase).unwrap();
+        if !native::kernel_passes_floor(&kernel) {
+            break kernel;
+        }
+    };
+    kernel.verify().unwrap();
+    let reward = Object::content(&Reward {
+        output: Blob(native::native_bytes(&output).unwrap()),
+        kernel: Blob(native::native_bytes(&kernel).unwrap()),
+    })
+    .unwrap();
+    work.job.finder_reward = reward.key.id;
+    drop(view);
+    let staged = node.prepare_stage(vec![reward]).unwrap().run().unwrap();
+    node.finish_stage(staged).unwrap();
+    let view = node.view().unwrap();
+    let mut validator =
+        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+    assert!(matches!(
+        validator.check_finder(&work, value),
+        Err(Error::CandidateRejected("finder kernel floor"))
+    ));
 }

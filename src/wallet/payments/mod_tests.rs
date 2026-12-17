@@ -587,13 +587,14 @@ fn shared_finder_reward_remains_spendable_after_reorg_moves_its_output() {
         )
         .unwrap()
     };
-    let prepare = |transaction| {
-        let mut job =
-            Template::prepare_unpublished(&node, &signer, &wallet, None, |_, _, _| Ok(transaction))
-                .unwrap()
-                .unwrap()
-                .finish(&mut node.lock().unwrap())
-                .unwrap();
+    let prepare = |transaction: Transaction| {
+        let mut job = Template::prepare_unpublished(&node, &signer, &wallet, None, |_, _, _, _| {
+            Ok(transaction.clone())
+        })
+        .unwrap()
+        .unwrap()
+        .finish(&mut node.lock().unwrap())
+        .unwrap();
         let target =
             job.block.header.total_difficulty().to_num() - parent.total_difficulty().to_num();
         pow::pow_size(

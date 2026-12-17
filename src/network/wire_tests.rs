@@ -39,6 +39,8 @@ pub(in crate::network) fn share_push_fixture(hidden_outputs: usize, finder_paddi
         header: Blob(vec![8]),
         job: Blob(encode(&job).unwrap()),
         signature: [0; 64],
+        bind_nonce: 0,
+        binding_path: List(vec![]),
     };
     let key = Key::new(Kind::Core, core.work_id());
     let core = Object::new(key, encode(&core).unwrap()).unwrap();
@@ -192,6 +194,8 @@ fn lineage_reply_accepts_only_a_linked_prefix_from_the_requested_core() {
                 header,
                 job: Blob(encode(&job).unwrap()),
                 signature: [0; 64],
+                bind_nonce: 0,
+                binding_path: List(vec![]),
             })
             .unwrap(),
         )
@@ -294,7 +298,13 @@ fn lineage_reply_accepts_only_a_linked_prefix_from_the_requested_core() {
 }
 #[test]
 fn maximum_object_batches_include_envelope_overhead() {
-    for (kind, count) in [(Kind::Transaction, 11), (Kind::RewardAppend, REQUEST_KEYS)] {
+    use crate::codec::Object as _;
+
+    for (kind, count) in [
+        (Kind::Transaction, 11),
+        (Kind::RewardAppend, REQUEST_KEYS),
+        (Kind::Core, REQUEST_KEYS),
+    ] {
         let mut keys: Vec<_> = (0..count).map(|n| Key::new(kind, [n as u8; 32])).collect();
         let ceiling = get_reply_ceiling(&keys).unwrap();
         assert_eq!(ceiling, 4 + keys.len() * (37 + kind.ceiling()));
@@ -302,6 +312,9 @@ fn maximum_object_batches_include_envelope_overhead() {
         keys.push(Key::new(kind, [count as u8; 32]));
         assert!(get_reply_ceiling(&keys).is_err());
     }
+    let lineage_ceiling = Message::GetLineage([0; 32]).response_ceiling().unwrap();
+    assert_eq!(lineage_ceiling, 4 + LINEAGE_CORES * (37 + Core::MAX));
+    assert!(lineage_ceiling <= FRAME);
 }
 #[test]
 fn deterministic_wire_fuzz_never_panics_or_accepts_trailing_bytes() {

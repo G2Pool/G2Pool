@@ -76,7 +76,7 @@ pub(crate) fn winner_below_pool_target(
 ) -> Template {
     use grin_core::core::Transaction;
     // Real, fully admitted shares with compressed timestamps raise the next
-    // assigned target; the job and its native offset binding stay untouched.
+    // assigned target; the job and its first-kernel binding stay intact.
     for _ in 0..8 {
         crate::node::tests::share(node, signer, payments);
         let mut template =
@@ -286,7 +286,12 @@ fn saved_native_winner_below_pool_target_completes_replay() {
     let template = winner_below_pool_target(&mut node, &signer, &payments);
     let solutions = Solutions::new(&node.store);
     let id = solutions.save(&template, &template.block).unwrap();
-    assert!(node.store.read(Key::new(Kind::Core, id)).is_ok());
+    let bytes = node.store.read(Key::new(Kind::Core, id)).unwrap();
+    let mut core: codec::Core = codec::decode(&bytes).unwrap();
+    let (job, header) = core.job_and_header().unwrap();
+    assert!(below_pool_target(&core, &job, &header, &template.native_parent).unwrap());
+    core.binding_path.0.push([0; 32]);
+    assert!(!below_pool_target(&core, &job, &header, &template.native_parent).unwrap());
     let hash = template.block.hash();
     let node = Arc::new(Mutex::new(node));
     solutions.replay(&node).unwrap();

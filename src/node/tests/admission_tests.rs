@@ -7,6 +7,8 @@ fn downloaded_core_checks_work_id_before_decoding_job() {
         header: Blob(vec![1]),
         job: Blob(Vec::new()),
         signature: [0; 64],
+        bind_nonce: 0,
+        binding_path: List(vec![]),
     };
     let mut requested = core.work_id();
     requested[0] ^= 1;
@@ -94,6 +96,8 @@ pub(crate) fn speculative_tip_screening_precedes_peer_work_and_acquisition_pins(
             header: Blob(vec![nonce]),
             job: Blob(encode(&job).unwrap()),
             signature: [0; 64],
+            bind_nonce: 0,
+            binding_path: List(vec![]),
         };
         Object::new(Key::new(Kind::Core, core.work_id()), encode(&core).unwrap()).unwrap()
     };
@@ -461,7 +465,7 @@ fn prepared_template_does_not_publish_after_native_head_changes() {
         .unwrap()
         .resume(&mut node)
         .unwrap()
-        .run(&wallet, &payments, |_, _, _| Ok(Transaction::empty()))
+        .run(&wallet, &payments, |_, _, _, _| Ok(Transaction::empty()))
         .unwrap();
     let saved = node.store.wallet_catalogue().unwrap().unwrap();
     let head = node.chain.head_header().unwrap();
@@ -508,7 +512,7 @@ fn mined_work_and_signed_wallet_statements_cannot_be_relabelled_for_another_pool
     core.signature = wallet.sign_job(&job).unwrap();
     assert!(matches!(
         Work::verify(&encode(&core).unwrap(), &other),
-        Err(Error::CandidateRejected("signed job offset"))
+        Err(Error::CandidateRejected("binding proof root"))
     ));
 
     let mut core: Core = decode(&bytes).unwrap();
@@ -534,7 +538,7 @@ fn mined_work_and_signed_wallet_statements_cannot_be_relabelled_for_another_pool
     assert_eq!(changed.work_id(), tip);
     assert!(matches!(
         Work::verify(&encode(&changed).unwrap(), &view),
-        Err(Error::CandidateRejected("signed job offset"))
+        Err(Error::CandidateRejected("binding proof root"))
     ));
     let inventory: Inventory = decode(
         &node

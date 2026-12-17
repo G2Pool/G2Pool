@@ -366,37 +366,18 @@ fn stalled_headers_cannot_fence_local_accounting_or_recovery() {
     let (mut node, signer, payments, _dir) = setup();
     let template =
         crate::mining::submission::tests::winning_template(&mut node, &signer, &payments);
+    let mut probe = prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
     let mut stalled = Vec::new();
     for n in 1..MAX_ACQUISITIONS {
-        let mut job = template.job.clone();
-        job.parent = Parent::Receipt([n as u8; 32]);
-        let mut header = template.block.header.clone();
-        let signature = signer.sign_job(&job).unwrap();
-        header.total_kernel_offset =
-            grin_keychain::BlindingFactor::from_slice(&job.offset(&signature).unwrap());
-        pow::pow_size(
-            &mut header,
-            Difficulty::from_num(job.difficulty),
-            global::proofsize(),
-            global::min_edge_bits(),
-        )
-        .unwrap();
-        let bytes = crate::native::native_bytes(&header).unwrap();
-        let tip = hash("WORK_ID", &bytes);
-        let checked = node
-            .prepare_stage(vec![Object::new(
-                Key::new(Kind::Core, tip),
-                encode(&Core {
-                    header: Blob(bytes),
-                    job: Blob(encode(&job).unwrap()),
-                    signature,
-                })
-                .unwrap(),
-            )
-            .unwrap()])
-            .unwrap()
-            .run()
+        rebind_template(&node, &signer, &mut probe, |template| {
+            template.job.parent = Parent::Receipt([n as u8; 32]);
+        });
+        let (tip, objects) = mine_template(&mut probe);
+        let core = objects
+            .into_iter()
+            .find(|obj| obj.key.kind == Kind::Core)
             .unwrap();
+        let checked = node.prepare_stage(vec![core]).unwrap().run().unwrap();
         node.finish_stage(checked).unwrap();
         let turn = node.take_turn(tip).unwrap().unwrap();
         let (turn, outcome) = turn.run();

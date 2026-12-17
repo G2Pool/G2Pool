@@ -50,6 +50,8 @@ fn signed_core_ceiling_covers_each_native_share_profile() {
             header: Blob(bytes),
             job: Blob(job.clone()),
             signature: [0; 64],
+            bind_nonce: 12,
+            binding_path: List(vec![[7; 32]; MAX_BINDING_PATH]),
         };
         let encoded = encode(&core).unwrap();
         assert_eq!(decode::<Core>(&encoded).unwrap(), core);

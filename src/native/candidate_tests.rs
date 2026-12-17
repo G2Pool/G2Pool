@@ -1,7 +1,7 @@
 use super::*;
 use crate::node::{tests::native_reward_key, Node};
 use grin_core::{
-    core::NRDRelativeHeight,
+    core::{FeeFields, NRDRelativeHeight},
     libtx::{build, reward, tx_fee, ProofBuilder},
 };
 use secp::key::ONE_KEY;
@@ -213,37 +213,43 @@ fn coupon_checks_do_not_wait_for_grin_signing() {
 }
 
 #[test]
-fn public_binding_matches_grin_while_its_signing_context_is_busy() {
-    use secp::key::ONE_KEY;
+fn public_binding_is_deterministic_and_cancels_while_grin_signing_is_busy() {
     use std::{sync::mpsc, thread, time::Duration};
 
-    let job = BlindingFactor::from_secret_key(ONE_KEY);
-    let parent = job.clone();
-    let tx = job.clone();
-    let nonce = scalar(hash("BINDING_KERNEL_NONCE", job.as_ref())).unwrap();
+    let pair = || {
+        let binding = Binding::new(b"test job", &[3; 64]).unwrap();
+        [binding.positive(42).unwrap(), binding.negative().unwrap()]
+    };
+    let expected = pair();
+    let (send, receive) = mpsc::channel();
     let shared = grin_util::static_secp_instance();
     let hold = shared.lock();
-    let nonce = secp::key::SecretKey::from_slice(&hold, &nonce).unwrap();
-    // The parent and transaction each add one and the job subtracts one.
-    let expected = sign_kernel(
-        &hold,
-        ONE_KEY,
-        KernelFeatures::Plain {
-            fee: FeeFields::zero(),
-        },
-        Some(&nonce),
-    )
-    .unwrap();
-    let (send, receive) = mpsc::channel();
-    let worker = thread::spawn(move || {
-        send.send(binding_kernel(&job, &parent, &tx)).unwrap();
-    });
+    let worker = thread::spawn(move || send.send(pair()).unwrap());
     let actual = receive.recv_timeout(Duration::from_secs(5));
     drop(hold);
     worker.join().unwrap();
+    let actual = actual.unwrap();
+    assert_eq!(actual, expected);
+    assert!(kernel_passes_floor(&actual[1]));
+    for kernel in actual {
+        assert!(kernel.is_coinbase());
+        kernel.verify().unwrap();
+    }
+    let secp = &*PUBLIC_SECP;
+    let test_excess = secp.commit(0, ONE_KEY).unwrap();
     assert_eq!(
-        native_bytes(&actual.unwrap().unwrap()).unwrap(),
-        native_bytes(&expected).unwrap(),
+        secp.commit_sum(
+            vec![test_excess, actual[0].excess, actual[1].excess],
+            vec![]
+        )
+        .unwrap(),
+        test_excess,
+    );
+    let mut inverse = ONE_KEY;
+    inverse.neg_assign(secp).unwrap();
+    assert_eq!(
+        cumulative_offset(&BlindingFactor::from_secret_key(ONE_KEY), &inverse.0).unwrap(),
+        None
     );
 }
 
@@ -286,11 +292,12 @@ fn assembling_rewards_preserves_grin_order_and_rejects_collisions() {
         body = body.with_output(output).with_kernel(kernel);
     }
     let finder = pair(101);
-    let binding = pair(250).1;
+    let binding = [pair(249).1, pair(250).1];
     for coupons in [vec![], (41..=100).map(pair).collect()] {
         let expected = coupons.iter().fold(
             body.clone()
-                .with_kernel(binding)
+                .with_kernel(binding[0])
+                .with_kernel(binding[1])
                 .with_output(finder.0)
                 .with_kernel(finder.1),
             |body, &(output, kernel)| body.with_output(output).with_kernel(kernel),
@@ -522,4 +529,95 @@ fn candidate_checks_survive_a_reorg_only_for_exact_bodies_with_common_parents() 
         Err(Error::CandidateRejected("native body"))
     ));
     assert!(!checks.contains(digest));
+}
+
+#[test]
+fn cancelling_coinbases_hydrate_with_stock_grin_and_survive_a_reorg() {
+    use crate::node::tests::{mine_winning_template, native_block, prepare_template, setup};
+    use grin_chain::Options;
+    use grin_core::core::CompactBlock;
+    use grin_pool::{Pool, PoolEntry, TxSource};
+    use grin_servers::common::adapters::PoolToChainAdapter;
+
+    let (mut node, signer, payments, _dir) = setup();
+    let chain = node.chain.clone();
+    let adapter = Arc::new(PoolToChainAdapter::new());
+    adapter.set_chain(chain.clone());
+    let mut mempool = Pool::new(adapter, "compact relay".into());
+    let funding = 95_100;
+    for key in funding..funding + global::coinbase_maturity() as u32 {
+        let block = native_block(&node, &chain.head_header().unwrap(), key);
+        chain.process_block(block, Options::NONE).unwrap();
+    }
+    let common = chain.head_header().unwrap();
+    let fee = tx_fee(1, 1, 1);
+    let transfer = transfer_with_shared_excess(
+        funding,
+        KernelFeatures::Plain {
+            fee: FeeFields::new(0, fee).unwrap(),
+        },
+    );
+
+    let mut original = common.clone();
+    for transaction in [Transaction::empty(), transfer] {
+        let kernel_count = transaction.kernels().len();
+        if kernel_count != 0 {
+            mempool
+                .add_to_pool(
+                    PoolEntry::new(transaction.clone(), TxSource::PushApi),
+                    None,
+                    &original,
+                )
+                .unwrap();
+        }
+        let offset = cumulative_offset(
+            &original.total_kernel_offset,
+            transaction.offset.as_ref().try_into().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let mut template = prepare_template(&mut node, &signer, &payments, transaction).unwrap();
+        mine_winning_template(&mut template);
+        let block = template.block;
+        assert_eq!(block.header.total_kernel_offset, offset);
+        let compact = CompactBlock::from(block.clone());
+        let compact: CompactBlock = parse(&native_bytes(&compact).unwrap()).unwrap();
+        assert_eq!(compact.kern_full().len(), 3);
+        assert_eq!(compact.out_full().len(), 1);
+        assert_eq!(compact.kern_ids().len(), kernel_count);
+        let (transactions, missing) =
+            mempool.retrieve_transactions(compact.hash(), compact.nonce, compact.kern_ids());
+        assert!(missing.is_empty());
+        let hydrated = Block::hydrate_from(compact, &transactions).unwrap();
+        assert_eq!(
+            native_bytes(&hydrated).unwrap(),
+            native_bytes(&block).unwrap()
+        );
+        original = hydrated.header.clone();
+        chain.process_block(hydrated, Options::NONE).unwrap();
+        assert_eq!(chain.head().unwrap().hash(), original.hash());
+    }
+
+    let mut fork = common;
+    let mut key = funding + 100;
+    while fork.total_difficulty() <= original.total_difficulty() {
+        let block = native_block(&node, &fork, key);
+        key += 1;
+        fork = block.header.clone();
+        chain.process_block(block, Options::NONE).unwrap();
+    }
+    assert_eq!(chain.head().unwrap().hash(), fork.hash());
+
+    let mut restored = original.clone();
+    while restored.total_difficulty() <= fork.total_difficulty() {
+        let block = native_block(&node, &restored, key);
+        key += 1;
+        restored = block.header.clone();
+        chain.process_block(block, Options::NONE).unwrap();
+    }
+    assert_eq!(chain.head().unwrap().hash(), restored.hash());
+    assert_eq!(
+        chain.get_header_by_height(original.height).unwrap().hash(),
+        original.hash()
+    );
 }

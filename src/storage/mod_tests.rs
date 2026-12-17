@@ -510,6 +510,8 @@ fn full_receipt_window_retains_inventory_keys_without_coupon_pages() {
                 header: Blob(bytes.to_vec()),
                 job: Blob(vec![]),
                 signature: [0; 64],
+                bind_nonce: 0,
+                binding_path: List(vec![]),
             };
             tip = core.work_id();
             objects.push(Object::new(Key::new(Kind::Core, tip), encode(&core).unwrap()).unwrap());
