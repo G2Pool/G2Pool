@@ -1,6 +1,8 @@
 use super::*;
 
 pub const NATIVE_CODEC: u32 = 1000;
+// Bump whenever pool consensus rules change.
+pub const CONSENSUS_VERSION: u32 = 1;
 pub(crate) const IDLE_RETARGET_BLOCKS: u64 = 6;
 pub(super) const MAX_PAYOUT_RECEIPTS: usize = 2048;
 
@@ -15,6 +17,14 @@ const PUBLIC_PAYOUT_RESERVATION: u64 =
 #[cfg(test)]
 const COMPACT_BLOCK_LIMIT: u64 =
     4 * (consensus::MAX_BLOCK_WEIGHT / consensus::OUTPUT_WEIGHT * 708 / 10);
+
+pub(crate) fn derive_pool_id(version: u32, pool_key: Id, genesis: Id) -> Id {
+    let mut input = [0u8; 68];
+    input[..4].copy_from_slice(&version.to_be_bytes());
+    input[4..36].copy_from_slice(&pool_key);
+    input[36..].copy_from_slice(&genesis);
+    crate::codec::hash("POOL_ID", &input)
+}
 
 fn payout_reservation(network: global::ChainTypes) -> u64 {
     match network {
@@ -78,7 +88,7 @@ impl Profile {
             }
         };
         Self {
-            pool_id: pool.id(genesis),
+            pool_id: derive_pool_id(CONSENSUS_VERSION, pool.key(), genesis),
             network: kind,
             genesis,
             subsidy: 60_000_000_000,
@@ -101,6 +111,7 @@ impl Profile {
             proof_size,
         }
     }
+
     pub fn receipt_window(&self) -> usize {
         self.payout_receipts
     }

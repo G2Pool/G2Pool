@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn pool_id_commits_to_version_key_and_genesis() {
+    use crate::pool::{BootstrapPeers, Pool};
+    use global::ChainTypes;
+
+    let mut pool: Pool = serde_json::from_value(serde_json::json!({
+        "name": "synthetic",
+        "key": "01".repeat(32),
+    }))
+    .unwrap();
+    let pool_id = Profile::new([2; 32], ChainTypes::Mainnet, &pool).pool_id;
+    assert_eq!(pool_id, derive_pool_id(CONSENSUS_VERSION, [1; 32], [2; 32]));
+    assert_ne!(derive_pool_id(CONSENSUS_VERSION + 1, [1; 32], [2; 32]), pool_id);
+    assert_ne!(derive_pool_id(CONSENSUS_VERSION, [2; 32], [2; 32]), pool_id);
+    assert_ne!(derive_pool_id(CONSENSUS_VERSION, [1; 32], [3; 32]), pool_id);
+
+    pool.name = "renamed".into();
+    pool.bootstrap_peers = Some(BootstrapPeers {
+        mainnet: vec!["9.9.9.9:3417".parse().unwrap()],
+        testnet: vec![],
+    });
+    assert_eq!(Profile::new([2; 32], ChainTypes::Mainnet, &pool).pool_id, pool_id);
+}
+
+#[test]
 fn live_payout_history_fits_a_fresh_native_snapshot_at_every_archive_phase() {
     for network in [
         global::ChainTypes::Mainnet,
