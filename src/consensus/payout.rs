@@ -6,7 +6,7 @@ pub(super) struct PayoutInputs {
     work_limit: u128,
     profile: native::Profile,
     checked_at: i64,
-    entries: Vec<(Arc<Work>, u8)>,
+    entries: Vec<(Arc<Work>, u8, u128)>,
     ancestry: Vec<Arc<Trace>>,
     inventories: Vec<Arc<CheckedInventory>>,
 }
@@ -16,7 +16,7 @@ impl PayoutInputs {
         self.inventories.len()
     }
 
-    pub(super) fn unchecked_entries(&self) -> &[(Arc<Work>, u8)] {
+    pub(super) fn unchecked_entries(&self) -> &[(Arc<Work>, u8, u128)] {
         &self.entries[self.inventories.len()..]
     }
 }
@@ -326,7 +326,7 @@ impl<S: Source> Validator<'_, '_, S> {
         let inventory_mark = self.traces.len();
         let result = inputs.entries[inputs.inventories.len()..]
             .iter()
-            .try_for_each(|(work, _)| {
+            .try_for_each(|(work, _, _)| {
                 self.budget.check()?;
                 let inventory = self.inventory(work)?;
                 let birth = work.job().anchor.height;
@@ -377,7 +377,8 @@ impl<S: Source> Validator<'_, '_, S> {
         let units = self.view.profile.payout_units()?;
         let mut accounts: BTreeMap<Point, AccountAllocation> = BTreeMap::new();
         let mut primary_owner = None;
-        for ((w, class), inventory) in inputs.entries.into_iter().zip(inputs.inventories) {
+        for ((w, class, credited), inventory) in inputs.entries.into_iter().zip(inputs.inventories)
+        {
             self.budget.check()?;
             if let Some(report) = &mut report {
                 report.receipts.push(ReceiptRow {
@@ -391,15 +392,14 @@ impl<S: Source> Validator<'_, '_, S> {
                 .entry(w.job.account)
                 .and_modify(|allocation| allocation.renew(&w, &inventory))
                 .or_insert_with(|| AccountAllocation::new(w.clone(), inventory));
-            let difficulty = u128::from(w.job.difficulty);
-            a.work += difficulty * if class == 0 { 5 } else { 4 };
+            a.work += credited * if class == 0 { 5 } else { 4 };
             if class == 0 {
                 primary_owner = Some(w.job.account);
             } else {
                 accounts
                     .get_mut(&primary_owner.ok_or(Error::Invalid("uncle without primary"))?)
                     .ok_or(Error::Invalid("primary allocation"))?
-                    .work += difficulty;
+                    .work += credited;
             }
         }
         // Current work has a fixed final interval independent of the
