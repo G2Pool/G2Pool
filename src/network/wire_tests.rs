@@ -294,12 +294,12 @@ fn lineage_reply_accepts_only_a_linked_prefix_from_the_requested_core() {
 }
 #[test]
 fn maximum_object_batches_include_envelope_overhead() {
-    for kind in [Kind::Transaction, Kind::RewardAppend] {
-        let mut keys: Vec<_> = (0..11).map(|n| Key::new(kind, [n; 32])).collect();
+    for (kind, count) in [(Kind::Transaction, 11), (Kind::RewardAppend, REQUEST_KEYS)] {
+        let mut keys: Vec<_> = (0..count).map(|n| Key::new(kind, [n as u8; 32])).collect();
         let ceiling = get_reply_ceiling(&keys).unwrap();
         assert_eq!(ceiling, 4 + keys.len() * (37 + kind.ceiling()));
         assert!(ceiling <= FRAME);
-        keys.push(Key::new(kind, [11; 32]));
+        keys.push(Key::new(kind, [count as u8; 32]));
         assert!(get_reply_ceiling(&keys).is_err());
     }
 }

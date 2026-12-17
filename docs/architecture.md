@@ -106,7 +106,7 @@ Because the sharechain produces a new share every 10 seconds, a naive design wou
 G2Pool takes advantage of how Grin stores chain state in append-only **Prunable Merkle Mountain Ranges (PMMRs)**:
 
 - Every G2Pool node already has the parent Grin block's PMMR peaks in its local embedded Grin node. A child block simply appends its new outputs, rangeproofs, and kernels (in sorted order) onto those parent peaks.
-- For a **losing share** (below Grin's full network difficulty), the miner does *not* relay full mempool transactions or inputs or user rangeproofs. Instead, they attach a compact **reward-append proof** containing:
+- For a **losing share** (below Grin's full network difficulty), the miner does *not* relay full mempool transactions, inputs, or user rangeproofs. Instead, they attach a compact **reward-append proof** (bounded at **296,414 bytes**, matching the worst-case block of ordinary output/kernel pairs after cut-through) containing:
   - the 32-byte hashes of the non-reward (mempool) output identifiers and rangeproofs, plus the sorted slot indices where the pool's coinbase outputs sit;
   - the mempool transaction kernels (small records, needed both to rebuild the kernel PMMR root and to sum the exact transaction fees owed to the block finder while confirming none of them are extra coinbase kernels); and
   - the block's UTXO bitmap root.
