@@ -1179,15 +1179,13 @@ fn cached_candidate_rejection_preserves_the_honest_provider_connection() {
         storage::Object,
     };
     use grin_core::core::Transaction;
-    use grin_keychain::BlindingFactor;
 
     let (mut donor, signer, payments, _donor_dir) = tests::setup();
     let mut rejected =
         tests::prepare_template(&mut donor, &signer, &payments, Transaction::empty()).unwrap();
-    rejected.job.finder_value += 1;
-    rejected.job_signature = signer.sign_job(&rejected.job).unwrap();
-    rejected.block.header.total_kernel_offset =
-        BlindingFactor::from_slice(&rejected.job.offset(&rejected.job_signature).unwrap());
+    tests::rebind_template(&donor, &signer, &mut rejected, |template| {
+        template.job.finder_value += 1;
+    });
     let (rejected_tip, mut objects) = tests::mine_template(&mut rejected);
     let supplied = objects.iter().map(|object| object.key).collect();
     objects.extend(

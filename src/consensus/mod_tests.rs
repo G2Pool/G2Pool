@@ -36,6 +36,8 @@ pub(super) fn seed_payout_work(
         },
         header: Default::default(),
         native_target: difficulty,
+        binding_job: [0; 32],
+        bind_nonce: 0,
     };
     facts.work.insert(id, Arc::new(work));
     facts.targets.insert(
@@ -431,6 +433,8 @@ fn typed_candidate_rejection_does_not_reclassify_source_integrity() {
         header: Blob(vec![1]),
         job: Blob(vec![1]),
         signature: [0; 64],
+        bind_nonce: 0,
+        binding_path: List(vec![]),
     };
     let work_id = malformed.work_id();
     let (node, _, _, _dir) = crate::node::tests::setup();
@@ -472,34 +476,23 @@ fn typed_candidate_rejection_does_not_reclassify_source_integrity() {
 #[test]
 fn wrong_assigned_target_is_candidate_owned_but_its_source_binding_is_not() {
     let (mut node, signer, payments, _dir) = crate::node::tests::setup();
-    let template = crate::node::tests::prepare_template(
+    use crate::node::tests::{mine_template, prepare_template, rebind_template};
+    let mut template = prepare_template(
         &mut node,
         &signer,
         &payments,
         grin_core::core::Transaction::empty(),
     )
     .unwrap();
-    let mut job = template.job;
-    job.difficulty += 1;
-    let signature = signer.sign_job(&job).unwrap();
-    let mut header = template.block.header;
-    header.total_kernel_offset =
-        grin_keychain::BlindingFactor::from_slice(&job.offset(&signature).unwrap());
-    grin_core::pow::pow_size(
-        &mut header,
-        grin_core::pow::Difficulty::from_num(job.difficulty),
-        grin_core::global::proofsize(),
-        grin_core::global::min_edge_bits(),
-    )
-    .unwrap();
-    let header = native::native_bytes(&header).unwrap();
-    let tip = hash("WORK_ID", &header);
-    let core = encode(&Core {
-        header: Blob(header),
-        job: Blob(encode(&job).unwrap()),
-        signature,
-    })
-    .unwrap();
+    rebind_template(&node, &signer, &mut template, |template| {
+        template.job.difficulty += 1
+    });
+    let (tip, objects) = mine_template(&mut template);
+    let core = objects
+        .into_iter()
+        .find(|obj| obj.key.kind == Kind::Core)
+        .unwrap()
+        .bytes;
     Work::verify(&core, &node.view().unwrap()).unwrap();
     let stage = node
         .prepare_stage(vec![crate::storage::Object::new(

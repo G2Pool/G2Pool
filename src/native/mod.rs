@@ -6,7 +6,7 @@ mod replay_tests;
 mod reward_append;
 pub use profile::Profile;
 pub(crate) use profile::IDLE_RETARGET_BLOCKS;
-pub(crate) use reward_append::ParentPeaks;
+pub(crate) use reward_append::{kernel_first_leaf_proof, ParentPeaks};
 
 use crate::{codec::*, limits::Budget, Error, Result};
 use grin_chain::{
@@ -19,9 +19,12 @@ use grin_chain::{
 };
 use grin_core::core::committed::Committed;
 use grin_core::core::hash::{Hash, Hashed};
-use grin_core::core::pmmr::{insertion_to_pmmr_index, n_leaves, peaks, ReadablePMMR, ReadonlyPMMR};
+use grin_core::core::merkle_proof::MerkleProof;
+use grin_core::core::pmmr::{
+    family_branch, insertion_to_pmmr_index, n_leaves, peaks, ReadablePMMR, ReadonlyPMMR,
+};
 use grin_core::core::{
-    Block, BlockHeader, FeeFields, HeaderVersion, Inputs, KernelFeatures, Output, Transaction,
+    Block, BlockHeader, HeaderVersion, Inputs, KernelFeatures, Output, Transaction,
     TransactionBody, TxKernel,
 };
 use grin_core::ser::{
@@ -788,6 +791,7 @@ impl<'a> View<'a> {
             outputs: tree.output_pmmr_at(parent).peaks(),
             rangeproofs: tree.rangeproof_pmmr_at(parent).peaks(),
             kernels: tree.kernel_pmmr_at(parent).peaks(),
+            kernel_size: parent.kernel_mmr_size,
         };
         let bag = reward_append::bag_peaks;
         if parent_peaks.outputs.len() != peaks(parent.output_mmr_size).len()
@@ -1092,9 +1096,7 @@ impl<'a> View<'a> {
         }
         let canonical = self.body_header(header.height)?;
         let hash = canonical.hash();
-        // The signed mining job fixes the offset. A quick comparison avoids
-        // loading the canonical body for ordinary candidates at this height.
-        if canonical.total_kernel_offset != header.total_kernel_offset
+        if canonical.kernel_root != header.kernel_root
             || !self.chain.block_exists(hash).map_err(unavailable)?
         {
             return Ok(false);
@@ -1324,7 +1326,7 @@ pub(crate) fn appended_counts(header: &BlockHeader, parent: &BlockHeader) -> Res
         .checked_sub(leaves(parent.kernel_mmr_size)?)
         .ok_or(Error::CandidateRejected("kernel MMR regression"))?;
     if outputs == 0
-        || kernels < 2
+        || kernels < 1 + BINDING_KERNEL_COUNT
         || TransactionBody::weight_by_iok(0, outputs, kernels) > global::max_block_weight()
     {
         return Err(Error::CandidateRejected("native count weight"));
@@ -1338,6 +1340,8 @@ pub struct Work {
     pub(crate) job: Job,
     pub(crate) header: BlockHeader,
     pub(crate) native_target: u64,
+    pub(crate) binding_job: Id,
+    pub(crate) bind_nonce: u32,
 }
 
 impl Core {
@@ -1595,9 +1599,6 @@ impl Work {
         if !signature_valid(core.signature, id(&job)?, &account) {
             return Err(Error::CandidateRejected("job signature"));
         }
-        if header.total_kernel_offset.as_ref() != job.offset(&core.signature)? {
-            return Err(Error::CandidateRejected("signed job offset"));
-        }
         if job.finder_value == 0 {
             return Err(Error::CandidateRejected("finder zero"));
         }
@@ -1647,7 +1648,15 @@ impl Work {
                 return Err(Error::CandidateRejected("root parent"));
             }
         }
-        appended_counts(&header, parent)?;
+        let binding_job = verify_header_binding(
+            &header,
+            parent,
+            &core.job.0,
+            &job,
+            &core.signature,
+            core.bind_nonce,
+            &core.binding_path.0,
+        )?;
         pow::verify_size(&header).map_err(|_| Error::CandidateRejected("native cycle"))?;
         if header.prev_root != anchor.root(view)? {
             return Err(Error::CandidateRejected("header PMMR root"));
@@ -1657,6 +1666,8 @@ impl Work {
             job,
             header,
             native_target,
+            binding_job,
+            bind_nonce: core.bind_nonce,
         };
         view.check()?;
         Ok(work)
@@ -1682,87 +1693,208 @@ pub(crate) fn reward_bytes(output: &[u8], kernel: &[u8]) -> Result<(Output, TxKe
     Ok((output, kernel))
 }
 
-pub(crate) fn sign_kernel(
-    secp: &secp::Secp256k1,
-    secret: secp::key::SecretKey,
-    features: KernelFeatures,
-    nonce: Option<&secp::key::SecretKey>,
-) -> Result<TxKernel> {
-    let excess = secp
-        .commit(0, secret.clone())
-        .map_err(|_| Error::Invalid("kernel excess"))?;
-    let public = excess
-        .to_pubkey(secp)
-        .map_err(|_| Error::Invalid("kernel public"))?;
-    let message = features
-        .kernel_sig_msg()
-        .map_err(|_| Error::Invalid("kernel message"))?;
-    let excess_sig =
-        grin_core::libtx::aggsig::sign_single(secp, &message, &secret, nonce, Some(&public))
-            .map_err(|_| Error::Invalid("kernel signing"))?;
-    Ok(TxKernel {
-        features,
-        excess,
-        excess_sig,
-    })
+pub(crate) fn cumulative_offset(
+    parent: &BlindingFactor,
+    tx_offset: &[u8; 32],
+) -> Result<Option<BlindingFactor>> {
+    if tx_offset == &[0; 32] {
+        return Ok(Some(parent.clone()));
+    }
+    let tx = public_scalar(tx_offset).ok_or(Error::Invalid("transaction offset scalar"))?;
+    if parent.is_zero() {
+        return Ok(Some(BlindingFactor::from_slice(tx_offset)));
+    }
+    let parent = parent
+        .secret_key(&PUBLIC_SECP)
+        .map_err(|_| Error::Invalid("parent offset scalar"))?;
+    // With two validated scalars the only invalid sum is zero.
+    Ok(PUBLIC_SECP
+        .blind_sum(vec![parent, tx], vec![])
+        .ok()
+        .map(BlindingFactor::from_secret_key))
 }
 
-pub(crate) fn binding_kernel(
-    job: &BlindingFactor,
-    parent: &BlindingFactor,
-    transaction: &BlindingFactor,
-) -> Result<TxKernel> {
-    // The binding scalar is public. A nonce derived from the signed job
-    // offset gives every validator exactly the kernel the miner used.
-    let nonce = scalar(hash("BINDING_KERNEL_NONCE", job.as_ref()))?;
-    let secp = &*PUBLIC_SECP;
-    let nonce = public_scalar(&nonce).ok_or(Error::Invalid("binding nonce"))?;
-    let job = public_scalar(job.as_ref()).ok_or(Error::Invalid("job offset"))?;
-    // Cancel the part of the signed job offset that is not accounted for
-    // by the parent and transaction offsets.
-    let positive = [parent, transaction]
-        .into_iter()
-        .filter(|offset| !offset.is_zero())
-        .map(|offset| {
-            offset
-                .secret_key(secp)
-                .map_err(|_| Error::Invalid("offset scalar"))
+const MIN_KERNEL_HASH_FIRST_BYTE: u8 = 0x01;
+pub(crate) const MAX_KERNEL_FLOOR_ATTEMPTS: u32 = 256;
+
+pub(crate) fn kernel_passes_floor(kernel: &TxKernel) -> bool {
+    kernel.hash().as_bytes()[0] >= MIN_KERNEL_HASH_FIRST_BYTE
+}
+
+pub(crate) struct KernelSigner {
+    secret: secp::key::SecretKey,
+    public: secp::key::PublicKey,
+    message: secp::Message,
+    excess: Commitment,
+    features: KernelFeatures,
+}
+
+impl KernelSigner {
+    pub(crate) fn new(
+        secp: &secp::Secp256k1,
+        secret: secp::key::SecretKey,
+        features: KernelFeatures,
+    ) -> Result<Self> {
+        let excess = secp
+            .commit(0, secret.clone())
+            .map_err(|_| Error::Invalid("kernel excess"))?;
+        let public = excess
+            .to_pubkey(secp)
+            .map_err(|_| Error::Invalid("kernel public"))?;
+        let message = features
+            .kernel_sig_msg()
+            .map_err(|_| Error::Invalid("kernel message"))?;
+        Ok(Self {
+            secret,
+            public,
+            message,
+            excess,
+            features,
         })
-        .collect::<Result<Vec<_>>>()?;
-    let secret = secp
-        .blind_sum(positive, vec![job])
-        .map_err(|_| Error::Invalid("binding offset"))?;
-    sign_kernel(
-        secp,
-        secret,
-        KernelFeatures::Plain {
-            fee: FeeFields::zero(),
-        },
-        Some(&nonce),
-    )
+    }
+
+    pub(crate) fn sign(
+        &self,
+        secp: &secp::Secp256k1,
+        nonce: Option<&secp::key::SecretKey>,
+    ) -> Result<TxKernel> {
+        let excess_sig = grin_core::libtx::aggsig::sign_single(
+            secp,
+            &self.message,
+            &self.secret,
+            nonce,
+            Some(&self.public),
+        )
+        .map_err(|_| Error::Invalid("kernel signing"))?;
+        Ok(TxKernel {
+            features: self.features,
+            excess: self.excess,
+            excess_sig,
+        })
+    }
+}
+
+pub(crate) struct Binding {
+    pub(crate) job: Id,
+    positive: KernelSigner,
+}
+
+pub(crate) fn binding_job(job_bytes: &[u8], signature: &Sig) -> Id {
+    hash("BINDING_JOB", &[job_bytes, signature].concat())
+}
+
+impl Binding {
+    pub(crate) fn new(job_bytes: &[u8], signature: &Sig) -> Result<Self> {
+        Self::from_job(binding_job(job_bytes, signature))
+    }
+
+    pub(crate) fn from_job(job: Id) -> Result<Self> {
+        let secret = scalar(hash("BINDING_SCALAR", &job))?;
+        let secret = public_scalar(&secret).ok_or(Error::Invalid("binding scalar"))?;
+        let positive = KernelSigner::new(&PUBLIC_SECP, secret, KernelFeatures::Coinbase)?;
+        Ok(Self { job, positive })
+    }
+
+    pub(crate) fn positive(&self, bind_nonce: u32) -> Result<TxKernel> {
+        self.sign(&self.positive, "BINDING_POS_NONCE", bind_nonce)
+    }
+
+    pub(crate) fn negative(&self) -> Result<TxKernel> {
+        let mut secret = self.positive.secret.clone();
+        secret
+            .neg_assign(&PUBLIC_SECP)
+            .map_err(|_| Error::Invalid("binding negation"))?;
+        let negative = KernelSigner::new(&PUBLIC_SECP, secret, KernelFeatures::Coinbase)?;
+        for attempt in 0..MAX_KERNEL_FLOOR_ATTEMPTS {
+            let kernel = self.sign(&negative, "BINDING_NEG_NONCE", attempt)?;
+            if kernel_passes_floor(&kernel) {
+                return Ok(kernel);
+            }
+        }
+        Err(Error::Invalid("binding negative nonce bound"))
+    }
+
+    fn sign(&self, signer: &KernelSigner, domain: &str, attempt: u32) -> Result<TxKernel> {
+        let mut payload = [0u8; 36];
+        payload[..32].copy_from_slice(&self.job);
+        payload[32..].copy_from_slice(&attempt.to_be_bytes());
+        let nonce = scalar(hash(domain, &payload))?;
+        let nonce = public_scalar(&nonce).ok_or(Error::Invalid("binding nonce"))?;
+        signer.sign(&PUBLIC_SECP, Some(&nonce))
+    }
+}
+
+pub(crate) fn verify_header_binding(
+    header: &BlockHeader,
+    parent: &BlockHeader,
+    job_bytes: &[u8],
+    job: &Job,
+    signature: &Sig,
+    bind_nonce: u32,
+    binding_path: &[Id],
+) -> Result<Id> {
+    appended_counts(header, parent)?;
+    let offset = cumulative_offset(&parent.total_kernel_offset, &job.tx_offset)
+        .map_err(candidate_data_error)?
+        .ok_or(Error::CandidateRejected("cumulative offset"))?;
+    if header.total_kernel_offset != offset {
+        return Err(Error::CandidateRejected("cumulative offset"));
+    }
+
+    let first_pos = insertion_to_pmmr_index(parent.kernel_mmr_count());
+    let child_size = header.kernel_mmr_size;
+    if first_pos >= child_size || binding_path.len() > MAX_BINDING_PATH {
+        return Err(Error::CandidateRejected("binding proof length"));
+    }
+    let branch = family_branch(first_pos, child_size);
+    let peak_pos = branch.last().map_or(first_pos, |(parent, _)| *parent);
+    let peaks = peaks(child_size);
+    let index = peaks
+        .binary_search(&peak_pos)
+        .map_err(|_| Error::CandidateRejected("binding proof peak"))?;
+    let expected_len = branch.len() + index + usize::from(index + 1 < peaks.len());
+    if binding_path.len() != expected_len {
+        return Err(Error::CandidateRejected("binding proof length"));
+    }
+
+    let binding = Binding::new(job_bytes, signature).map_err(candidate_data_error)?;
+    let expected_e1 = binding.positive(bind_nonce).map_err(candidate_data_error)?;
+    let proof = MerkleProof {
+        mmr_size: child_size,
+        path: binding_path
+            .iter()
+            .map(|hash| Hash::from_vec(hash))
+            .collect(),
+    };
+    proof
+        .verify(header.kernel_root, &expected_e1, first_pos)
+        .map_err(|_| Error::CandidateRejected("binding proof root"))?;
+    Ok(binding.job)
 }
 
 pub(crate) fn add_pool_rewards(
     mut body: TransactionBody,
-    binding: TxKernel,
+    binding: [TxKernel; 2],
     finder: (Output, TxKernel),
     coupons: Vec<(Output, TxKernel)>,
 ) -> Result<TransactionBody> {
     let added = 1 + coupons.len();
+    let added_kernels = added + binding.len();
     let outputs = body.outputs.len() + added;
-    let kernels = body.kernels.len() + added + 1;
+    let kernels = body.kernels.len() + added_kernels;
     let rewards = std::iter::once(finder).chain(coupons);
     let existing = body.outputs.len().max(body.kernels.len());
     // Sparse additions need only a few binary searches. For dense payouts,
     // hash each entry once for sorting and move the large outputs in place.
-    if (added + 1) * ((existing + added + 1).ilog2() as usize) < existing {
-        body = rewards.fold(body.with_kernel(binding), |body, (output, kernel)| {
+    if added_kernels * ((existing + added_kernels).ilog2() as usize) < existing {
+        body = binding.into_iter().fold(body, TransactionBody::with_kernel);
+        body = rewards.fold(body, |body, (output, kernel)| {
             body.with_output(output).with_kernel(kernel)
         });
     } else {
         body.outputs.reserve(added);
-        body.kernels.reserve(added + 1);
-        body.kernels.push(binding);
+        body.kernels.reserve(added_kernels);
+        body.kernels.extend(binding);
         for (output, kernel) in rewards {
             body.outputs.push(output);
             body.kernels.push(kernel);

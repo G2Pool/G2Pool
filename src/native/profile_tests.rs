@@ -166,6 +166,8 @@ fn retarget_receipt_budget_preserves_uncle_placement_and_work() {
                 },
                 header: BlockHeader::default(),
                 native_target: difficulty,
+                binding_job: [0; 32],
+                bind_nonce: 0,
             }),
         );
     };
@@ -310,6 +312,8 @@ fn retarget_restarts_after_native_progress_without_a_share() {
                 id,
                 job,
                 native_target: difficulty,
+                binding_job: [0; 32],
+                bind_nonce: 0,
                 header: Default::default(),
             }),
         )
@@ -427,7 +431,7 @@ fn base_allocation_fits_each_profiles_subsidy_and_reservation() {
 
 #[test]
 fn maximum_payout_fits_grin_compact_relay_with_a_full_block() {
-    use grin_core::core::{CompactBlock, Inputs};
+    use grin_core::core::{CompactBlock, FeeFields, Inputs};
     use grin_core::libtx::{reward, ProofBuilder};
 
     global::set_local_chain_type(global::ChainTypes::Mainnet);
@@ -454,7 +458,14 @@ fn maximum_payout_fits_grin_compact_relay_with_a_full_block() {
             outputs.push(output);
             kernels.push(kernel);
         }
-        let plain = (consensus::MAX_BLOCK_WEIGHT - PAYOUT_OUTPUT_WEIGHT * pairs)
+        for index in pairs..pairs + BINDING_KERNEL_COUNT {
+            let mut kernel = kernel;
+            kernel.excess.0[1..9].copy_from_slice(&index.to_be_bytes());
+            kernels.push(kernel);
+        }
+        let plain = (consensus::MAX_BLOCK_WEIGHT
+            - PAYOUT_OUTPUT_WEIGHT * pairs
+            - BINDING_KERNEL_COUNT * consensus::KERNEL_WEIGHT)
             / consensus::KERNEL_WEIGHT;
         kernels.extend((1..=plain).map(|fee| TxKernel {
             features: KernelFeatures::Plain {

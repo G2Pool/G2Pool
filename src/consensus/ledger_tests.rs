@@ -203,6 +203,8 @@ fn fixed_anchor_ranking_converges_across_all_arrival_orders() {
                     },
                     header: grin_core::core::BlockHeader::default(),
                     native_target: 20,
+                    binding_job: [0; 32],
+                    bind_nonce: 0,
                 }),
             );
         }

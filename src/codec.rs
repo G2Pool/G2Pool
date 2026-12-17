@@ -282,7 +282,7 @@ const MIN_HIDDEN_KERNEL_BYTES: usize = MAX_NATIVE_KERNEL_BYTES - size_of::<u64>(
 pub const MAX_HIDDEN_KERNELS_BYTES: usize =
     size_of::<u16>() + MAX_APPENDED_KERNELS * MAX_NATIVE_KERNEL_BYTES;
 const REWARD_APPEND_FIXED_BYTES: usize = size_of::<Id>() + 3 * size_of::<u16>() + size_of::<u32>();
-pub(crate) const BINDING_KERNEL_COUNT: u64 = 1;
+pub(crate) const BINDING_KERNEL_COUNT: u64 = 2;
 // This envelope covers every stock-weight-valid Grin block with at least
 // one ordinary output per ordinary kernel. Matched pairs maximize bytes
 // per weight after reserving space for the finder and binding kernels.
@@ -427,14 +427,25 @@ const MAX_JOB_BYTES: usize = {
     let uncles = size_of::<u16>() + MAX_JOB_UNCLES * size_of::<Id>();
     6 * size_of::<Id>() + anchor + parent + 4 * size_of::<u64>() + size_of::<Point>() + uncles
 };
+// A u64-indexed MMR has at most 64 peak heights and therefore at most 64 proof hashes.
+pub const MAX_BINDING_PATH: usize = 64;
 const MAX_CORE_BYTES: usize = 2 * std::mem::size_of::<u32>()
     + MAX_SHARE_HEADER_BYTES
     + MAX_JOB_BYTES
-    + std::mem::size_of::<Sig>();
+    + size_of::<Sig>()
+    + size_of::<u32>()
+    + size_of::<u16>()
+    + MAX_BINDING_PATH * size_of::<Id>();
 record!(Job { pool_id:Id, anchor:Anchor, timestamp:i64, parent:Parent, account:Point,
     inventory:Id, inventory_revision:u64, difficulty:u64, uncles:List<Id,MAX_JOB_UNCLES>, tx_offset:Id, transaction_only:Id,
     finder_value:u64, finder_reward:Id, reward_append:Id });
-record!(Core { header:Blob<MAX_SHARE_HEADER_BYTES>, job:Blob<MAX_JOB_BYTES>, signature:Sig });
+record!(Core {
+    header: Blob<MAX_SHARE_HEADER_BYTES>,
+    job: Blob<MAX_JOB_BYTES>,
+    signature: Sig,
+    bind_nonce: u32,
+    binding_path: List<Id, MAX_BINDING_PATH>,
+});
 impl Core {
     pub(crate) fn work_id(&self) -> Id {
         hash("WORK_ID", &self.header.0)
@@ -498,13 +509,6 @@ pub fn id<T: Object>(value: &T) -> Result<Id> {
 impl Job {
     pub(crate) fn matches_uncle(&self, uncle: &Self, including_height: u64) -> bool {
         self.parent == uncle.parent && uncle.anchor.height <= including_height
-    }
-
-    pub(crate) fn offset(&self, signature: &Sig) -> Result<Id> {
-        scalar(hash(
-            "SIGNED_JOB",
-            &[id(self)?.as_slice(), signature].concat(),
-        ))
     }
 }
 pub fn scalar(job: Id) -> Result<[u8; 32]> {

@@ -5,13 +5,14 @@ pub(crate) const IDLE_RETARGET_BLOCKS: u64 = 6;
 pub(super) const MAX_PAYOUT_RECEIPTS: usize = 2048;
 
 const PAYOUT_OUTPUT_WEIGHT: u64 = consensus::OUTPUT_WEIGHT + consensus::KERNEL_WEIGHT;
-const PAYOUT_OVERHEAD_WEIGHT: u64 = consensus::OUTPUT_WEIGHT + 2 * consensus::KERNEL_WEIGHT;
+const PAYOUT_OVERHEAD_WEIGHT: u64 =
+    consensus::OUTPUT_WEIGHT + (1 + BINDING_KERNEL_COUNT) * consensus::KERNEL_WEIGHT;
 pub(crate) const PUBLIC_UNIT_BUDGET: u16 = 511; // 2^9 - 1
-const PUBLIC_PAYOUT_RESERVATION: u64 =
-    (PUBLIC_UNIT_BUDGET as u64 + 1) * PAYOUT_OUTPUT_WEIGHT + consensus::KERNEL_WEIGHT;
+const PUBLIC_PAYOUT_RESERVATION: u64 = (PUBLIC_UNIT_BUDGET as u64 + 1) * PAYOUT_OUTPUT_WEIGHT
+    + BINDING_KERNEL_COUNT * consensus::KERNEL_WEIGHT;
 
 // Grin 5.5.2 allows four times its compact message estimate. Compact
-// blocks carry full coinbase pairs and a short ID for every other kernel.
+// blocks carry full coinbase outputs and kernels, with short IDs for other kernels.
 #[cfg(test)]
 const COMPACT_BLOCK_LIMIT: u64 =
     4 * (consensus::MAX_BLOCK_WEIGHT / consensus::OUTPUT_WEIGHT * 708 / 10);

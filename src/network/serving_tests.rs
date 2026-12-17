@@ -8,6 +8,8 @@ fn healthy_core() -> Object {
         header: crate::codec::Blob(vec![1]),
         job: crate::codec::Blob(vec![2]),
         signature: [0; 64],
+        bind_nonce: 0,
+        binding_path: crate::codec::List(vec![]),
     };
     Object::new(
         Key::new(Kind::Core, core.work_id()),

@@ -302,6 +302,7 @@ fn transaction_mark(
 #[derive(Default)]
 struct TransactionSelection {
     checked: Option<(Id, Id, bool)>,
+    binding_fallback: Option<Id>,
 }
 
 impl TransactionSelection {
@@ -311,7 +312,12 @@ impl TransactionSelection {
         view: &native::View<'_>,
         limit: u64,
         reward_count: usize,
+        exclude_low_kernels: bool,
     ) -> Result<Transaction> {
+        if exclude_low_kernels {
+            self.binding_fallback = Some(view.head.hash);
+        }
+        let exclude = self.binding_fallback == Some(view.head.hash);
         if pool.entries.is_empty() {
             return Ok(Transaction::empty());
         }
@@ -327,23 +333,44 @@ impl TransactionSelection {
         let Some(weight) = weight else {
             // Avoid copying an unbounded number of native blocks' worth of
             // transactions just to release the read lock in this case.
-            return Self::select_ordered(&pool, view, limit, reward_count);
+            return Self::select_ordered(&pool, view, limit, reward_count, exclude);
         };
         let snapshot = grin_pool::Pool {
-            entries: pool.entries.clone(),
+            entries: if exclude {
+                // Filter before Grin builds dependency buckets. Its native input
+                // validation will also drop children of skipped parents.
+                pool.entries
+                    .iter()
+                    .filter(|entry| entry.tx.kernels().iter().all(native::kernel_passes_floor))
+                    .cloned()
+                    .collect()
+            } else {
+                pool.entries.clone()
+            },
             blockchain: pool.blockchain.clone(),
             name: pool.name.clone(),
         };
         // The caller can pass a mapped mempool read guard. Drop it before
         // aggregating, verifying proofs or taking native chain locks.
         drop(pool);
+        if snapshot.entries.is_empty() {
+            return Ok(Transaction::empty());
+        }
+        let weight = if exclude {
+            snapshot
+                .entries
+                .iter()
+                .fold(coinbase, |sum, entry| sum + entry.tx.weight())
+        } else {
+            weight
+        };
         if weight <= limit {
             let candidate = match aggregate(&snapshot.all_transactions()) {
                 Ok(candidate) => candidate,
                 Err(error) => return Self::empty_fallback(view, error),
             };
             if !RewardAppend::fits_transaction(reward_count, &candidate) {
-                return Self::select_ordered(&snapshot, view, limit, reward_count);
+                return Self::select_ordered(&snapshot, view, limit, reward_count, false);
             }
             // Bind the complete bytes and the NRD feature state to the body
             // head. The current weight and append bounds apply even on a hit.
@@ -374,7 +401,7 @@ impl TransactionSelection {
                 }
             }
         }
-        Self::select_ordered(&snapshot, view, limit, reward_count)
+        Self::select_ordered(&snapshot, view, limit, reward_count, false)
     }
 
     fn select_ordered<B: grin_pool::BlockChain>(
@@ -382,6 +409,7 @@ impl TransactionSelection {
         view: &native::View<'_>,
         limit: u64,
         reward_count: usize,
+        exclude_low_kernels: bool,
     ) -> Result<Transaction> {
         let transactions = match pool.prepare_mineable_transactions(limit) {
             Ok(transactions) => transactions,
@@ -391,20 +419,24 @@ impl TransactionSelection {
             Ok(selected) => selected,
             Err(error) => return Self::empty_fallback(view, error),
         };
-        if RewardAppend::fits_transaction(reward_count, &selected)
+        if (!exclude_low_kernels || selected.kernels().iter().all(native::kernel_passes_floor))
+            && RewardAppend::fits_transaction(reward_count, &selected)
             && view.transaction_eligible(&selected)?
         {
             return Ok(selected);
         }
 
         // Grin's mempool can retain next-block constraints from a taller
-        // branch. Filter in dependency order for eligibility and append size.
-        // Check the cut-through inputs so children can spend a retained
-        // parent's output without requiring that output in the UTXO set.
+        // branch. Filter in dependency order for kernel floor, eligibility, and
+        // append size. Check the cut-through inputs so children can spend a
+        // retained parent's output without requiring that output in the UTXO set.
         let weighting = Weighting::AsLimitedTransaction(limit);
         let mut retained = Vec::new();
         let mut selected = Transaction::empty();
         for tx in transactions {
+            if exclude_low_kernels && !tx.kernels().iter().all(native::kernel_passes_floor) {
+                continue;
+            }
             retained.push(tx);
             let candidate = match aggregate(&retained) {
                 Ok(candidate) => candidate,
@@ -1336,13 +1368,13 @@ fn run_node(
                         &wallet,
                         &payments,
                         current,
-                        |view, limit, reward_count| {
+                        |view, limit, reward_count, exclude_low_kernels| {
                             let pool =
                                 grin_util::RwLockReadGuard::map(pool.read(), |pool| &pool.txpool);
                             transaction_selection
                                 .lock()
                                 .map_err(|_| Error::Invalid("transaction selection poisoned"))?
-                                .select(pool, view, limit, reward_count)
+                                .select(pool, view, limit, reward_count, exclude_low_kernels)
                         },
                     )
                 });

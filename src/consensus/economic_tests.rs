@@ -39,7 +39,7 @@ fn first_share_credits_the_newcomer_and_can_be_verified_by_the_prior_owner() {
     assert!(template.block.outputs().len() > 1);
     assert_eq!(
         template.block.kernels().len(),
-        template.block.outputs().len() + 1
+        template.block.outputs().len() + crate::codec::BINDING_KERNEL_COUNT as usize
     );
     acquire(&newcomer, &mut prior, tip);
     assert_eq!(prior.parent().unwrap(), Parent::Receipt(tip));

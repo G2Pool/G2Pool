@@ -79,23 +79,12 @@ Four consensus rules keep the coupon system safe even against buggy or malicious
 
 Stock Grin block headers have no arbitrary "extra data" or `OP_RETURN` field where a mining pool can stash a sharechain hash. Yet for a peer-to-peer pool to work, a share's proof of work *must* cryptographically commit to the pool ID, parent share, uncles, difficulty, coupon catalogue, and mempool commitment so nobody can take someone else's Grin proof of work and replay it on a different sharechain branch.
 
-G2Pool solves this using Grin's **kernel offset**, with zero changes to Grin consensus:
+G2Pool solves this using a pair of cancelling **coinbase binding kernels**, with zero changes to Grin consensus:
 
-1. When a miner prepares a share, they bundle all pool metadata (pool ID, parent Grin block, parent share, uncles, difficulty, catalogue, finder output, compact proof hash, and mempool transaction hash) into a `Job` and sign it with their pool account key.
-2. From the signed job, G2Pool deterministically derives a 32-byte scalar called `job_offset` and places it directly into the Grin block header's `total_kernel_offset` field. Because `total_kernel_offset` is part of the header hashed by Cuckatoo proof of work, mining the Grin header commits directly to the entire G2Pool share.
-3. In Grin, `total_kernel_offset` is cumulative from genesis, so a single block's own offset contribution is `header_offset - parent_offset` (normally equal to `tx_offset`, keeping Mimblewimble's block balance equation intact). Replacing `header_offset` with `job_offset` changes that delta to `job_offset - parent_offset`, which would break block validation on its own.
-4. To restore the exact balance, G2Pool adds one deterministic zero-fee **binding kernel** to the block body whose secret scalar is `(parent_offset + tx_offset) - job_offset`, signed with a deterministic nonce derived from `job_offset`.
-
-When any stock Grin node checks the block's kernel sum plus its offset delta `(job_offset - parent_offset) * G`, both `job_offset` and `parent_offset` cancel out, leaving the exact original transaction offset:
-
-```text
-  (job_offset - parent_offset)                 header offset delta
-+ (parent_offset + tx_offset - job_offset)     binding kernel
-------------------------------------------
-= tx_offset
-```
-
-Stock Grin nodes see a completely normal, valid Mimblewimble block, while every G2Pool peer can deterministically reconstruct the exact same binding kernel and verify that the Grin proof of work belongs strictly to that signed share.
+1. When a miner prepares a share, they bundle all pool metadata (pool ID, parent Grin block, parent share, uncles, difficulty, catalogue, finder reward, compact proof hash, and mempool transaction hash) into a `Job` and sign it with their pool account key.
+2. From the signed job, G2Pool deterministically derives a public scalar `b` and constructs two zero-value coinbase kernels with opposite excesses, `E1 = +b*G` and `E2 = -b*G`. Because `+b*G + (-b*G) = 0`, the pair cancels out completely in Mimblewimble's block balance equation, adds zero UTXOs, touches no wallet keys, and leaves Grin's normal cumulative header offset (`total_kernel_offset = parent_offset + tx_offset`) untouched.
+3. Grin sorts all kernels in a block by kernel hash. Every coupon, finder, and `E2` kernel is required to start with a hash byte of at least `0x01`. Miners initially include ordinary transactions regardless of kernel hash, varying a public nonce in `E1`'s signature until `E1` sorts strictly first among the block's kernels. If the search exhausts 4,096 attempts against a low-hash transaction kernel, subsequent selections on that native parent exclude transaction kernels below `0x01`, falling back to an empty transaction selection if necessary.
+4. Alongside the signed job and nonce, the share carries a compact Merkle proof showing that `E1` sits at the first appended kernel position under the Grin header's `kernel_root`. Because Cuckatoo proof of work hashes the header (including `kernel_root`), mining the block commits directly to that signed share, and because stock Grin compact blocks always transmit coinbase kernels in full, every Grin peer hydrates winning pool blocks directly from its mempool.
 
 ## 6. Verifying losing shares without downloading mempool transactions
 
@@ -110,7 +99,7 @@ G2Pool takes advantage of how Grin stores chain state in append-only **Prunable 
   - the 32-byte hashes of the non-reward (mempool) output identifiers and rangeproofs, plus the sorted slot indices where the pool's coinbase outputs sit;
   - the mempool transaction kernels (small records, needed both to rebuild the kernel PMMR root and to sum the exact transaction fees owed to the block finder while confirming none of them are extra coinbase kernels); and
   - the block's UTXO bitmap root.
-- To verify a losing share, peers deterministically compute the expected coinbase payouts and binding kernel, merge them with the proof's hidden hashes and mempool kernels onto the parent Grin block's PMMR peaks, check that the finder's reward matches their expected payout plus the exact sum of mempool fees, and verify that all three header roots (`output_root`, `range_proof_root`, `kernel_root`) match byte-for-byte. Zero mempool transaction bytes are downloaded.
+- To verify a losing share, peers deterministically compute the expected coinbase payouts and both binding kernels, merge them with the proof's hidden hashes and mempool kernels onto the parent Grin block's PMMR peaks, check that the finder's reward matches their expected payout plus the exact sum of mempool fees, and verify that all three header roots (`output_root`, `range_proof_root`, `kernel_root`) match byte-for-byte. Zero mempool transaction bytes are downloaded.
 - For a **winning share** (meeting Grin's full network difficulty), peers either match it against the Grin block already on-chain or fetch the committed mempool transaction body, assemble the complete Grin block, validate it through stock Grin consensus, and broadcast it to the Grin network.
 
 ## 7. Counting work, uncles, and fair rounding

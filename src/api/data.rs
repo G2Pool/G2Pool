@@ -442,6 +442,8 @@ fn read_work(store: &Store, chain: &Chain, profile: &Profile, id: Id) -> Result<
         job,
         header,
         native_target,
+        binding_job: native::binding_job(&core.job.0, &core.signature),
+        bind_nonce: core.bind_nonce,
     })
 }
 

@@ -100,7 +100,10 @@ fn confirm_payout(node: &mut Node, signer: &Signer, wallet: &Wallet, financial: 
     let template = crate::mining::submission::tests::winning_template(node, signer, wallet);
     assert_eq!(template.job.finder_value, settlement.finder);
     assert_eq!(template.block.outputs().len(), 1 + settlement.coupons.len());
-    assert_eq!(template.block.kernels().len(), 2 + settlement.coupons.len());
+    assert_eq!(
+        template.block.kernels().len(),
+        1 + settlement.coupons.len() + BINDING_KERNEL_COUNT as usize
+    );
     for (output, kernel) in &settlement.coupons {
         assert!(template.block.outputs().contains(output));
         assert!(template.block.kernels().contains(kernel));
@@ -491,4 +494,67 @@ fn first_available_invalid_leaf_forfeits_despite_a_usable_later_leaf() {
     let (mut peer, finder, finder_wallet) =
         join_with_wallet(&node, &dir.path().join("finder"), tip);
     confirm_payout(&mut peer, &finder, &finder_wallet, &financial);
+}
+
+#[test]
+fn coupon_rejects_kernel_below_binding_floor() {
+    use crate::node::tests::{native_reward_key, setup};
+    use grin_core::{
+        core::KernelFeatures,
+        libtx::{reward, ProofBuilder},
+    };
+    use grin_keychain::{Keychain, SwitchCommitmentType};
+
+    let (node, signer, _payments, _dir) = setup();
+    let view = node.view().unwrap();
+    let (keys, path) = native_reward_key(96_901);
+    let (output, _) = reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
+    let value = view.profile.subsidy;
+    let secret = keys
+        .derive_key(value, &path, SwitchCommitmentType::Regular)
+        .unwrap();
+    let kernel = loop {
+        let kernel = crate::wallet::kernel(secret.clone(), KernelFeatures::Coinbase).unwrap();
+        if !native::kernel_passes_floor(&kernel) {
+            break kernel;
+        }
+    };
+    kernel.verify().unwrap();
+    let reward = Reward {
+        output: Blob(native::native_bytes(&output).unwrap()),
+        kernel: Blob(native::native_bytes(&kernel).unwrap()),
+    };
+    let reward_id = id(&reward).unwrap();
+    let owner = signer.account();
+    let epoch = view.head.clone();
+    let auth = CouponAuth {
+        pool_id: view.profile.pool_id,
+        owner,
+        epoch: epoch.clone(),
+        reward_id,
+    };
+    let material = CouponMaterial {
+        coupon_id: [0; 32],
+        reward_id,
+        owner_auth: crate::wallet::sign(&secret, id(&auth).unwrap()).unwrap(),
+        output,
+        kernel,
+    };
+    let mut validator =
+        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+    assert_eq!(
+        validator
+            .coupon_check(
+                CouponSlot {
+                    page: [1; 32],
+                    index: 0,
+                },
+                &material,
+                owner,
+                &epoch,
+                value,
+            )
+            .unwrap(),
+        CouponVerdict::InvalidKernel
+    );
 }
