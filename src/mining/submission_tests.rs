@@ -177,10 +177,10 @@ fn native_winner_below_retargeted_pool_target_is_submitted_without_pool_credit()
     let target = view.target(&view.head).unwrap().difficulty.to_num();
     assert!(target < history.job.difficulty && history.job.difficulty < template.job.difficulty);
 
-    // The newest primary alone crosses the remaining work budget. The only
-    // historical account gets the first rounding interval.
+    // The newest primary alone crosses the remaining work budget and is clipped
+    // to it. The only historical account gets the first rounding interval.
     let precision = u128::from(node.profile.payout_units().unwrap());
-    let historical_weight = 5 * u128::from(history.job.difficulty);
+    let historical_weight = 5 * u128::from(target);
     let digest = codec::hash("PAYOUT_ROUNDING", &view.head.hash);
     let draw = u128::from_be_bytes(digest[..16].try_into().unwrap());
     let contributor_units = |current_difficulty| {
