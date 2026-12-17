@@ -6,58 +6,83 @@ impl Facts {
     }
 }
 
+pub(super) fn seed_payout_work(
+    facts: &mut Facts,
+    pool_id: Id,
+    n: u8,
+    anchor: &Anchor,
+    parent: Parent,
+    difficulty: u64,
+    uncles: Vec<Id>,
+) {
+    let id = [n; 32];
+    let work = Work {
+        id,
+        job: Job {
+            pool_id,
+            anchor: anchor.clone(),
+            timestamp: 0,
+            parent,
+            account: [n; 33],
+            inventory: id,
+            inventory_revision: 0,
+            difficulty,
+            uncles: List(uncles),
+            transaction_only: [0; 32],
+            tx_offset: [0; 32],
+            reward_append: [0; 32],
+            finder_value: 1,
+            finder_reward: [0; 32],
+        },
+        header: Default::default(),
+        native_target: difficulty,
+    };
+    facts.work.insert(id, Arc::new(work));
+    facts.targets.insert(
+        id,
+        Trace::target(
+            id,
+            native::RetargetEvidence {
+                primaries: 1,
+                uncle_frames: 0,
+            },
+        ),
+    );
+    let key = Key::new(Kind::Core, id);
+    facts.loaded.insert(key, Arc::from([n]));
+    facts.leaves.insert(key, Trace::leaf(key, id));
+    facts.payload_bytes += 1;
+}
+
 #[test]
-fn skipped_uncle_still_occupies_a_payout_position() {
+fn payout_boundary_clips_primaries_and_uncles() {
     let (node, _signer, _payments, _dir) = crate::node::tests::setup();
     let view = node.view().unwrap();
     let mut facts = Facts::default();
     for (n, difficulty) in [(1, 7), (2, 4), (3, 6)] {
-        let id = [n; 32];
-        let work = Work {
-            id,
-            job: Job {
-                pool_id: view.profile.pool_id,
-                anchor: view.head.clone(),
-                timestamp: 0,
-                parent: if n == 3 {
-                    Parent::Receipt([1; 32])
-                } else {
-                    Parent::Root(view.head.clone())
-                },
-                account: [0; 33],
-                inventory: [0; 32],
-                inventory_revision: 0,
-                difficulty,
-                uncles: List(if n == 3 { vec![[2; 32]] } else { vec![] }),
-                transaction_only: [0; 32],
-                tx_offset: [0; 32],
-                reward_append: [0; 32],
-                finder_value: 1,
-                finder_reward: [0; 32],
+        seed_payout_work(
+            &mut facts,
+            view.profile.pool_id,
+            n,
+            &view.head,
+            if n == 3 {
+                Parent::Receipt([1; 32])
+            } else {
+                Parent::Root(view.head.clone())
             },
-            header: Default::default(),
-            native_target: difficulty,
-        };
-        facts.work.insert(id, Arc::new(work));
-        facts.targets.insert(
-            id,
-            Trace::target(
-                id,
-                native::RetargetEvidence {
-                    primaries: 1,
-                    uncle_frames: 0,
-                },
-            ),
+            difficulty,
+            if n == 3 { vec![[2; 32]] } else { vec![] },
         );
-        let key = Key::new(Kind::Core, id);
-        facts.loaded.insert(key, Arc::from([n]));
-        facts.leaves.insert(key, Trace::leaf(key, id));
     }
-    facts.payload_bytes = facts.loaded.values().map(|bytes| bytes.len()).sum();
     for (slots, work, expected) in [
-        (8, 10, vec![([3; 32], 0), ([2; 32], 1)]),
-        (2, 9, vec![([3; 32], 0)]),
-        (3, 9, vec![([3; 32], 0), ([1; 32], 0)]),
+        (4, 0, vec![]),
+        (8, 10, vec![([3; 32], 0, 6), ([2; 32], 1, 4)]),
+        (3, 9, vec![([3; 32], 0, 6), ([2; 32], 1, 3)]),
+        (
+            3,
+            12,
+            vec![([3; 32], 0, 6), ([2; 32], 1, 4), ([1; 32], 0, 2)],
+        ),
     ] {
         let mut validator =
             Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
@@ -68,7 +93,7 @@ fn skipped_uncle_still_occupies_a_payout_position() {
         assert_eq!(
             entries
                 .iter()
-                .map(|(work, class)| (work.id(), *class))
+                .map(|(work, class, credited)| (work.id(), *class, *credited))
                 .collect::<Vec<_>>(),
             expected
         );

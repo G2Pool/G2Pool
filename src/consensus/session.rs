@@ -199,7 +199,7 @@ impl Session {
             .payout_inputs
             .iter()
             .flat_map(|inputs| inputs.unchecked_entries())
-            .map(|(work, _)| work.job());
+            .map(|(work, _, _)| work.job());
         let bodies = self
             .body_checks()
             .filter_map(|id| self.facts.work(id).map(Work::job));

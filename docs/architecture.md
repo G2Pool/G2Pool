@@ -117,10 +117,10 @@ G2Pool takes advantage of how Grin stores chain state in append-only **Prunable 
 
 ### Rolling payout window
 
-To decide who gets paid in a new block candidate, every node walks backward along the sharechain tallying recent work. The walk stops as soon as it hits any of three bounds:
+To decide who gets paid in a new block candidate, every node walks backward along the sharechain, visiting each primary share followed by its included uncles. The walk stops as soon as it hits any of three bounds:
 
-- **2,048 share positions**,
-- cumulative share work reaching **twice Grin's current network difficulty**, or
+- **2,048 share positions** (an expired uncle still occupies a position),
+- cumulative share work reaching **twice Grin's current network difficulty** (the final share that crosses the cap is credited only up to the remaining budget), or
 - a primary share anchored more than **1,080 Grin blocks** (about 18 hours) behind the current Grin head.
 
 The candidate share's *own* work (capped at Grin's network difficulty) is also counted as a fixed final slice of the window. That gives two clean properties: even a brand-new miner or a lone miner starting an empty pool earns credit on their very first share, and the historical payout calculation for all prior contributors does not depend on which miner finds the next share (so nodes can pre-compute and reuse one payout plan per sharechain tip and Grin head).
@@ -129,7 +129,7 @@ The candidate share's *own* work (capped at Grin's network difficulty) is also c
 
 With a 10-second share interval across the internet, two miners will regularly find valid shares at nearly the same moment. Without a way to credit both, the slightly slower share would be orphaned and earn nothing, unfairly penalizing smaller or higher-latency miners.
 
-G2Pool lets each new share reference up to **8 uncle shares** (competing siblings of its last 8 primary ancestors). A normal primary share of difficulty `d` earns weight `5d`. An included uncle of difficulty `d` earns `4d` for the uncle's miner and `1d` for the primary miner who included it (an 80/20 split). That gives miners a direct financial reason to include competing shares quickly rather than ignoring them.
+G2Pool lets each new share reference up to **8 uncle shares** (competing siblings of its last 8 primary ancestors). For credited work `w`, a primary share earns weight `5w` for its miner, while an included uncle earns `4w` for the uncle's miner and `1w` for the primary miner who included it (an 80/20 split). That gives miners a direct financial reason to include competing shares quickly rather than ignoring them.
 
 ### Fair rounding for small miners
 

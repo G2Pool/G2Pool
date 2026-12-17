@@ -94,10 +94,13 @@ impl<S: Source> Validator<'_, '_, S> {
         anchor: u64,
         mut slots: usize,
         work_limit: u128,
-    ) -> Result<Vec<(Arc<Work>, u8)>> {
+    ) -> Result<Vec<(Arc<Work>, u8, u128)>> {
+        let mut remaining = work_limit;
+        if remaining == 0 {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut total_work = 0u128;
         let mut cursor = parent.clone();
         let low = self.view.profile.finance_low(anchor);
         let mut previous = anchor;
@@ -125,13 +128,13 @@ impl<S: Source> Validator<'_, '_, S> {
                     return Err(Error::CandidateRejected("duplicate contribution"));
                 }
                 slots -= 1;
-                let next_work = total_work + u128::from(item.job.difficulty);
-                if item.job.anchor.height < low || (class == 1 && next_work > work_limit) {
+                if item.job.anchor.height < low {
                     continue;
                 }
-                total_work = next_work;
-                out.push((item, class));
-                if total_work >= work_limit {
+                let credited = remaining.min(u128::from(item.job.difficulty));
+                remaining -= credited;
+                out.push((item, class, credited));
+                if remaining == 0 {
                     return Ok(out);
                 }
             }
