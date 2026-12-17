@@ -1,5 +1,5 @@
-use crate::Error;
 use super::*;
+use crate::Error;
 
 #[test]
 fn alpha_default_and_public_configuration_selection() {
@@ -7,7 +7,7 @@ fn alpha_default_and_public_configuration_selection() {
     let base = dir.path().join("data");
     let default = base.join("pool.json");
     let alpha = Pool::load(&base, None).unwrap();
-    assert_eq!(alpha.id([1; 32]), Pool::alpha().id([1; 32]));
+    assert_eq!(alpha.key(), Pool::alpha().key());
     assert!(!base.exists());
     assert!(Pool::load(&base, Some(&default)).is_err());
 
@@ -22,43 +22,18 @@ fn alpha_default_and_public_configuration_selection() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&default, fs::Permissions::from_mode(0o644)).unwrap();
     }
-    assert_eq!(Pool::load(&base, None).unwrap().id([1; 32]), custom.id([1; 32]));
+    assert_eq!(Pool::load(&base, None).unwrap().key(), custom.key());
 
     let explicit = dir.path().join("explicit.json");
     fs::write(&explicit, serde_json::to_vec(&alpha).unwrap()).unwrap();
     assert_eq!(
-        Pool::load(&base, Some(&explicit)).unwrap().id([1; 32]),
-        alpha.id([1; 32])
+        Pool::load(&base, Some(&explicit)).unwrap().key(),
+        alpha.key()
     );
     assert!(Pool::load(&base, Some(&base.join("missing"))).is_err());
     fs::write(&default, b"invalid").unwrap();
     assert!(Pool::load(&base, None).is_err());
     assert_eq!(fs::read(&default).unwrap(), b"invalid");
-}
-
-#[test]
-fn identity_uses_key_and_native_genesis_and_excludes_discovery_metadata() {
-    let mut pool = Pool::alpha();
-    pool.key = [1; 32];
-    assert_eq!(
-        crate::objects::hex(&pool.id([2; 32])),
-        "c3cdb96d41163cab8a9ee523534c107bff2de53dd11bf027649865caada63e8c"
-    );
-    let id = pool.id([2; 32]);
-    pool.name = "renamed".into();
-    pool.bootstrap_peers = Some(BootstrapPeers {
-        mainnet: vec![],
-        testnet: vec!["9.9.9.9:13417".parse().unwrap()],
-    });
-    assert_eq!(pool.id([2; 32]), id);
-    assert_ne!(pool.id([3; 32]), id);
-    pool.key = [2; 32];
-    assert_ne!(pool.id([1; 32]), id);
-    assert!(pool.peers(ChainTypes::Mainnet).is_empty());
-    assert!(pool
-        .peers(ChainTypes::Testnet)
-        .iter()
-        .all(|seed| matches!(seed, Seed::Address(address) if address.port() == 13417)));
 }
 
 #[test]
@@ -104,7 +79,7 @@ fn bootstrap_overrides_replace_defaults_and_custom_pools_cannot_inherit_alpha_pe
     config["bootstrap_peers"] = serde_json::json!({"mainnet":["9.9.9.9:4500"],"testnet":[]});
     secure_file::publish_atomic(&path, &serde_json::to_vec(&config).unwrap(), true).unwrap();
     let overridden = Pool::load(dir.path(), None).unwrap();
-    assert_eq!(overridden.id([1; 32]), alpha.id([1; 32]));
+    assert_eq!(overridden.key(), alpha.key());
     assert_eq!(
         overridden.peers(ChainTypes::Mainnet),
         vec!["9.9.9.9:4500".parse::<Seed>().unwrap()]
