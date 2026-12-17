@@ -1308,6 +1308,109 @@ fn rebuilding_grin_wallet_database_blocks_allocation_until_the_scan_finishes() {
 }
 
 #[test]
+fn interrupted_scan_reconciles_committed_outputs_for_each_parent() {
+    use grin_keychain::{ExtKeychain, Keychain};
+    use grin_servers::common::adapters::{PoolToChainAdapter, PoolToNetAdapter};
+    use grin_util::ToHex;
+    use grin_wallet_libwallet::{
+        OutputData, OutputStatus, TxLogEntry, TxLogEntryType, WalletInitStatus,
+    };
+
+    let (node, _, _, dir) = crate::node::tests::setup();
+    let pool = Arc::new(grin_util::RwLock::new(grin_pool::TransactionPool::new(
+        Default::default(),
+        Arc::new(PoolToChainAdapter::new()),
+        Arc::new(PoolToNetAdapter::new(Default::default())),
+    )));
+    let client = super::DirectNodeClient::new(node.chain.clone(), pool, Arc::default());
+    let data = dir.path().join("interrupted");
+    let wallet = Payments::create(&data, client.clone()).unwrap();
+    let signer = wallet.signer().unwrap();
+    let value = grin_core::consensus::REWARD;
+    let path = ExtKeychain::derive_key_id(3, 0, 0, 49, 0);
+    let parent = path.parent_path();
+    let reward = signer.reward(value, path.clone()).unwrap();
+    let commit = reward.output.commitment();
+    grin_wallet_impls::test_framework::add_block_with_reward(
+        &node.chain,
+        &[],
+        reward.output,
+        reward.kernel,
+    );
+    let position = node.chain.get_unspent(commit).unwrap().unwrap().1;
+    let spent = ExtKeychain::derive_key_id(3, 1, 0, 23, 0);
+    let ahead = ExtKeychain::derive_key_id(3, 2, 0, 31, 0);
+    {
+        let mut lock = wallet.wallet.lock();
+        let backend = lock.lc_provider().unwrap().wallet_inst().unwrap();
+        assert_eq!(backend.current_child_index(&parent).unwrap(), 0);
+        let mut batch = backend.batch(wallet.mask.as_ref()).unwrap();
+        batch
+            .save_init_status(WalletInitStatus::InitNeedsScanning)
+            .unwrap();
+        let log_id = batch.next_tx_log_id(&parent).unwrap();
+        let mut entry = TxLogEntry::new(parent.clone(), TxLogEntryType::ConfirmedCoinbase, log_id);
+        entry.confirmed = true;
+        entry.amount_credited = value;
+        entry.num_outputs = 1;
+        entry.update_confirmation_ts();
+        batch.save_tx_log_entry(entry, &parent).unwrap();
+        // Match Grin's committed output batch, with the child-index write still pending.
+        batch
+            .save(OutputData {
+                root_key_id: parent.clone(),
+                key_id: path,
+                n_child: 49,
+                mmr_index: Some(position.pos),
+                commit: Some(commit.0.to_vec().to_hex()),
+                value,
+                status: OutputStatus::Unspent,
+                height: position.height,
+                lock_height: position.height + global::coinbase_maturity(),
+                is_coinbase: true,
+                tx_log_entry: Some(log_id),
+            })
+            .unwrap();
+        for key in [&spent, &ahead] {
+            batch
+                .save(OutputData {
+                    root_key_id: key.parent_path(),
+                    key_id: key.clone(),
+                    n_child: key.to_path().last_path_index(),
+                    mmr_index: None,
+                    commit: None,
+                    value,
+                    status: OutputStatus::Spent,
+                    height: 1,
+                    lock_height: 0,
+                    is_coinbase: false,
+                    tx_log_entry: None,
+                })
+                .unwrap();
+        }
+        batch.save_child_index(&ahead.parent_path(), 100).unwrap();
+        batch.commit().unwrap();
+    }
+    drop(wallet);
+
+    let resumed = Payments::open(&data, client).unwrap();
+    assert!(resumed.reward(&signer, value).is_err());
+    resumed.refresh().unwrap();
+    let next = resumed.reward(&signer, value).unwrap();
+    assert!(next.path.to_path().last_path_index() >= 50);
+    let mut lock = resumed.wallet.lock();
+    let backend = lock.lc_provider().unwrap().wallet_inst().unwrap();
+    assert_eq!(
+        backend.current_child_index(&spent.parent_path()).unwrap(),
+        24
+    );
+    assert_eq!(
+        backend.current_child_index(&ahead.parent_path()).unwrap(),
+        100
+    );
+}
+
+#[test]
 fn wallet_checkpoint_status_does_not_require_native_history() {
     global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
     let dir = tempfile::tempdir().unwrap();

@@ -117,7 +117,7 @@ Anyone with these 24 words can spend your GRIN. To restore the wallet into a fre
 g2pool wallet restore --data-dir /path/to/new-data
 ```
 
-`wallet restore` prompts interactively in a terminal (or reads from `stdin`) and refuses to overwrite a directory that already has a wallet.
+`wallet restore` prompts interactively in a terminal (or reads from `stdin`) and refuses to overwrite a directory that already has a wallet. Use only one active wallet per recovery phrase, and restore from the 24-word phrase into a fresh data directory instead of copying a stale wallet database.
 
 ### Optional wallet passphrase
 
