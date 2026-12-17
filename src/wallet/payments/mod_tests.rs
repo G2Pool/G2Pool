@@ -589,7 +589,7 @@ fn shared_finder_reward_remains_spendable_after_reorg_moves_its_output() {
     };
     let prepare = |transaction| {
         let mut job =
-            Template::prepare_unpublished(&node, &signer, &wallet, None, |_, _| Ok(transaction))
+            Template::prepare_unpublished(&node, &signer, &wallet, None, |_, _, _| Ok(transaction))
                 .unwrap()
                 .unwrap()
                 .finish(&mut node.lock().unwrap())

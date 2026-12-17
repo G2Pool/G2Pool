@@ -363,7 +363,7 @@ mod reuse_tests {
             .unwrap()
             .resume(&mut target)
             .unwrap()
-            .run(&signer, &payments, |_, _| Ok(Transaction::empty()))
+            .run(&signer, &payments, |_, _, _| Ok(Transaction::empty()))
             .unwrap();
         let supplied: std::collections::BTreeSet<_> = prepared
             .template
@@ -423,7 +423,7 @@ mod reuse_tests {
             .unwrap()
             .resume(&mut target)
             .unwrap()
-            .run(&signer, &payments, |_, _| Ok(Transaction::empty()))
+            .run(&signer, &payments, |_, _, _| Ok(Transaction::empty()))
             .unwrap()
             .finish(&mut target)
             .unwrap();
@@ -461,7 +461,7 @@ mod phase_tests {
                 &signer,
                 &payments,
                 Some((&current, refresh)),
-                |_, _| Ok(Transaction::empty()),
+                |_, _, _| Ok(Transaction::empty()),
             )
             .unwrap()
         };
@@ -529,7 +529,7 @@ mod phase_tests {
         .unwrap();
         let kernel = transaction.kernels()[0];
         let node = std::sync::Arc::new(std::sync::Mutex::new(node));
-        let prepared = Template::prepare_unpublished(&node, &signer, &payments, None, |_, limit| {
+        let prepared = Template::prepare_unpublished(&node, &signer, &payments, None, |_, limit, _| {
             assert_eq!(transaction.weight(), 223);
             assert_eq!(limit, 247);
             transaction
@@ -568,7 +568,7 @@ mod phase_tests {
         let preparation = ready.resume(&mut node).unwrap();
         let validation_snapshot = preparation.source.snapshot_probe();
         let prepared = preparation
-            .run(&wallet, &payments, |_, _| {
+            .run(&wallet, &payments, |_, _, _| {
                 assert!(validation_snapshot.upgrade().is_none());
                 Ok(Transaction::empty())
             })
@@ -591,7 +591,7 @@ mod phase_tests {
             .unwrap();
         let anchor = preparation.revision.anchor.clone();
         let mut selected = None;
-        let result = preparation.run(&wallet, &payments, |_, _| {
+        let result = preparation.run(&wallet, &payments, |_, _, _| {
             selected = Some(crate::node::tests::share(&mut node, &wallet, &payments).0);
             Ok(Transaction::empty())
         });
@@ -743,7 +743,7 @@ mod phase_tests {
         let obsolete = ready
             .resume(&mut joining)
             .unwrap()
-            .run(&signer, &payments, |_, _| Ok(Transaction::empty()))
+            .run(&signer, &payments, |_, _, _| Ok(Transaction::empty()))
             .unwrap();
 
         let (parent, _) = share(&mut donor, &donor_signer, &donor_wallet);
@@ -771,7 +771,7 @@ mod phase_tests {
         let template = ready
             .resume(&mut joining)
             .unwrap()
-            .run(&signer, &payments, |_, _| Ok(Transaction::empty()))
+            .run(&signer, &payments, |_, _, _| Ok(Transaction::empty()))
             .unwrap()
             .finish(&mut joining)
             .unwrap();
@@ -841,7 +841,7 @@ mod phase_tests {
         let template = ready
             .resume(&mut joining)
             .unwrap()
-            .run(&signer, &payments, |_, _| Ok(Transaction::empty()))
+            .run(&signer, &payments, |_, _, _| Ok(Transaction::empty()))
             .unwrap()
             .finish(&mut joining)
             .unwrap();

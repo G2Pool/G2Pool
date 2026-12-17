@@ -213,7 +213,7 @@ impl Preparation {
         self,
         wallet: &Signer,
         payments: &crate::wallet::payments::Payments<C>,
-        select_transactions: impl FnOnce(&native::View<'_>, u64) -> Result<Transaction>,
+        select_transactions: impl FnOnce(&native::View<'_>, u64, usize) -> Result<Transaction>,
     ) -> Result<Prepared> {
         Ok(self
             .prepare(wallet, payments, None, select_transactions)?
@@ -225,7 +225,7 @@ impl Preparation {
         wallet: &Signer,
         payments: &crate::wallet::payments::Payments<C>,
         current: Option<(&Template, std::time::Instant)>,
-        select_transactions: impl FnOnce(&native::View<'_>, u64) -> Result<Transaction>,
+        select_transactions: impl FnOnce(&native::View<'_>, u64, usize) -> Result<Transaction>,
     ) -> Result<Option<Prepared>> {
         let chain = self.chain;
         let profile = self.profile;
@@ -323,14 +323,22 @@ impl Preparation {
         drop(self.source);
         // Grin reserves the ordinary finder output/kernel in its transaction selector.
         // Only foreign coupon pairs and the binding kernel need extra space.
+        let reward_count = 1 + settlement.coupons.len();
         let pairs = settlement.coupons.len() as u64;
         let native_limit = grin_core::global::max_block_weight();
         let selector_limit = native_limit
-            .checked_sub(Transaction::weight_by_iok(0, pairs, pairs + 1))
+            .checked_sub(Transaction::weight_by_iok(
+                0,
+                pairs,
+                pairs + BINDING_KERNEL_COUNT,
+            ))
             .ok_or(Error::Invalid("payout exceeds native block weight"))?;
-        let transaction = select_transactions(&view, selector_limit)?;
+        let transaction = select_transactions(&view, selector_limit, reward_count)?;
         check_selection()?;
         view.check()?;
+        if !RewardAppend::fits_transaction(reward_count, &transaction) {
+            return Err(Error::Invalid("reward append size"));
+        }
         if transaction != Transaction::empty() {
             // Grin checks signatures and proofs in the completed block.
             transaction
@@ -520,7 +528,7 @@ impl Template {
         wallet: &Signer,
         payments: &crate::wallet::payments::Payments<C>,
         current: Option<(&Template, std::time::Instant)>,
-        select_transactions: impl FnOnce(&native::View<'_>, u64) -> Result<Transaction>,
+        select_transactions: impl FnOnce(&native::View<'_>, u64, usize) -> Result<Transaction>,
     ) -> Result<Option<Prepared>> {
         let preparation = WalletPreparation::new(
             &mut *node.lock().map_err(|_| Error::Invalid("node poisoned"))?,

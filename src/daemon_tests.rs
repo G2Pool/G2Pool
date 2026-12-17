@@ -43,7 +43,7 @@ fn mempool_failure_builds_an_empty_template_only_while_the_view_is_current() {
         TransactionSelection::empty_fallback(view, grin_pool::PoolError::DuplicateCommitment)
     };
     let prepared =
-        Template::prepare_unpublished(&node, &signer, &wallet, None, |view, _| fallback(view))
+        Template::prepare_unpublished(&node, &signer, &wallet, None, |view, _, _| fallback(view))
             .unwrap()
             .unwrap();
     let template = prepared.finish(&mut node.lock().unwrap()).unwrap();
@@ -54,14 +54,14 @@ fn mempool_failure_builds_an_empty_template_only_while_the_view_is_current() {
         template.block.outputs().len() + 1
     );
 
-    let cancelled = Template::prepare_unpublished(&node, &signer, &wallet, None, |view, _| {
+    let cancelled = Template::prepare_unpublished(&node, &signer, &wallet, None, |view, _, _| {
         cancel.store(true, Ordering::Release);
         fallback(view)
     });
     assert!(matches!(cancelled, Err(Error::Cancelled)));
     cancel.store(false, Ordering::Release);
 
-    let stale = Template::prepare_unpublished(&node, &signer, &wallet, None, |view, _| {
+    let stale = Template::prepare_unpublished(&node, &signer, &wallet, None, |view, _, _| {
         let block = native_block(
             &node.lock().unwrap(),
             &chain.head_header().unwrap(),
@@ -222,7 +222,7 @@ fn transaction_selection_keeps_fitting_transfers_and_skips_spent_entries() {
             let read = pool.read();
             pinned.send(()).unwrap();
             resumed.recv().unwrap();
-            selector.select(read, &view, limit).unwrap()
+            selector.select(read, &view, limit, 1).unwrap()
         });
         ready.recv().unwrap();
         // Hold native validation in the worker long enough to observe whether
@@ -242,7 +242,7 @@ fn transaction_selection_keeps_fitting_transfers_and_skips_spent_entries() {
     assert_eq!(native::native_bytes(&selected).unwrap(), expected);
     assert!(selection.checked.is_some());
     let repeated = selection
-        .select(&pool, &node.view().unwrap(), limit)
+        .select(&pool, &node.view().unwrap(), limit, 1)
         .unwrap();
     assert_eq!(native::native_bytes(&repeated).unwrap(), expected);
 
@@ -251,7 +251,7 @@ fn transaction_selection_keeps_fitting_transfers_and_skips_spent_entries() {
     pool.entries[0].tx.body.outputs[0].proof.proof[0] ^= 1;
     assert_eq!(pool.entries[0].tx, transactions[0]);
     let remaining = selection
-        .select(&pool, &node.view().unwrap(), limit)
+        .select(&pool, &node.view().unwrap(), limit, 1)
         .unwrap();
     assert_eq!(remaining.kernels(), transactions[1].kernels());
     pool.entries[0].tx = transactions[0].clone();
@@ -260,7 +260,7 @@ fn transaction_selection_keeps_fitting_transfers_and_skips_spent_entries() {
     assert!(aggregate(&pool.all_transactions()).is_err());
     assert_eq!(
         selection
-            .select(&pool, &node.view().unwrap(), limit)
+            .select(&pool, &node.view().unwrap(), limit, 1)
             .unwrap(),
         Transaction::empty()
     );
@@ -268,7 +268,7 @@ fn transaction_selection_keeps_fitting_transfers_and_skips_spent_entries() {
 
     let narrow = Transaction::weight_by_iok(0, 1, 1) + transactions[0].weight();
     let higher_fee = selection
-        .select(&pool, &node.view().unwrap(), narrow)
+        .select(&pool, &node.view().unwrap(), narrow, 1)
         .unwrap();
     assert_eq!(higher_fee.kernels(), transactions[1].kernels());
     let mut template = prepare_template(&mut node, &signer, &wallet, higher_fee).unwrap();
@@ -287,7 +287,7 @@ fn transaction_selection_keeps_fitting_transfers_and_skips_spent_entries() {
     assert_eq!(pool.entries.len(), 2);
 
     let remaining = selection
-        .select(&pool, &node.view().unwrap(), limit)
+        .select(&pool, &node.view().unwrap(), limit, 1)
         .unwrap();
     assert_eq!(remaining.kernels(), transactions[0].kernels());
 }
@@ -323,17 +323,17 @@ fn transaction_selection_rechecks_cached_nrd_eligibility_after_a_reorg() {
     let limit = global::max_block_weight();
     let old_view = node.view().unwrap();
     assert_eq!(
-        selection.select(&pool, &old_view, limit).unwrap().kernels(),
+        selection.select(&pool, &old_view, limit, 1).unwrap().kernels(),
         tx.kernels()
     );
     assert!(selection.checked.is_some());
     assert_eq!(
-        selection.select(&pool, &old_view, limit).unwrap().kernels(),
+        selection.select(&pool, &old_view, limit, 1).unwrap().kernels(),
         tx.kernels()
     );
     global::set_local_nrd_enabled(false);
     assert_eq!(
-        selection.select(&pool, &old_view, limit).unwrap(),
+        selection.select(&pool, &old_view, limit, 1).unwrap(),
         Transaction::empty()
     );
     global::set_local_nrd_enabled(true);
@@ -355,7 +355,7 @@ fn transaction_selection_rechecks_cached_nrd_eligibility_after_a_reorg() {
     assert!(node.chain.validate_inputs(&tx.inputs()).is_ok());
     assert!(!view.transaction_eligible(&tx).unwrap());
     assert_eq!(
-        selection.select(&pool, &view, limit).unwrap(),
+        selection.select(&pool, &view, limit, 1).unwrap(),
         Transaction::empty()
     );
 
@@ -363,10 +363,149 @@ fn transaction_selection_rechecks_cached_nrd_eligibility_after_a_reorg() {
     let view = node.view().unwrap();
     assert!(view.transaction_eligible(&tx).unwrap());
     assert_eq!(
-        selection.select(&pool, &view, limit).unwrap().kernels(),
+        selection.select(&pool, &view, limit, 1).unwrap().kernels(),
         tx.kernels()
     );
     assert_eq!(pool.entries.len(), 1);
+}
+
+#[test]
+fn transaction_selection_trims_reward_appends_and_rechecks_cached_bodies() {
+    use crate::node::tests::{native_reward_key, prepare_template, synchronized};
+    use grin_core::{
+        core::{
+            committed::sum_kernel_offsets, FeeFields, Inputs, KernelFeatures, Output, OutputFeatures,
+            TransactionBody,
+        },
+        libtx::{build, reward, tx_fee, ProofBuilder},
+        pow::Proof,
+    };
+    use grin_keychain::BlindingFactor;
+    use grin_pool::{PoolEntry, TxSource};
+    use grin_servers::common::adapters::PoolToChainAdapter;
+    use grin_util::secp::key::SecretKey;
+
+    // A trusted genesis with a regular output avoids mining a funding chain.
+    global::set_local_chain_type(ChainTypes::Mainnet);
+    let dir = tempfile::tempdir().unwrap();
+    let funding = 94_100;
+    let (keys, input) = native_reward_key(funding);
+    let builder = ProofBuilder::new(&keys);
+    let (output, kernel) = reward::output(&keys, &builder, &input, 0, false).unwrap();
+    let output = Output::new(OutputFeatures::Plain, output.commitment(), output.proof);
+    let mut genesis = grin_core::genesis::genesis_main();
+    genesis.header.pow.proof = Proof::random(global::proofsize());
+    genesis.body = TransactionBody::init(Inputs::default(), &[output], &[kernel], false).unwrap();
+    let profile = Profile::new(
+        native::hash_bytes(genesis.hash()),
+        ChainTypes::Mainnet,
+        &crate::pool::Pool::alpha(),
+    );
+    let chain = Arc::new(
+        grin_chain::Chain::init(
+            dir.path().join("grin").to_str().unwrap().into(),
+            Arc::new(grin_chain::types::NoopAdapter {}),
+            genesis,
+            grin_core::pow::verify_size,
+            false,
+            None,
+        )
+        .unwrap(),
+    );
+    let native_store = chain.store();
+    let mut batch = native_store.batch().unwrap();
+    batch.save_pibd_head(&chain.genesis().into()).unwrap();
+    batch.commit().unwrap();
+    let wallet = Payments::create(dir.path(), Offline).unwrap();
+    let signer = wallet.signer().unwrap();
+    let mut store = Store::open(
+        &dir.path().join("pool"),
+        profile.pool_id,
+        StorageLimits::default(),
+    )
+    .unwrap();
+    store.bind_wallet(signer.account()).unwrap();
+    let mut value = profile.subsidy;
+    let mut node = Node::start(chain, profile, store, Limits::default(), synchronized()).unwrap();
+
+    let limit = global::max_block_weight();
+    let paths = [
+        input,
+        native_reward_key(funding + 1).1,
+        native_reward_key(funding + 2).1,
+        native_reward_key(funding + 3).1,
+    ];
+    let features = |fee| KernelFeatures::HeightLocked {
+        fee: FeeFields::new(0, fee).unwrap(),
+        lock_height: 1,
+    };
+    let transactions: Vec<_> = [2_598u32, 1, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(index, count)| {
+            let fee = tx_fee(1, 1, count as usize);
+            let mut tx = build::transaction(
+                features(fee - u64::from(count - 1)),
+                &[
+                    build::input(value, paths[index].clone()),
+                    build::output(value - fee, paths[index + 1].clone()),
+                ],
+                &keys,
+                &builder,
+            )
+            .unwrap();
+            value -= fee;
+            // Add signed kernels while keeping the commitment sum and total fee.
+            let mut offsets = Vec::new();
+            for index in 1..count {
+                let mut bytes = [0; 32];
+                bytes[28..].copy_from_slice(&index.to_be_bytes());
+                let secret = SecretKey(bytes);
+                offsets.push(BlindingFactor::from_secret_key(secret.clone()));
+                tx.body
+                    .kernels
+                    .push(crate::wallet::kernel(secret, features(1)).unwrap());
+            }
+            tx.body.kernels.sort_unstable();
+            tx.offset = sum_kernel_offsets(vec![tx.offset], offsets).unwrap();
+            tx
+        })
+        .collect();
+
+    let adapter = Arc::new(PoolToChainAdapter::new());
+    adapter.set_chain(node.chain.clone());
+    let mut pool = grin_pool::Pool::new(adapter, "kernel-heavy transactions".into());
+    let mut selection = TransactionSelection::default();
+    let view = node.view().unwrap();
+    pool.entries.extend(
+        transactions[..2]
+            .iter()
+            .cloned()
+            .map(|tx| PoolEntry::new(tx, TxSource::PushApi)),
+    );
+    // The first two transactions fit together only after cut-through.
+    let parent_and_child = aggregate(&transactions[..2]).unwrap();
+    assert_eq!(
+        selection.select(&pool, &view, limit, 1).unwrap(),
+        parent_and_child
+    );
+    assert_eq!(
+        selection.select(&pool, &view, limit, 12).unwrap().kernels(),
+        transactions[0].kernels()
+    );
+
+    pool.entries
+        .push(PoolEntry::new(transactions[2].clone(), TxSource::PushApi));
+    assert_eq!(
+        selection.select(&pool, &view, limit, 1).unwrap(),
+        parent_and_child
+    );
+
+    let oversized = aggregate(&transactions).unwrap();
+    assert!(matches!(
+        prepare_template(&mut node, &signer, &wallet, oversized),
+        Err(Error::Invalid("reward append size"))
+    ));
 }
 
 #[test]
@@ -435,7 +574,7 @@ fn mining_omits_immature_and_height_locked_transfers_after_a_shorter_reorg() {
     let mut selection = TransactionSelection::default();
     assert_eq!(
         selection
-            .select(&pool, &node.view().unwrap(), limit)
+            .select(&pool, &node.view().unwrap(), limit, 1)
             .unwrap()
             .kernels()
             .len(),
@@ -459,7 +598,7 @@ fn mining_omits_immature_and_height_locked_transfers_after_a_shorter_reorg() {
     assert_eq!(pool.prepare_mineable_transactions(limit).unwrap().len(), 2);
 
     let tx = selection
-        .select(&pool, &node.view().unwrap(), limit)
+        .select(&pool, &node.view().unwrap(), limit, 1)
         .unwrap();
     assert_eq!(tx, Transaction::empty());
     let template = prepare_template(&mut node, &signer, &wallet, tx).unwrap();
@@ -564,11 +703,12 @@ fn transaction_selection_uses_the_body_maturity_cutoff_during_a_header_fork() {
 
     let node = Arc::new(Mutex::new(node));
     let mut selection = TransactionSelection::default();
-    let prepared = Template::prepare_unpublished(&node, &signer, &wallet, None, |view, limit| {
-        selection.select(&pool, view, limit)
-    })
-    .unwrap()
-    .unwrap();
+    let prepared =
+        Template::prepare_unpublished(&node, &signer, &wallet, None, |view, limit, reward_count| {
+            selection.select(&pool, view, limit, reward_count)
+        })
+        .unwrap()
+        .unwrap();
     let template = prepared.finish(&mut node.lock().unwrap()).unwrap();
     assert_eq!(template.block.header.prev_hash, body_head.hash());
     assert!(template.block.kernels().contains(&tx.kernels()[0]));
