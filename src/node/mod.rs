@@ -29,7 +29,7 @@ pub(crate) struct Published {
     pub heads: Vec<Id>,
     pub recovering: bool,
     pub payout_estimate: Option<crate::status::payout::Estimate>,
-    pub reusable_wallet_account: Option<Point>,
+    pub wallet_catalogue_history: Option<(Point, Arc<crate::wallet::CatalogueHistory>)>,
     pub continuation: Option<Continuation>,
 }
 impl Published {
@@ -332,33 +332,27 @@ impl Node {
                 low: self.profile.finance_low(revision.anchor.height),
             })
         });
-        let (payout_estimate, reusable_wallet_account) = match (
-            revision.as_ref(),
-            self.warm.as_ref(),
-            self.best,
-            self.store.wallet_account()?,
-        ) {
+        let account = self.store.wallet_account()?;
+        let payout_estimate = match (revision.as_ref(), self.warm.as_ref(), self.best, account) {
             (Some(revision), Some((anchor, facts)), Some(tip), Some(account))
                 if revision.tip == Some(tip) && *anchor == revision.anchor =>
             {
-                let payout = facts
+                facts
                     .zero_fee_plan()
                     .filter(|plan| {
                         plan.record.anchor == revision.anchor
                             && plan.record.parent == Parent::Receipt(tip)
                     })
-                    .map(|plan| crate::status::payout::Estimate::from_plan(plan, account));
-                let registration = if self.store.wallet_catalogue()?.is_none() {
-                    facts
-                        .reusable_catalogue(account, &self.profile, anchor.height)
-                        .map(|_| account)
-                } else {
-                    None
-                };
-                (payout, registration)
+                    .map(|plan| crate::status::payout::Estimate::from_plan(plan, account))
             }
-            _ => (None, None),
+            _ => None,
         };
+        let wallet_catalogue_history = account.zip(revision.as_ref()).map(|(account, revision)| {
+            (
+                account,
+                Arc::new(self.wallet_catalogue_history(account, &revision.anchor)),
+            )
+        });
         let mut published = self
             .published
             .write()
@@ -389,7 +383,7 @@ impl Node {
             heads,
             recovering,
             payout_estimate,
-            reusable_wallet_account,
+            wallet_catalogue_history,
             continuation,
         };
         drop(published);
@@ -635,6 +629,15 @@ impl Node {
             .as_ref()
             .filter(|(verified, _)| verified == anchor)
             .map(|(_, facts)| facts)
+    }
+    pub(crate) fn wallet_catalogue_history(
+        &self,
+        account: Point,
+        anchor: &Anchor,
+    ) -> crate::wallet::CatalogueHistory {
+        self.verified_facts(anchor)
+            .map(|facts| facts.catalogue_history(account, &self.profile, anchor.height))
+            .unwrap_or_default()
     }
     pub fn ensure_view(&mut self) -> Result<()> {
         if self.native_sync.is_syncing() {

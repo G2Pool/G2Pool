@@ -39,11 +39,13 @@ use grin_core::{
 };
 use grin_keychain::{ExtKeychain, Identifier, Keychain, SwitchCommitmentType};
 use grin_util::{secp, static_secp_instance};
+use std::{collections::BTreeSet, sync::Mutex};
 
 pub struct Signer {
     keychain: ExtKeychain,
     account_secret: secp::key::SecretKey,
     account: Point,
+    rewound_pages: Mutex<(BTreeSet<Id>, Option<u32>)>,
 }
 #[derive(Clone)]
 pub struct Reward {
@@ -56,14 +58,37 @@ pub(crate) struct CataloguePlan {
     pub previous: Option<Vec<u8>>,
     pub bytes: Vec<u8>,
     pub objects: Vec<Object>,
+    pub(crate) derivation_floor: Option<u32>,
     pub(crate) reserved_rewards: Option<payments::RewardReservation>,
 }
+
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct CatalogueHistory {
+    pub(crate) reusable: Option<WalletCatalogue>,
+    pub(crate) payable_pages: BTreeSet<Id>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CatalogueFreshness {
+    reusable: Option<WalletCatalogue>,
+    uses_history_registration: bool,
+    covered_pages: BTreeSet<Id>,
+}
+
+impl CatalogueFreshness {
+    pub(crate) fn invalidated_by(&self, current: &CatalogueHistory) -> bool {
+        (self.uses_history_registration && current.reusable != self.reusable)
+            || !current.payable_pages.is_subset(&self.covered_pages)
+    }
+}
+
 /// Owned wallet work. The source snapshot must be released before materializing
 /// the requested proofs; a draft is never a publishable registration.
 pub(crate) struct CatalogueDraft {
     owner: Point,
     stored_floor: Option<u32>,
     recovered_floor: Option<u32>,
+    freshness: CatalogueFreshness,
     work: CatalogueWork,
 }
 enum CatalogueWork {
@@ -81,6 +106,10 @@ struct CatalogueGeneration {
     replacements: Vec<(usize, usize, u64)>,
 }
 impl CatalogueDraft {
+    pub(crate) fn freshness(&self) -> CatalogueFreshness {
+        self.freshness.clone()
+    }
+
     pub(crate) fn materialize<C: grin_wallet_libwallet::NodeClient + 'static>(
         self,
         signer: &Signer,
@@ -97,11 +126,12 @@ impl CatalogueDraft {
         let generation = match self.work {
             CatalogueWork::Existing(bytes) => {
                 let mut plan = CataloguePlan::existing(bytes)?;
+                plan.derivation_floor = self
+                    .recovered_floor
+                    .filter(|&floor| self.stored_floor.is_none_or(|previous| floor > previous));
                 if self.stored_floor.is_none() || payments.catalogue_recovery_pending() {
-                    plan.reserved_rewards = Some(
-                        payments
-                            .hold_unpublished_rewards(Vec::new(), payments.catalogue_next_child()?),
-                    );
+                    plan.derivation_floor = Some(payments.catalogue_next_child()?);
+                    plan.reserved_rewards = Some(payments.hold_unpublished_rewards(Vec::new()));
                 }
                 return Ok(plan);
             }
@@ -123,7 +153,7 @@ impl CatalogueDraft {
         let mut rewards =
             payments.prepare_unpublished_rewards(signer, &amounts, &mut check)?;
         let mut changed = std::collections::BTreeSet::new();
-        for ((page, index, value), (_, reward)) in replacements.into_iter().zip(rewards.iter()) {
+        for ((page, index, value), (_, reward)) in replacements.into_iter().zip(&rewards.entries) {
             let coupon = signer.coupon(reward, pool_id, &inventory.epoch, value)?;
             let coupons = &mut pages[page].coupons.0;
             if index == coupons.len() {
@@ -159,13 +189,14 @@ impl CatalogueDraft {
         }
         let next_child = payments.catalogue_next_child()?;
         let reserved_rewards = Some(
-            payments.hold_unpublished_rewards(rewards.drain(..amounts.len()).collect(), next_child),
+            payments.hold_unpublished_rewards(rewards.entries.drain(..amounts.len()).collect()),
         );
         Ok(CataloguePlan {
             inventory: iid,
             previous,
             bytes,
             objects,
+            derivation_floor: Some(next_child),
             reserved_rewards,
         })
     }
@@ -177,6 +208,7 @@ impl CataloguePlan {
             previous: Some(bytes.clone()),
             bytes,
             objects: Vec::new(),
+            derivation_floor: None,
             reserved_rewards: None,
         })
     }
@@ -203,26 +235,30 @@ impl Signer {
         payments: &payments::Payments<C>,
         wallet_existed: bool,
     ) -> Result<()> {
-        if let Some(bytes) = store.wallet_catalogue()? {
-            let registration: WalletCatalogue = decode(&bytes)?;
+        let mut floor = store.wallet_derivation_floor()?;
+        let registration = store.wallet_catalogue()?;
+        if let Some(bytes) = &registration {
+            let registration: WalletCatalogue = decode(bytes)?;
             if registration.owner != self.account {
                 return Err(Error::Invalid("wallet catalogue owner"));
             }
-            let mut floor = store.wallet_derivation_floor()?;
             if floor.is_none() {
                 let rewind = (|| {
-                    let inventory =
+                    let inventory: Inventory =
                         decode(&store.read(Key::new(Kind::Inventory, registration.inventory))?)?;
-                    self.rewind_catalogue_floor(store, &inventory)
+                    let pages = inventory.pages.into_iter().collect();
+                    self.rewind_catalogue_floor(store, &pages, &BTreeSet::new())
                 })();
                 match rewind {
-                    Ok(rewound) => floor = Some(rewound),
+                    Ok(rewound) => floor = Some(rewound.unwrap_or(0)),
                     Err(Error::Unavailable(_)) => {}
                     Err(error) => return Err(error),
                 }
             }
-            if let Some(floor) = floor {
-                payments.preserve_catalogue_derivation(self.account, floor, None)?;
+        }
+        if let Some(floor) = floor {
+            payments.preserve_catalogue_derivation(self.account, floor, None)?;
+            if registration.is_some() {
                 return Ok(());
             }
         }
@@ -233,12 +269,26 @@ impl Signer {
         Ok(())
     }
 
-    fn rewind_catalogue_floor(&self, store: &Store, inventory: &Inventory) -> Result<u32> {
+    fn rewind_catalogue_floor(
+        &self,
+        store: &Store,
+        pages: &BTreeSet<Id>,
+        trusted_local: &BTreeSet<Id>,
+    ) -> Result<Option<u32>> {
+        let mut rewound = self
+            .rewound_pages
+            .lock()
+            .map_err(|_| Error::Invalid("wallet catalogue rewind cache poisoned"))?;
         let parent = ExtKeychain::derive_key_id(2, 0, 0, 0, 0);
         let builder = proof::ProofBuilder::new(&self.keychain);
-        let mut floor = 0;
-        for key in inventory.page_keys() {
-            let page: CouponPage = decode(&store.read(key)?)?;
+        // Consecutive inventories can share most of their pages. Keep the
+        // proof-recovered floor separate from locally trusted durable floors.
+        let mut floor = rewound.1;
+        for &id in pages
+            .iter()
+            .filter(|id| !rewound.0.contains(*id) && !trusted_local.contains(*id))
+        {
+            let page: CouponPage = decode(&store.read(Key::new(Kind::CouponPage, id))?)?;
             for coupon in &page.coupons.0 {
                 let (output, _) = native::reward(coupon)?;
                 // An unpublished coupon is invisible to the SDK's UTXO scan.
@@ -257,10 +307,13 @@ impl Signer {
                         .last_path_index()
                         .checked_add(1)
                         .ok_or(Error::Capacity("wallet derivation"))?;
-                    floor = floor.max(next);
+                    floor = Some(floor.unwrap_or(0).max(next));
                 }
             }
         }
+        let mut covered = pages.clone();
+        covered.extend(trusted_local);
+        *rewound = (covered, floor);
         Ok(floor)
     }
 
@@ -271,7 +324,7 @@ impl Signer {
     ) -> Result<bool> {
         // Both the registration draft and refill request use at most one
         // catalogue of the daemon's fixed denominations.
-        Ok(payments.unpublished_rewards(self.account)?.len()
+        Ok(payments.unpublished_rewards(self.account)?.entries.len()
             < usize::from(profile.coupon_rows()) * COUPON_LEAVES_PER_ROW)
     }
 
@@ -308,6 +361,7 @@ impl Signer {
             keychain,
             account_secret,
             account,
+            rewound_pages: Mutex::default(),
         })
     }
     pub fn account(&self) -> Point {
@@ -371,16 +425,18 @@ impl Signer {
         &self,
         store: &Store,
         view: &View<'_>,
-        recovered: Option<WalletCatalogue>,
+        history: &CatalogueHistory,
     ) -> Result<CatalogueDraft> {
         let previous_bytes = store.wallet_catalogue()?;
         let stored_floor = store.wallet_derivation_floor()?;
-        let mut recovered_floor = None;
-        let previous = previous_bytes
+        let local_registration = previous_bytes
             .as_deref()
             .map(decode::<WalletCatalogue>)
-            .transpose()?
-            .or(recovered);
+            .transpose()?;
+        let uses_history_registration = local_registration.is_none();
+        let mut rewind_pages = history.payable_pages.clone();
+        let mut trusted_local_pages = BTreeSet::new();
+        let previous = local_registration.or_else(|| history.reusable.clone());
         let mut replacements = Vec::new();
         let mut revision = 0;
         let mut inventory = None;
@@ -388,6 +444,11 @@ impl Signer {
             if previous.pool_id == view.profile.pool_id && previous.owner == self.account {
                 let bytes = store.read(Key::new(Kind::Inventory, previous.inventory))?;
                 let candidate: Inventory = decode(&bytes)?;
+                // Local registration pages are already covered by the durable
+                // floor even after their coupon epoch closes to new jobs.
+                if !uses_history_registration && stored_floor.is_some() {
+                    trusted_local_pages.extend(candidate.pages);
+                }
                 // A reorg can displace the last preparation anchor while
                 // leaving the coupon epoch on the canonical chain.
                 if view
@@ -396,9 +457,8 @@ impl Signer {
                 {
                     match view.anchor(&candidate.epoch) {
                         Ok(_) => {
-                            if previous_bytes.is_none() || stored_floor.is_none() {
-                                recovered_floor =
-                                    Some(self.rewind_catalogue_floor(store, &candidate)?);
+                            if uses_history_registration || stored_floor.is_none() {
+                                rewind_pages.extend(candidate.pages);
                             }
                             inventory = Some(candidate);
                         }
@@ -411,6 +471,15 @@ impl Signer {
                 }
             }
         }
+        let recovered_floor =
+            self.rewind_catalogue_floor(store, &rewind_pages, &trusted_local_pages)?;
+        let mut covered_pages = rewind_pages;
+        covered_pages.extend(trusted_local_pages);
+        let freshness = CatalogueFreshness {
+            reusable: history.reusable.clone(),
+            uses_history_registration,
+            covered_pages,
+        };
         let rows = view.profile.coupon_rows();
         let pages;
         let inventory = if let Some(inventory) = inventory {
@@ -424,6 +493,7 @@ impl Signer {
                     owner: self.account,
                     stored_floor,
                     recovered_floor,
+                    freshness,
                     work: CatalogueWork::Existing(previous_bytes.ok_or(Error::View)?),
                 });
             }
@@ -483,6 +553,7 @@ impl Signer {
             owner: self.account,
             stored_floor,
             recovered_floor,
+            freshness,
             work: CatalogueWork::Generate(Box::new(CatalogueGeneration {
                 restore_pages: previous_bytes.is_none() && previous.is_some(),
                 previous: previous_bytes,

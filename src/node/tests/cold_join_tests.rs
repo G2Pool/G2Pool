@@ -132,6 +132,7 @@ fn cold_catalogue_churn_window(window: usize) {
             previous: source.store.wallet_catalogue().unwrap(),
             bytes,
             objects: vec![Object::content(&inventory).unwrap()],
+            derivation_floor: None,
             reserved_rewards: None,
         };
         source
