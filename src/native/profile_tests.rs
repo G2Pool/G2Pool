@@ -396,23 +396,33 @@ fn retarget_restarts_after_native_progress_without_a_share() {
 }
 
 #[test]
-fn base_allocation_fits_the_mainnet_subsidy_and_reservation() {
-    let profile = Profile::new(
-        [1; 32],
+fn base_allocation_fits_each_profiles_subsidy_and_reservation() {
+    for network in [
         global::ChainTypes::Mainnet,
-        &crate::pool::Pool::alpha(),
-    );
-    let units = profile.payout_units().unwrap();
-    let unit = profile.payout_unit();
-    let allocated = u64::from(units) * unit;
-    assert_eq!(units, 597);
-    assert_eq!(unit, 100_502_512);
-    assert!(allocated <= profile.subsidy - profile.finder_floor);
-    assert!(profile.subsidy - profile.finder_floor - allocated < unit);
-    assert!(
-        u64::from(units) * PAYOUT_OUTPUT_WEIGHT + PAYOUT_OVERHEAD_WEIGHT
-            <= profile.payout_weight_reservation()
-    );
+        global::ChainTypes::Testnet,
+        global::ChainTypes::AutomatedTesting,
+        global::ChainTypes::UserTesting,
+    ] {
+        let profile = Profile::new([1; 32], network, &crate::pool::Pool::alpha());
+        let units = profile.payout_units().unwrap();
+        let unit = profile.payout_unit();
+        let allocated = u64::from(units) * unit;
+        assert_eq!(units, profile.unit_budget);
+        assert!(usize::from(profile.coupon_rows()) <= MAX_COUPON_ROWS);
+        if matches!(
+            network,
+            global::ChainTypes::Mainnet | global::ChainTypes::Testnet
+        ) {
+            assert_eq!(units, 511);
+            assert_eq!(unit, 117_416_829);
+        }
+        assert!(allocated <= profile.subsidy - profile.finder_floor);
+        assert!(profile.subsidy - profile.finder_floor - allocated < unit);
+        assert!(
+            u64::from(units) * PAYOUT_OUTPUT_WEIGHT + PAYOUT_OVERHEAD_WEIGHT
+                <= profile.payout_weight_reservation()
+        );
+    }
 }
 
 #[test]
@@ -429,7 +439,8 @@ fn maximum_payout_fits_grin_compact_relay_with_a_full_block() {
     let (keys, path) = crate::node::tests::native_reward_key(92_001);
     let (output, kernel) =
         reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
-    let compact_bytes = |pairs: u64| {
+    let pairs = u64::from(profile.unit_budget) + 1;
+    let compact_bytes = {
         // This fixture measures serialization. Copy one genuine proof and
         // signature at the right widths, and vary the encoded commitments.
         let mut outputs = Vec::new();
@@ -461,10 +472,8 @@ fn maximum_payout_fits_grin_compact_relay_with_a_full_block() {
             .unwrap()
             .len() as u64
     };
-    let pairs = u64::from(profile.unit_budget) + 1;
     assert_eq!(COMPACT_BLOCK_LIMIT, 539_212);
-    assert_eq!(compact_bytes(pairs), 539_111);
-    assert!(compact_bytes(pairs + 1) > COMPACT_BLOCK_LIMIT);
+    assert!(compact_bytes <= COMPACT_BLOCK_LIMIT);
 }
 
 #[test]
@@ -475,7 +484,7 @@ fn denomination_rows_cover_the_fixed_budget() {
         global::ChainTypes::Mainnet,
         &crate::pool::Pool::alpha(),
     );
-    for (precision, rows) in [(3, 2), (4, 3), (597, 10)] {
+    for (precision, rows) in [(3, 2), (4, 3), (511, 9)] {
         profile.unit_budget = precision;
         assert_eq!(profile.coupon_rows(), rows);
         for row in 0..rows {

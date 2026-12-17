@@ -202,6 +202,30 @@ fn borrowed_coupon_pages_preserve_leaf_ids_and_encoding_checks() {
 }
 
 #[test]
+fn native_coupon_page_fits_two_lmdb_overflow_pages() {
+    use crate::native::native_bytes;
+    use grin_core::libtx::{reward, ProofBuilder};
+
+    let (keys, path) = crate::node::tests::native_reward_key(92_001);
+    let (output, kernel) =
+        reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
+    let coupon = Coupon {
+        reward: Reward {
+            output: Blob(native_bytes(&output).unwrap()),
+            kernel: Blob(native_bytes(&kernel).unwrap()),
+        },
+        owner_auth: [0; 64],
+    };
+    let page = CouponPage {
+        coupons: List(vec![coupon; MAX_COUPON_ROWS]),
+    };
+    // The stored object is 8,017 bytes including its 32-byte header.
+    let stored_bytes = encode(&page).unwrap().len() + 32;
+    let lmdb_overflow_header_bytes = 16;
+    assert!(stored_bytes + lmdb_overflow_header_bytes <= 2 * 4096);
+}
+
+#[test]
 fn inventory_pages_are_bounded_and_slots_preserve_fallback_order() {
     let inventory = Inventory {
         owner: [2; 33],
@@ -222,10 +246,10 @@ fn inventory_pages_are_bounded_and_slots_preserve_fallback_order() {
         })
     );
     assert_eq!(
-        inventory.row_slots(9).nth(1),
+        inventory.row_slots(8).nth(1),
         Some(CouponSlot {
             page: [1; 32],
-            index: 9
+            index: 8
         })
     );
     assert!(decode::<Inventory>(&bytes[..bytes.len() - 32]).is_err());

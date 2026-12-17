@@ -149,7 +149,7 @@ impl Field for Parent {
     }
 }
 pub const COUPON_LEAVES_PER_ROW: usize = 12;
-pub const MAX_COUPON_ROWS: usize = 10;
+pub const MAX_COUPON_ROWS: usize = 9;
 const MAX_REWARD_OUTPUT: usize = 2_048;
 const MAX_REWARD_KERNEL: usize = 256;
 record!(Reward { output:Blob<MAX_REWARD_OUTPUT>, kernel:Blob<MAX_REWARD_KERNEL> });
