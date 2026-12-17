@@ -1301,17 +1301,21 @@ fn run_node(
             let prepare = if revision == attempted_revision && Instant::now() < next_preparation {
                 false
             } else if recovering {
-                // The wallet can finish while we are still verifying a pool
-                // parent. Once its registration is saved, wait for that parent.
-                let guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
-                let anchor = revision.as_ref().map(|revision| &revision.anchor);
-                guard
-                    .store
-                    .wallet_catalogue()?
-                    .as_deref()
-                    .map(decode::<WalletCatalogue>)
-                    .transpose()?
-                    .is_none_or(|registration| Some(&registration.birth) != anchor)
+                if payment_service.catalogue_recovery_pending() {
+                    false
+                } else {
+                    // The wallet can finish while we are still verifying a pool
+                    // parent. Once its registration is saved, wait for that parent.
+                    let guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+                    let anchor = revision.as_ref().map(|revision| &revision.anchor);
+                    guard
+                        .store
+                        .wallet_catalogue()?
+                        .as_deref()
+                        .map(decode::<WalletCatalogue>)
+                        .transpose()?
+                        .is_none_or(|registration| Some(&registration.birth) != anchor)
+                }
             } else {
                 heads_changed || transactions_changed || current.is_none()
             };

@@ -434,6 +434,7 @@ fn first_available_invalid_leaf_forfeits_despite_a_usable_later_leaf() {
         previous: node.store.wallet_catalogue().unwrap(),
         bytes: encode(&record).unwrap(),
         objects: vec![page, inventory],
+        derivation_floor: None,
         reserved_rewards: None,
     };
     node.store
