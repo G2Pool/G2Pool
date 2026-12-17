@@ -461,7 +461,7 @@ fn prepared_template_does_not_publish_after_native_head_changes() {
         .unwrap()
         .resume(&mut node)
         .unwrap()
-        .run(&wallet, &payments, |_, _| Ok(Transaction::empty()))
+        .run(&wallet, &payments, |_, _, _| Ok(Transaction::empty()))
         .unwrap();
     let saved = node.store.wallet_catalogue().unwrap().unwrap();
     let head = node.chain.head_header().unwrap();

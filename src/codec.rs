@@ -1,4 +1,5 @@
 use crate::{Error, Result};
+use grin_core::core::{KernelFeatures, Transaction};
 pub type Id = [u8; 32];
 pub type Point = [u8; 33];
 pub type Sig = [u8; 64];
@@ -149,7 +150,7 @@ impl Field for Parent {
     }
 }
 pub const COUPON_LEAVES_PER_ROW: usize = 12;
-pub const MAX_COUPON_ROWS: usize = 10;
+pub const MAX_COUPON_ROWS: usize = 9;
 const MAX_REWARD_OUTPUT: usize = 2_048;
 const MAX_REWARD_KERNEL: usize = 256;
 record!(Reward { output:Blob<MAX_REWARD_OUTPUT>, kernel:Blob<MAX_REWARD_KERNEL> });
@@ -280,17 +281,20 @@ pub const MAX_NATIVE_KERNEL_BYTES: usize = {
 const MIN_HIDDEN_KERNEL_BYTES: usize = MAX_NATIVE_KERNEL_BYTES - size_of::<u64>();
 pub const MAX_HIDDEN_KERNELS_BYTES: usize =
     size_of::<u16>() + MAX_APPENDED_KERNELS * MAX_NATIVE_KERNEL_BYTES;
-const MAX_REWARD_APPEND_BYTES: usize = {
+const REWARD_APPEND_FIXED_BYTES: usize = size_of::<Id>() + 3 * size_of::<u16>() + size_of::<u32>();
+pub(crate) const BINDING_KERNEL_COUNT: u64 = 1;
+// This envelope covers every stock-weight-valid Grin block with at least
+// one ordinary output per ordinary kernel. Matched pairs maximize bytes
+// per weight after reserving space for the finder and binding kernels.
+pub(crate) const MAX_REWARD_APPEND_BYTES: usize = {
     use grin_core::consensus::{KERNEL_WEIGHT, MAX_BLOCK_WEIGHT, OUTPUT_WEIGHT};
-    let bytes_per_weight = MAX_NATIVE_KERNEL_BYTES.div_ceil(KERNEL_WEIGHT as usize);
-    assert!(size_of::<[Id; 2]>() <= bytes_per_weight * OUTPUT_WEIGHT as usize);
-    size_of::<Id>()
+
+    let min_reward_weight = OUTPUT_WEIGHT + (1 + BINDING_KERNEL_COUNT) * KERNEL_WEIGHT;
+    let pair_weight = OUTPUT_WEIGHT + KERNEL_WEIGHT;
+    let max_matched_pairs = ((MAX_BLOCK_WEIGHT - min_reward_weight) / pair_weight) as usize;
+    REWARD_APPEND_FIXED_BYTES
         + size_of::<u16>()
-        + MAX_REWARD_SLOTS * size_of::<u16>()
-        + size_of::<u16>()
-        + size_of::<u32>()
-        + size_of::<u16>()
-        + bytes_per_weight * MAX_BLOCK_WEIGHT as usize
+        + max_matched_pairs * (size_of::<[Id; 2]>() + MAX_NATIVE_KERNEL_BYTES)
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,6 +309,39 @@ pub struct RewardAppend {
 }
 
 impl RewardAppend {
+    pub(crate) fn encoded_bytes(
+        rewards: usize,
+        hidden_outputs: usize,
+        hidden_kernels_payload_bytes: usize,
+    ) -> Option<usize> {
+        REWARD_APPEND_FIXED_BYTES
+            .checked_add(rewards.checked_mul(size_of::<u16>())?)?
+            .checked_add(hidden_outputs.checked_mul(size_of::<[Id; 2]>())?)?
+            .checked_add(hidden_kernels_payload_bytes)
+    }
+
+    fn native_kernel_bytes(features: KernelFeatures) -> usize {
+        // NATIVE_CODEC uses Grin's variable-width kernel features (protocol v2+).
+        match features {
+            KernelFeatures::Plain { .. } => MIN_HIDDEN_KERNEL_BYTES,
+            KernelFeatures::NoRecentDuplicate { .. } => MIN_HIDDEN_KERNEL_BYTES + size_of::<u16>(),
+            KernelFeatures::HeightLocked { .. } => MAX_NATIVE_KERNEL_BYTES,
+            KernelFeatures::Coinbase => MIN_HIDDEN_KERNEL_BYTES - size_of::<u64>(),
+        }
+    }
+
+    pub(crate) fn fits_transaction(rewards: usize, transaction: &Transaction) -> bool {
+        let payload_bytes = transaction
+            .kernels()
+            .iter()
+            .try_fold(0usize, |sum, kernel| {
+                sum.checked_add(Self::native_kernel_bytes(kernel.features))
+            });
+        payload_bytes
+            .and_then(|bytes| Self::encoded_bytes(rewards, transaction.outputs().len(), bytes))
+            .is_some_and(|bytes| bytes <= MAX_REWARD_APPEND_BYTES)
+    }
+
     pub(crate) fn kernel_count(bytes: &[u8]) -> Result<usize> {
         let mut reader = Reader { bytes, offset: 0 };
         let count = usize::from(u16::read(&mut reader)?);
@@ -325,9 +362,15 @@ impl RewardAppend {
     ) -> Result<()> {
         use grin_core::{consensus::MAX_BLOCK_WEIGHT, core::TransactionBody};
 
+        let hidden_kernel_count = Self::kernel_count(hidden_kernels)?;
+        let payload_bytes = hidden_kernels.len() - size_of::<u16>();
+        if Self::encoded_bytes(rewards, hidden_outputs, payload_bytes)
+            .is_none_or(|bytes| bytes > MAX_REWARD_APPEND_BYTES)
+        {
+            return Err(Error::Invalid("reward append size"));
+        }
         let outputs = (rewards + hidden_outputs) as u64;
-        // Each reward has a kernel and every share also has the binding kernel.
-        let kernels = (rewards + Self::kernel_count(hidden_kernels)? + 1) as u64;
+        let kernels = (rewards + hidden_kernel_count) as u64 + BINDING_KERNEL_COUNT;
         if TransactionBody::weight_by_iok(0, outputs, kernels) > MAX_BLOCK_WEIGHT {
             return Err(Error::Invalid("reward append weight"));
         }

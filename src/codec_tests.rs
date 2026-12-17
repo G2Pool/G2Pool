@@ -71,8 +71,6 @@ fn reward_append_codec_enforces_each_field_ceiling_and_content_id() {
     };
     let mut bytes = encode(&proof).unwrap();
     assert_eq!(bytes.len(), 108);
-    assert_eq!(RewardAppend::MAX, 1_522_090);
-    assert_eq!(MAX_HIDDEN_KERNELS_BYTES, 1_519_964);
     assert_eq!(decode::<RewardAppend>(&bytes).unwrap(), proof);
     let kind = Kind::from_byte(12).unwrap();
     assert_eq!(kind, Kind::RewardAppend);
@@ -100,11 +98,10 @@ fn reward_append_codec_enforces_each_field_ceiling_and_content_id() {
         .resize(MAX_HIDDEN_KERNELS_BYTES + 1, 0);
     assert!(encode(&oversized).is_err());
     let mut oversized = proof;
-    oversized.hidden_kernels.0 = ((MAX_APPENDED_KERNELS - 2) as u16).to_be_bytes().to_vec();
     oversized
-        .hidden_kernels
+        .hidden_outputs
         .0
-        .resize(2 + (MAX_APPENDED_KERNELS - 2) * MAX_NATIVE_KERNEL_BYTES, 0);
+        .resize(MAX_APPENDED_OUTPUTS, [[0; 32]; 2]);
     // Both lists and the whole encoding fit their ceilings, but the body
     // cannot fit Grin's combined output and kernel weight limit.
     assert!(matches!(
@@ -121,6 +118,87 @@ fn reward_append_codec_enforces_each_field_ceiling_and_content_id() {
         decode::<RewardAppend>(&raw),
         Err(Error::Invalid("reward append weight"))
     ));
+}
+
+#[test]
+fn reward_append_accepts_the_byte_ceiling_and_rejects_weight_valid_oversize() {
+    use grin_core::{
+        consensus::MAX_BLOCK_WEIGHT,
+        core::{FeeFields, TransactionBody, TxKernel},
+    };
+
+    let kernel = crate::native::native_bytes(&TxKernel::with_features(
+        KernelFeatures::HeightLocked {
+            fee: FeeFields::new(0, 1).unwrap(),
+            lock_height: 1,
+        },
+    ))
+    .unwrap();
+    let pairs = 1_665u16;
+    let mut proof = RewardAppend {
+        bitmap_root: [0; 32],
+        output_slots: List(vec![0]),
+        hidden_outputs: List(vec![[[0; 32]; 2]; usize::from(pairs)]),
+        hidden_kernels: Blob([pairs.to_be_bytes().to_vec(), kernel.repeat(pairs.into())].concat()),
+    };
+    assert_eq!(MAX_REWARD_APPEND_BYTES, 296_414);
+    let bytes = encode(&proof).unwrap();
+    assert_eq!(bytes.len(), MAX_REWARD_APPEND_BYTES);
+    assert_eq!(decode::<RewardAppend>(&bytes).unwrap(), proof);
+
+    let kernels = pairs + 1;
+    proof.hidden_kernels.0[..size_of::<u16>()].copy_from_slice(&kernels.to_be_bytes());
+    proof.hidden_kernels.0.extend_from_slice(&kernel);
+    assert!(
+        TransactionBody::weight_by_iok(
+            0,
+            u64::from(pairs) + 1,
+            u64::from(kernels) + 1 + BINDING_KERNEL_COUNT,
+        ) <= MAX_BLOCK_WEIGHT
+    );
+    assert!(matches!(
+        encode(&proof),
+        Err(Error::Invalid("reward append size"))
+    ));
+}
+
+#[test]
+fn reward_append_size_matches_mixed_native_kernel_encodings() {
+    use grin_core::core::{FeeFields, NRDRelativeHeight, TxKernel};
+
+    let fee = FeeFields::new(0, 1).unwrap();
+    let features = [
+        KernelFeatures::Plain { fee },
+        KernelFeatures::NoRecentDuplicate {
+            fee,
+            relative_height: NRDRelativeHeight::new(1).unwrap(),
+        },
+        KernelFeatures::HeightLocked {
+            fee,
+            lock_height: 1,
+        },
+    ];
+    let mut kernels = (features.len() as u16).to_be_bytes().to_vec();
+    let mut payload_bytes = 0;
+    for feature in features.into_iter().chain([KernelFeatures::Coinbase]) {
+        let bytes = crate::native::native_bytes(&TxKernel::with_features(feature)).unwrap();
+        let size = RewardAppend::native_kernel_bytes(feature);
+        assert_eq!(bytes.len(), size);
+        if feature != KernelFeatures::Coinbase {
+            payload_bytes += size;
+            kernels.extend(bytes);
+        }
+    }
+    let proof = RewardAppend {
+        bitmap_root: [0; 32],
+        output_slots: List(vec![0, 2]),
+        hidden_outputs: List(vec![[[0; 32]; 2]; 3]),
+        hidden_kernels: Blob(kernels),
+    };
+    assert_eq!(
+        RewardAppend::encoded_bytes(2, 3, payload_bytes),
+        Some(encode(&proof).unwrap().len())
+    );
 }
 
 #[test]
@@ -202,6 +280,30 @@ fn borrowed_coupon_pages_preserve_leaf_ids_and_encoding_checks() {
 }
 
 #[test]
+fn native_coupon_page_fits_two_lmdb_overflow_pages() {
+    use crate::native::native_bytes;
+    use grin_core::libtx::{reward, ProofBuilder};
+
+    let (keys, path) = crate::node::tests::native_reward_key(92_001);
+    let (output, kernel) =
+        reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
+    let coupon = Coupon {
+        reward: Reward {
+            output: Blob(native_bytes(&output).unwrap()),
+            kernel: Blob(native_bytes(&kernel).unwrap()),
+        },
+        owner_auth: [0; 64],
+    };
+    let page = CouponPage {
+        coupons: List(vec![coupon; MAX_COUPON_ROWS]),
+    };
+    // The stored object is 8,017 bytes including its 32-byte header.
+    let stored_bytes = encode(&page).unwrap().len() + 32;
+    let lmdb_overflow_header_bytes = 16;
+    assert!(stored_bytes + lmdb_overflow_header_bytes <= 2 * 4096);
+}
+
+#[test]
 fn inventory_pages_are_bounded_and_slots_preserve_fallback_order() {
     let inventory = Inventory {
         owner: [2; 33],
@@ -222,10 +324,10 @@ fn inventory_pages_are_bounded_and_slots_preserve_fallback_order() {
         })
     );
     assert_eq!(
-        inventory.row_slots(9).nth(1),
+        inventory.row_slots(8).nth(1),
         Some(CouponSlot {
             page: [1; 32],
-            index: 9
+            index: 8
         })
     );
     assert!(decode::<Inventory>(&bytes[..bytes.len() - 32]).is_err());

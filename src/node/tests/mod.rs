@@ -126,7 +126,7 @@ pub(crate) fn prepare_template(
     crate::mining::WalletPreparation::new(node, wallet.account())?
         .run(wallet, payments)?
         .resume(node)?
-        .run(wallet, payments, |_, _| Ok(transaction))?
+        .run(wallet, payments, |_, _, _| Ok(transaction))?
         .finish(node)
 }
 
