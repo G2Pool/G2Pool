@@ -1,6 +1,75 @@
 use super::*;
 
 #[test]
+fn pool_id_commits_to_consensus_inputs() {
+    use crate::pool::{BootstrapPeers, Pool};
+    use global::ChainTypes;
+
+    let mut pool: Pool = serde_json::from_value(serde_json::json!({
+        "name": "synthetic",
+        "key": "01".repeat(32),
+    }))
+    .unwrap();
+    let profile_for = |pool: &Pool| Profile::new([2; 32], ChainTypes::Mainnet, pool);
+    let profile = profile_for(&pool);
+    let pool_id = profile.pool_id;
+    let pool_key = pool.key();
+    let derive = |profile: &Profile| profile.derive_pool_id(pool_key, CONSENSUS_VERSION);
+
+    assert_eq!(profile_for(&pool).pool_id, pool_id);
+    assert_eq!(derive(&profile), pool_id);
+    assert_eq!(
+        crate::objects::hex(&pool_id),
+        "080f3fd256ddd3006291e718ae5bc3c631d4ca34ebae198e29ba52781aa89264"
+    );
+    assert_ne!(
+        profile.derive_pool_id(pool_key, CONSENSUS_VERSION + 1),
+        pool_id
+    );
+    assert_ne!(profile.derive_pool_id([2; 32], CONSENSUS_VERSION), pool_id);
+
+    type ProfileChange = (&'static str, fn(&mut Profile));
+    let changes: &[ProfileChange] = &[
+        ("genesis", |p| p.genesis = [3; 32]),
+        ("network", |p| p.network = ChainTypes::Testnet),
+        ("subsidy", |p| p.subsidy += 1),
+        ("finder_floor", |p| p.finder_floor += 1),
+        ("unit_budget", |p| p.unit_budget -= 1),
+        ("share_divisor", |p| p.share_divisor += 1),
+        ("share_target_seconds", |p| p.share_target_seconds += 1),
+        ("retarget_receipts", |p| p.retarget_receipts += 1),
+        ("payout_receipts", |p| p.payout_receipts -= 1),
+        ("lifetime", |p| p.lifetime -= 1),
+        ("uncle_depth", |p| p.uncle_depth -= 1),
+        ("max_uncles", |p| p.max_uncles -= 1),
+        ("future_seconds", |p| p.future_seconds += 1),
+        ("edge_bits", |p| p.edge_bits += 1),
+        ("proof_size", |p| p.proof_size += 1),
+    ];
+    for (field, change) in changes {
+        let mut changed = profile.clone();
+        change(&mut changed);
+        assert_ne!(derive(&changed), pool_id, "{field}");
+    }
+
+    pool.name = "renamed".into();
+    assert_eq!(profile_for(&pool).pool_id, pool_id);
+    pool.bootstrap_peers = Some(BootstrapPeers {
+        mainnet: vec!["9.9.9.9:3417".parse().unwrap()],
+        testnet: vec![],
+    });
+    assert_eq!(profile_for(&pool).pool_id, pool_id);
+    assert_eq!(
+        derive(&Profile {
+            fixture_score_receipts: Some(5),
+            fixture_maturity: Some(12),
+            ..profile
+        }),
+        pool_id
+    );
+}
+
+#[test]
 fn live_payout_history_fits_a_fresh_native_snapshot_at_every_archive_phase() {
     for network in [
         global::ChainTypes::Mainnet,

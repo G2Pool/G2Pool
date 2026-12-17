@@ -191,7 +191,7 @@ By default, every node joins G2Pool's built-in Alpha pool. To run a private pool
 }
 ```
 
-Copy that file to every host in your custom pool and start each node with `--pool-file /path/to/pool.json` (or place it at `<data-dir>/pool.json`). Nodes sharing the same pool key and Grin network form one sharechain; add `--pool-seed <host:port>` if you did not list bootstrap peers in the file.
+Copy that file to every host in your custom pool and start each node with `--pool-file /path/to/pool.json` (or place it at `<data-dir>/pool.json`). Nodes must use the same pool key, Grin network, and compatible G2Pool consensus version and parameters to form one sharechain; pool names and bootstrap peer lists do not affect sharechain identity. Add `--pool-seed <host:port>` if you did not list bootstrap peers in the file.
 
 ## 6. Headless status and troubleshooting
 

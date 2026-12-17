@@ -1,6 +1,9 @@
 use super::*;
 
 pub const NATIVE_CODEC: u32 = 1000;
+// Bump when consensus rules outside Profile's fields change, such as the scoring horizon,
+// catalogue dimensions, append ceiling, binding proof limits, or kernel floor.
+pub const CONSENSUS_VERSION: u32 = 1;
 pub(crate) const IDLE_RETARGET_BLOCKS: u64 = 6;
 pub(super) const MAX_PAYOUT_RECEIPTS: usize = 2048;
 
@@ -16,6 +19,15 @@ const PUBLIC_PAYOUT_RESERVATION: u64 = (PUBLIC_UNIT_BUDGET as u64 + 1) * PAYOUT_
 #[cfg(test)]
 const COMPACT_BLOCK_LIMIT: u64 =
     4 * (consensus::MAX_BLOCK_WEIGHT / consensus::OUTPUT_WEIGHT * 708 / 10);
+
+fn network_tag(network: global::ChainTypes) -> u8 {
+    match network {
+        global::ChainTypes::Mainnet => 0,
+        global::ChainTypes::Testnet => 1,
+        global::ChainTypes::UserTesting => 2,
+        global::ChainTypes::AutomatedTesting => 3,
+    }
+}
 
 fn payout_reservation(network: global::ChainTypes) -> u64 {
     match network {
@@ -78,8 +90,8 @@ impl Profile {
                 (3, 3, 3, 15, global::USER_TESTING_PROOF_SIZE as u16)
             }
         };
-        Self {
-            pool_id: pool.id(genesis),
+        let mut profile = Self {
+            pool_id: [0; 32],
             network: kind,
             genesis,
             subsidy: 60_000_000_000,
@@ -100,8 +112,38 @@ impl Profile {
             future_seconds: 300,
             edge_bits,
             proof_size,
-        }
+        };
+        profile.pool_id = profile.derive_pool_id(pool.key(), CONSENSUS_VERSION);
+        profile
     }
+
+    fn derive_pool_id(&self, pool_key: [u8; 32], version: u32) -> Id {
+        let retarget_receipts =
+            u32::try_from(self.retarget_receipts).expect("retarget_receipts fits u32");
+        let payout_receipts = u32::try_from(self.payout_receipts).expect("payout_receipts fits u32");
+        let input = [
+            version.to_be_bytes().as_slice(),
+            &pool_key,
+            &self.genesis,
+            &[network_tag(self.network)],
+            &self.subsidy.to_be_bytes(),
+            &self.finder_floor.to_be_bytes(),
+            &self.unit_budget.to_be_bytes(),
+            &self.share_divisor.to_be_bytes(),
+            &self.share_target_seconds.to_be_bytes(),
+            &retarget_receipts.to_be_bytes(),
+            &payout_receipts.to_be_bytes(),
+            &self.lifetime.to_be_bytes(),
+            &[self.uncle_depth],
+            &[self.max_uncles],
+            &self.future_seconds.to_be_bytes(),
+            &[self.edge_bits],
+            &self.proof_size.to_be_bytes(),
+        ]
+        .concat();
+        crate::codec::hash("POOL_ID", &input)
+    }
+
     pub fn receipt_window(&self) -> usize {
         self.payout_receipts
     }

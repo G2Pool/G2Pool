@@ -305,6 +305,9 @@ impl Store {
 
 #[test]
 fn different_pool_or_regenerated_alpha_cannot_rebind_existing_state() {
+    use crate::{native::Profile, pool::Pool};
+    use grin_core::global::ChainTypes;
+
     let dir = tempfile::tempdir().unwrap();
     let custom = serde_json::json!({"name":"private", "key":"42".repeat(32), "bootstrap_peers":{"mainnet":[],"testnet":[]}});
     crate::secure_file::publish_atomic(
@@ -313,15 +316,17 @@ fn different_pool_or_regenerated_alpha_cannot_rebind_existing_state() {
         false,
     )
     .unwrap();
-    let custom = crate::pool::Pool::load(dir.path(), None).unwrap();
+    let custom = Pool::load(dir.path(), None).unwrap();
     let path = dir.path().join("pool");
-    let store = Store::open(&path, custom.id([1; 32]), StorageLimits::default()).unwrap();
+    let pool_id = |genesis, pool: &Pool| Profile::new(genesis, ChainTypes::Mainnet, pool).pool_id;
+    let custom_id = pool_id([1; 32], &custom);
+    let store = Store::open(&path, custom_id, StorageLimits::default()).unwrap();
     drop(store);
     std::fs::remove_file(dir.path().join("pool.json")).unwrap();
-    let alpha = crate::pool::Pool::load(dir.path(), None).unwrap();
-    assert!(Store::open(&path, alpha.id([1; 32]), StorageLimits::default()).is_err());
-    assert!(Store::open(&path, custom.id([2; 32]), StorageLimits::default()).is_err());
-    assert!(Store::open(&path, custom.id([1; 32]), StorageLimits::default()).is_ok());
+    let alpha = Pool::load(dir.path(), None).unwrap();
+    assert!(Store::open(&path, pool_id([1; 32], &alpha), StorageLimits::default()).is_err());
+    assert!(Store::open(&path, pool_id([2; 32], &custom), StorageLimits::default()).is_err());
+    assert!(Store::open(&path, custom_id, StorageLimits::default()).is_ok());
 }
 
 fn inventory_with_page() -> (Object, Object) {
