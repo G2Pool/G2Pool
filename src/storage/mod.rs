@@ -59,7 +59,10 @@ pub struct Object {
 impl Object {
     pub fn content<T: StoredObject>(value: &T) -> Result<Self> {
         let bytes = encode(value)?;
-        Self::new(Key::new(T::KIND, hash(T::DOMAIN, &bytes)), bytes)
+        Ok(Self {
+            key: Key::new(T::KIND, hash(T::DOMAIN, &bytes)),
+            bytes: bytes.into(),
+        })
     }
     pub fn new(key: Key, bytes: impl Into<Arc<[u8]>>) -> Result<Self> {
         let bytes = bytes.into();
@@ -697,7 +700,7 @@ impl Store {
                         metadata: &metadata,
                     }],
                     release_heads: &covered,
-                    expect_revision: Some(runtime_revision(expected)),
+                    expect_revision: (!choose).then(|| runtime_revision(expected)),
                     selection: choose
                         .then(|| (runtime_revision(expected), runtime_revision(&next))),
                     ..Default::default()
