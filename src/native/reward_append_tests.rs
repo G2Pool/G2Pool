@@ -1,7 +1,9 @@
 use super::super::{
-    add_pool_rewards, binding_kernel,
+    add_pool_rewards,
     candidate_tests::{nrd_features, NrdEnabled},
+    cumulative_offset,
     replay_tests::anchor,
+    Binding,
 };
 use super::*;
 use crate::node::{
@@ -15,7 +17,6 @@ use grin_core::{
     libtx::{build, reward, tx_fee, ProofBuilder},
     pow,
 };
-use grin_keychain::BlindingFactor;
 use grin_util::secp::key::ONE_KEY;
 
 #[test]
@@ -34,18 +35,12 @@ fn empty_transaction_proof_authenticates_every_reward_leaf() {
     let coupon = (coupon.output, coupon.kernel);
     let tx = Transaction::empty();
     let mut block = Block::new(&parent, &[], target.difficulty, finder).unwrap();
-    block.header.total_kernel_offset = BlindingFactor::from_secret_key(ONE_KEY);
-    let binding = binding_kernel(
-        &block.header.total_kernel_offset,
-        &parent.total_kernel_offset,
-        &tx.offset,
-    )
-    .unwrap();
+    let binding = binding_pair(101, &[finder.1, coupon.1]);
     block.body = add_pool_rewards(tx.body, binding, finder, vec![coupon]).unwrap();
     let bitmap_root = view.finish_template(&mut block).unwrap();
     let peaks = view.parent_peaks(&parent).unwrap();
     let outputs = [finder.0, coupon.0];
-    let kernels = [binding, finder.1, coupon.1];
+    let kernels = [binding[0], binding[1], finder.1, coupon.1];
     let proof =
         RewardAppend::from_block(&parent, &block, &[finder, coupon], &binding, bitmap_root)
             .unwrap();
@@ -95,6 +90,18 @@ fn empty_transaction_proof_authenticates_every_reward_leaf() {
     let mut changed = kernels;
     changed[0] = changed[1];
     rejects(&proof, &outputs, &changed);
+    rejects(&proof, &outputs, &[binding[0], finder.1, coupon.1]);
+    let misplaced = (0u32..)
+        .map(|nonce| Binding::new(&101u32.to_be_bytes(), &[0; 64]).unwrap().positive(nonce).unwrap())
+        .find(|kernel| kernel.hash() > binding[1].hash())
+        .unwrap();
+    let mut header = block.header.clone();
+    let misplaced_kernels = [misplaced, binding[1], finder.1, coupon.1];
+    proof.apply_roots_for_test(&parent, &peaks, &mut header, &outputs, &misplaced_kernels);
+    assert!(matches!(
+        proof.verify(&parent, &peaks, &header, &outputs, &misplaced_kernels),
+        Err(Error::CandidateRejected("reward append roots"))
+    ));
 
     let mut changed = proof.clone();
     changed.output_slots.0.swap(0, 1);
@@ -151,7 +158,7 @@ fn append_extracts_nrd_lookbacks_and_rejects_duplicate_excesses_at_relative_heig
     let _nrd = NrdEnabled::new();
     let (node, _, _, _dir) = setup();
     let parent = node.chain.head_header().unwrap();
-    let (block, empty, reward, binding) = native_child(&node, &parent, 104, None);
+    let (block, empty, reward, _) = native_child(&node, &parent, 104, None);
     let peaks = node.view().unwrap().parent_peaks(&parent).unwrap();
     let once = crate::wallet::kernel(ONE_KEY, nrd_features(1)).unwrap();
     let twice = crate::wallet::kernel(ONE_KEY, nrd_features(2)).unwrap();
@@ -185,7 +192,8 @@ fn append_extracts_nrd_lookbacks_and_rejects_duplicate_excesses_at_relative_heig
         header.kernel_mmr_size =
             insertion_to_pmmr_index(n_leaves(header.kernel_mmr_size) + hidden.len() as u64);
         let outputs = [reward.0];
-        let kernels = [reward.1, binding];
+        let binding = binding_pair(104, &[hidden.as_slice(), &[reward.1]].concat());
+        let kernels = [binding[0], binding[1], reward.1];
         proof.apply_roots_for_test(&parent, &peaks, &mut header, &outputs, &kernels);
         proof.verify(&parent, &peaks, &header, &outputs, &kernels)
     };
@@ -210,7 +218,7 @@ fn native_child(
     parent: &BlockHeader,
     child_key: u32,
     spend_key: Option<u32>,
-) -> (Block, RewardAppend, (Output, TxKernel), TxKernel) {
+) -> (Block, RewardAppend, (Output, TxKernel), [TxKernel; 2]) {
     let (keys, reward_key) = native_reward_key(child_key);
     let builder = ProofBuilder::new(&keys);
     let tx = match spend_key {
@@ -237,14 +245,13 @@ fn native_child(
     let view = node.view().unwrap();
     let target = view.target(&anchor(parent)).unwrap();
     let mut block = Block::new(parent, &[], target.difficulty, reward).unwrap();
-    let digest = hash("REWARD_APPEND_TEST_OFFSET", &child_key.to_be_bytes());
-    block.header.total_kernel_offset = BlindingFactor::from_slice(&scalar(digest).unwrap());
-    let binding = binding_kernel(
-        &block.header.total_kernel_offset,
+    block.header.total_kernel_offset = cumulative_offset(
         &parent.total_kernel_offset,
-        &tx.offset,
+        tx.offset.as_ref().try_into().unwrap(),
     )
+    .unwrap()
     .unwrap();
+    let binding = binding_pair(child_key, &[tx.kernels(), &[reward.1]].concat());
     let tx_kernels = tx.kernels().to_vec();
     block.body = add_pool_rewards(tx.body, binding, reward, Vec::new()).unwrap();
     block.header.timestamp = parent.timestamp + chrono::Duration::seconds(60);
@@ -289,7 +296,13 @@ fn historical_parent_peaks_verify_spends_across_the_native_window_and_reorg() {
     for (parent, child, proof, (output, kernel), binding) in &history[4..] {
         let peaks = view.parent_peaks(parent).unwrap();
         proof
-            .verify(parent, &peaks, child, &[*output], &[*kernel, *binding])
+            .verify(
+                parent,
+                &peaks,
+                child,
+                &[*output],
+                &[binding[0], binding[1], *kernel],
+            )
             .unwrap();
         if !proof.hidden_outputs.0.is_empty() {
             assert!(child.version >= HeaderVersion(3));
@@ -298,7 +311,13 @@ fn historical_parent_peaks_verify_spends_across_the_native_window_and_reorg() {
             let mut changed = proof.clone();
             changed.bitmap_root[0] ^= 1;
             assert!(matches!(
-                changed.verify(parent, &peaks, child, &[*output], &[*kernel, *binding]),
+                changed.verify(
+                    parent,
+                    &peaks,
+                    child,
+                    &[*output],
+                    &[binding[0], binding[1], *kernel]
+                ),
                 Err(Error::CandidateRejected("reward append roots"))
             ));
         }
@@ -320,7 +339,13 @@ fn historical_parent_peaks_verify_spends_across_the_native_window_and_reorg() {
     let fork_peaks = view.parent_peaks(&fork.header).unwrap();
     let (parent, child, proof, (output, kernel), binding) = &history[24];
     assert!(matches!(
-        proof.verify(parent, &fork_peaks, child, &[*output], &[*kernel, *binding]),
+        proof.verify(
+            parent,
+            &fork_peaks,
+            child,
+            &[*output],
+            &[binding[0], binding[1], *kernel]
+        ),
         Err(Error::CandidateRejected("reward append roots"))
     ));
     let (parent, child, proof, (output, kernel), binding) = &history[23];
@@ -331,7 +356,54 @@ fn historical_parent_peaks_verify_spends_across_the_native_window_and_reorg() {
             &common_peaks,
             child,
             &[*output],
-            &[*kernel, *binding],
+            &[binding[0], binding[1], *kernel],
         )
         .unwrap();
+}
+
+fn binding_pair(tag: u32, others: &[TxKernel]) -> [TxKernel; 2] {
+    let binding = Binding::new(&tag.to_be_bytes(), &[0; 64]).unwrap();
+    crate::node::tests::grind_test_binding(&binding, others).1
+}
+
+#[test]
+fn first_appended_kernel_proof_matches_stock_pmmr() {
+    use grin_core::core::pmmr::{ReadablePMMR, VecBackend, PMMR};
+
+    let kernels: Vec<_> = (1..=35)
+        .map(|fee| {
+            TxKernel::with_features(KernelFeatures::Plain {
+                fee: FeeFields::new(0, fee).unwrap(),
+            })
+        })
+        .collect();
+    for parent_count in [0, 1, 2, 3, 7, 8, 15, 16] {
+        for append_count in [1, 3, 7, 16, 19] {
+            let mut backend = VecBackend::new();
+            let mut stock = PMMR::new(&mut backend);
+            for kernel in &kernels[..parent_count] {
+                stock.push(kernel).unwrap();
+            }
+            let peaks = ParentPeaks {
+                outputs: vec![],
+                rangeproofs: vec![],
+                kernels: stock.peaks(),
+                kernel_size: stock.unpruned_size(),
+            };
+            let mut appended = kernels[parent_count..parent_count + append_count].to_vec();
+            appended.sort_unstable();
+            let first = stock.unpruned_size();
+            let (root, size, path) = kernel_first_leaf_proof(&peaks, &appended).unwrap();
+            for kernel in &appended {
+                stock.push(kernel).unwrap();
+            }
+            let proof = stock.merkle_proof(first).unwrap();
+            assert_eq!(root, stock.root().unwrap());
+            assert_eq!(size, proof.mmr_size);
+            assert_eq!(
+                path,
+                proof.path.into_iter().map(hash_bytes).collect::<Vec<_>>()
+            );
+        }
+    }
 }
