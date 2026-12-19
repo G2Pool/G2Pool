@@ -62,16 +62,17 @@ impl Store {
                 registration.previous.as_deref(),
                 &registration.bytes,
             )?;
-            if let Some(rewards) = &registration.reserved_rewards {
-                if previous_floor.is_none_or(|previous| rewards.next_child > previous) {
-                    let previous = previous_floor.map(u32::to_be_bytes);
-                    database.auxiliary_compare_exchange(
-                        tx,
-                        WALLET_DERIVATION_FLOOR,
-                        previous.as_ref().map(<[u8; 4]>::as_slice),
-                        &rewards.next_child.to_be_bytes(),
-                    )?;
-                }
+            if let Some(floor) = registration
+                .derivation_floor
+                .filter(|&floor| previous_floor.is_none_or(|previous| floor > previous))
+            {
+                let previous = previous_floor.map(u32::to_be_bytes);
+                database.auxiliary_compare_exchange(
+                    tx,
+                    WALLET_DERIVATION_FLOOR,
+                    previous.as_ref().map(<[u8; 4]>::as_slice),
+                    &floor.to_be_bytes(),
+                )?;
             }
             Ok(())
         })?;

@@ -35,34 +35,27 @@ pub(crate) struct WalletPreparation {
     chain: std::sync::Arc<grin_chain::Chain>,
     profile: native::Profile,
     anchor: Anchor,
-    recovered_catalogue: Option<WalletCatalogue>,
-    watch_catalogue: Option<std::sync::Arc<std::sync::RwLock<crate::node::Published>>>,
+    history: crate::wallet::CatalogueHistory,
+    published: std::sync::Arc<std::sync::RwLock<crate::node::Published>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 /// Proofs and signed objects, with no database snapshot retained.
 pub(crate) struct WalletReady {
     registration: crate::wallet::CataloguePlan,
-    fresh_catalogue: bool,
+    freshness: crate::wallet::CatalogueFreshness,
 }
 impl WalletPreparation {
     pub(crate) fn new(node: &mut Node, account: Point) -> Result<Self> {
         node.ensure_view()?;
         let anchor = node.revision()?.anchor;
-        let new_registration = node.store.wallet_catalogue()?.is_none();
-        let recovered_catalogue = if new_registration {
-            node.verified_facts(&anchor)
-                .and_then(|facts| facts.reusable_catalogue(account, &node.profile, anchor.height))
-        } else {
-            None
-        };
+        let history = node.wallet_catalogue_history(account, &anchor);
         Ok(Self {
             source: node.store.read_source()?,
             chain: node.chain.clone(),
             profile: node.profile.clone(),
             anchor,
-            watch_catalogue: (new_registration && recovered_catalogue.is_none())
-                .then(|| node.published.clone()),
-            recovered_catalogue,
+            published: node.published.clone(),
+            history,
             cancel: node.cancel.clone(),
         })
     }
@@ -76,7 +69,8 @@ impl WalletPreparation {
         if view.head != self.anchor {
             return Err(Error::View);
         }
-        let draft = wallet.plan_catalogue(&store, &view, self.recovered_catalogue)?;
+        let draft = wallet.plan_catalogue(&store, &view, &self.history)?;
+        let freshness = draft.freshness();
         view.check()?;
         drop(store);
         drop(self.source);
@@ -85,17 +79,21 @@ impl WalletPreparation {
             if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
-            if let Some(published) = &self.watch_catalogue {
-                let snapshot = published
+            {
+                let snapshot = self
+                    .published
                     .read()
                     .map_err(|_| Error::Invalid("publication snapshot poisoned"))?;
-                if snapshot.reusable_wallet_account == Some(wallet.account())
-                    && snapshot
-                        .revision
-                        .as_ref()
-                        .is_some_and(|r| r.anchor == self.anchor)
+                if snapshot
+                    .revision
+                    .as_ref()
+                    .is_some_and(|r| r.anchor == self.anchor)
+                    && snapshot.wallet_catalogue_history.as_ref().is_some_and(
+                        |(account, history)| {
+                            *account == wallet.account() && freshness.invalidated_by(history)
+                        },
+                    )
                 {
-                    // Let the next draft use the recovered catalogue.
                     return Err(Error::View);
                 }
             }
@@ -103,7 +101,7 @@ impl WalletPreparation {
         })?;
         Ok(WalletReady {
             registration,
-            fresh_catalogue: self.watch_catalogue.is_some(),
+            freshness,
         })
     }
 }
@@ -119,12 +117,9 @@ impl WalletReady {
             || registration.birth != view.head
             || registration.pool_id != view.profile.pool_id
             || node.store.wallet_catalogue()? != self.registration.previous
-            || (self.fresh_catalogue
-                && node.verified_facts(&view.head).is_some_and(|facts| {
-                    facts
-                        .reusable_catalogue(registration.owner, &view.profile, view.head.height)
-                        .is_some()
-                }))
+            || self
+                .freshness
+                .invalidated_by(&node.wallet_catalogue_history(registration.owner, &view.head))
         {
             return Err(Error::View);
         }
@@ -135,6 +130,7 @@ impl WalletReady {
         }
         if self.registration.previous.as_deref() != Some(self.registration.bytes.as_slice())
             || self.registration.reserved_rewards.is_some()
+            || self.registration.derivation_floor.is_some()
         {
             node.store
                 .publish_wallet_catalogue(&mut self.registration)?;

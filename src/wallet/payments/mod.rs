@@ -7,8 +7,8 @@ use grin_util::{secp::key::SecretKey, ZeroingString};
 use grin_wallet_api::Owner;
 use grin_wallet_impls::{DefaultLCProvider, DefaultWalletImpl, HTTPNodeClient};
 use grin_wallet_libwallet::{
-    InitTxArgs, NodeClient, OutputStatus, SlateState, TxLogEntryType, WalletBackend, WalletInst,
-    WalletLCProvider,
+    InitTxArgs, NodeClient, OutputStatus, SlateState, TxLogEntryType, WalletBackend,
+    WalletInitStatus, WalletInst, WalletLCProvider,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -38,23 +38,45 @@ pub type Wallet<C> = Arc<
     >,
 >;
 pub type DaemonPayments = Payments<crate::wallet::payments::DirectNodeClient>;
-type UnpublishedRewardsGuard<'a> = MutexGuard<'a, Vec<(u64, super::Reward)>>;
 pub struct Payments<C: NodeClient + 'static> {
     pub wallet: Wallet<C>,
     pub owner: Owner<DefaultLCProvider<C, ExtKeychain>, C, ExtKeychain>,
     pub mask: Option<SecretKey>,
     directory: PathBuf,
     account: [u8; 33],
-    unpublished_rewards: Arc<Mutex<Vec<(u64, super::Reward)>>>,
+    child_indices_reconciled: AtomicBool,
+    unpublished_rewards: Arc<Mutex<UnpublishedRewards>>,
     pending_catalogue: Arc<AtomicBool>,
     finder_reward: Mutex<Option<(crate::codec::Anchor, u64, super::Reward)>>,
 }
 
+#[derive(Default)]
+pub(super) struct UnpublishedRewards {
+    pub(super) entries: Vec<(u64, super::Reward)>,
+    floors: HashMap<Identifier, u32>,
+}
+
+impl UnpublishedRewards {
+    fn discard_below(&mut self, floors: HashMap<Identifier, u32>) {
+        self.entries
+            .retain(|(_, reward)| !reward_below_floor(reward, &floors));
+        for (parent, floor) in floors {
+            let previous = self.floors.entry(parent).or_default();
+            *previous = (*previous).max(floor);
+        }
+    }
+}
+
+fn reward_below_floor(reward: &super::Reward, floors: &HashMap<Identifier, u32>) -> bool {
+    floors
+        .get(&reward.path.parent_path())
+        .is_some_and(|&floor| reward.path.to_path().last_path_index() < floor)
+}
+
 pub(crate) struct RewardReservation {
-    cache: Arc<Mutex<Vec<(u64, super::Reward)>>>,
+    cache: Arc<Mutex<UnpublishedRewards>>,
     rewards: Vec<(u64, super::Reward)>,
     pending_catalogue: Arc<AtomicBool>,
-    pub(crate) next_child: u32,
 }
 impl RewardReservation {
     pub(crate) fn commit(mut self) {
@@ -68,9 +90,13 @@ impl Drop for RewardReservation {
             return;
         }
         if let Ok(mut cache) = self.cache.lock() {
+            self.rewards
+                .retain(|(_, reward)| !reward_below_floor(reward, &cache.floors));
             let limit = crate::codec::MAX_COUPON_ROWS * crate::codec::COUPON_LEAVES_PER_ROW;
-            let room = limit.saturating_sub(cache.len()).min(self.rewards.len());
-            cache.extend(self.rewards.drain(..room));
+            let room = limit
+                .saturating_sub(cache.entries.len())
+                .min(self.rewards.len());
+            cache.entries.extend(self.rewards.drain(..room));
         }
     }
 }
@@ -266,8 +292,13 @@ impl<C: NodeClient + 'static> Payments<C> {
             bail!("Grin wallet seed missing; refusing to generate a replacement");
         }
         let mask = lc.open_wallet(None, passphrase, true, false)?;
-        let signer = super::Signer::from_keychain(lc.wallet_inst()?.keychain(mask.as_ref())?)?;
+        let backend = lc.wallet_inst()?;
+        let signer = super::Signer::from_keychain(backend.keychain(mask.as_ref())?)?;
         let account = signer.account();
+        let child_indices_reconciled = !Self::init_scan_pending(backend)?;
+        if child_indices_reconciled {
+            Self::reconcile_child_indices(backend, mask.as_ref())?;
+        }
         let wallet = Arc::new(grin_util::Mutex::new(wallet));
         let (status_send, _status_receive) = std::sync::mpsc::channel();
         let owner = Owner::new(
@@ -281,6 +312,7 @@ impl<C: NodeClient + 'static> Payments<C> {
             mask,
             directory,
             account,
+            child_indices_reconciled: AtomicBool::new(child_indices_reconciled),
             unpublished_rewards: Arc::default(),
             pending_catalogue: Arc::default(),
             finder_reward: Mutex::new(None),
@@ -293,19 +325,60 @@ impl<C: NodeClient + 'static> Payments<C> {
             backend.keychain(self.mask.as_ref())?,
         )?)
     }
-    fn require_allocation_ready(
-        backend: &mut grin_wallet_libwallet::WalletBackend<C, ExtKeychain>,
-    ) -> Result<(Identifier, u32)> {
-        use grin_wallet_libwallet::WalletInitStatus;
-        match backend.init_status()? {
-            WalletInitStatus::InitNeedsScanning => {
-                bail!("Grin wallet initialization scan is incomplete")
-            }
-            WalletInitStatus::InitComplete if backend.last_scanned_block()?.hash.is_empty() => {
-                bail!("Grin wallet initialization scan is incomplete")
-            }
-            _ => {}
+    fn init_scan_pending(backend: &mut WalletBackend<C, ExtKeychain>) -> Result<bool> {
+        Ok(match backend.init_status()? {
+            WalletInitStatus::InitNeedsScanning => true,
+            WalletInitStatus::InitComplete => backend.last_scanned_block()?.hash.is_empty(),
+            WalletInitStatus::InitNoScanning => false,
+        })
+    }
+
+    fn reconcile_child_indices(
+        backend: &mut WalletBackend<C, ExtKeychain>,
+        mask: Option<&SecretKey>,
+    ) -> Result<HashMap<Identifier, u32>> {
+        // The SDK commits recovered outputs before committing their child counters.
+        // A resumed scan skips those rows, so recover the floors from every status.
+        let mut floors = HashMap::<Identifier, u32>::new();
+        for output in backend.iter()? {
+            let next = output
+                .n_child
+                .checked_add(1)
+                .context("wallet derivation capacity exhausted")?;
+            let floor = floors.entry(output.root_key_id).or_default();
+            *floor = (*floor).max(next);
         }
+        let mut updates = Vec::new();
+        for (parent, &floor) in &floors {
+            if floor > backend.current_child_index(parent)? {
+                updates.push((parent, floor));
+            }
+        }
+        if !updates.is_empty() {
+            let mut batch = backend.batch(mask)?;
+            for (parent, floor) in updates {
+                batch.save_child_index(parent, floor)?;
+            }
+            batch.commit()?;
+        }
+        Ok(floors)
+    }
+
+    fn require_child_indices_reconciled(&self) -> Result<()> {
+        if !self.child_indices_reconciled.load(Ordering::Acquire) {
+            bail!("Grin wallet scan and child index reconciliation are incomplete");
+        }
+        Ok(())
+    }
+
+    fn require_allocation_ready(
+        &self,
+        backend: &mut WalletBackend<C, ExtKeychain>,
+    ) -> Result<(Identifier, u32)> {
+        if Self::init_scan_pending(backend)? {
+            bail!("Grin wallet initialization scan is incomplete");
+        }
+        self.require_child_indices_reconciled()?;
         let parent = backend.parent_key_id();
         let index = backend.current_child_index(&parent)?;
         if index == u32::MAX {
@@ -327,12 +400,46 @@ impl<C: NodeClient + 'static> Payments<C> {
         if !updated {
             bail!("wallet refresh could not validate the native chain");
         }
+        if !self.child_indices_reconciled.load(Ordering::Acquire) {
+            // Both reward caches can be held by callers that are about to allocate.
+            let mut rewards = self.unpublished_rewards(self.account)?;
+            let mut finder = self.finder_reward.lock().unwrap_or_else(|e| e.into_inner());
+            let mut lock = self.wallet.lock();
+            let backend = lock.lc_provider()?.wallet_inst()?;
+            if Self::init_scan_pending(backend)? {
+                bail!("Grin wallet initialization scan is incomplete");
+            }
+            let floors = Self::reconcile_child_indices(backend, self.mask.as_ref())?;
+            Self::discard_rewards_below(&mut rewards, &mut finder, floors);
+            self.child_indices_reconciled.store(true, Ordering::Release);
+            if backend.w2n_client().get_chain_tip()? != tip {
+                bail!("Grin head changed during wallet refresh");
+            }
+            return Ok(());
+        }
         let mut lock = self.wallet.lock();
         let backend = lock.lc_provider()?.wallet_inst()?;
+        if Self::init_scan_pending(backend)? {
+            bail!("Grin wallet initialization scan is incomplete");
+        }
         if backend.w2n_client().get_chain_tip()? != tip {
             bail!("Grin head changed during wallet refresh");
         }
         Ok(())
+    }
+
+    fn discard_rewards_below(
+        rewards: &mut UnpublishedRewards,
+        finder: &mut Option<(crate::codec::Anchor, u64, super::Reward)>,
+        floors: HashMap<Identifier, u32>,
+    ) {
+        if finder
+            .as_ref()
+            .is_some_and(|(_, _, reward)| reward_below_floor(reward, &floors))
+        {
+            *finder = None;
+        }
+        rewards.discard_below(floors);
     }
     fn reconcile_coinbases(
         &self,
@@ -685,7 +792,7 @@ impl<C: NodeClient + 'static> Payments<C> {
     pub(super) fn unpublished_rewards(
         &self,
         account: [u8; 33],
-    ) -> crate::Result<UnpublishedRewardsGuard<'_>> {
+    ) -> crate::Result<MutexGuard<'_, UnpublishedRewards>> {
         if account != self.account {
             return Err(crate::Error::Invalid("reward signer account"));
         }
@@ -697,13 +804,11 @@ impl<C: NodeClient + 'static> Payments<C> {
     pub(super) fn hold_unpublished_rewards(
         &self,
         rewards: Vec<(u64, super::Reward)>,
-        next_child: u32,
     ) -> RewardReservation {
         RewardReservation {
             cache: self.unpublished_rewards.clone(),
             rewards,
             pending_catalogue: self.pending_catalogue.clone(),
-            next_child,
         }
     }
 
@@ -711,7 +816,7 @@ impl<C: NodeClient + 'static> Payments<C> {
         self.pending_catalogue.store(true, Ordering::Release);
     }
 
-    pub(super) fn catalogue_recovery_pending(&self) -> bool {
+    pub(crate) fn catalogue_recovery_pending(&self) -> bool {
         self.pending_catalogue.load(Ordering::Acquire)
     }
 
@@ -727,30 +832,33 @@ impl<C: NodeClient + 'static> Payments<C> {
         account: [u8; 33],
         floor: u32,
         recovered_floor: Option<u32>,
-    ) -> crate::Result<u32> {
+    ) -> crate::Result<()> {
         let mut rewards = self.unpublished_rewards(account)?;
-        let next = (|| -> Result<u32> {
+        let mut finder = self.finder_reward.lock().unwrap_or_else(|e| e.into_inner());
+        (|| -> Result<()> {
             let mut lock = self.wallet.lock();
             let backend = lock.lc_provider()?.wallet_inst()?;
             let parent = WalletBackend::<C, ExtKeychain>::default_path();
             let next = backend.current_child_index(&parent)?;
-            if next >= floor {
-                return Ok(next);
+            let invalidate_below = if next < floor {
+                let mut batch = backend.batch(self.mask.as_ref())?;
+                batch.save_child_index(&parent, floor)?;
+                batch.commit()?;
+                Some(floor)
+            } else {
+                recovered_floor
+            };
+            if let Some(floor) = invalidate_below {
+                // A draft may have reserved proofs before these keys were recovered.
+                Self::discard_rewards_below(
+                    &mut rewards,
+                    &mut finder,
+                    HashMap::from([(parent, floor)]),
+                );
             }
-            let mut batch = backend.batch(self.mask.as_ref())?;
-            batch.save_child_index(&parent, floor)?;
-            batch.commit()?;
-            Ok(floor)
+            Ok(())
         })()
-        .map_err(|error| {
-            crate::Error::NativeUnavailable(format!("catalogue derivation: {error}"))
-        })?;
-        if let Some(recovered_floor) = recovered_floor {
-            // A draft started before recovery may have reserved keys now known to be live.
-            rewards
-                .retain(|(_, reward)| reward.path.to_path().last_path_index() >= recovered_floor);
-        }
-        Ok(next)
+        .map_err(|error| crate::Error::NativeUnavailable(format!("catalogue derivation: {error}")))
     }
 
     pub(super) fn catalogue_next_child(&self) -> crate::Result<u32> {
@@ -767,10 +875,13 @@ impl<C: NodeClient + 'static> Payments<C> {
         signer: &super::Signer,
         amounts: &[u64],
         mut check: impl FnMut() -> crate::Result<()>,
-    ) -> crate::Result<UnpublishedRewardsGuard<'_>> {
+    ) -> crate::Result<MutexGuard<'_, UnpublishedRewards>> {
         let mut rewards = self.unpublished_rewards(signer.account())?;
+        self.require_child_indices_reconciled()
+            .map_err(|error| crate::Error::NativeUnavailable(error.to_string()))?;
+        let entries = &mut rewards.entries;
         let mut missing = amounts.to_vec();
-        for (value, _) in rewards.iter() {
+        for (value, _) in entries.iter() {
             if let Some(index) = missing.iter().position(|needed| needed == value) {
                 missing.swap_remove(index);
             }
@@ -785,7 +896,7 @@ impl<C: NodeClient + 'static> Payments<C> {
             check()?;
             let second = if parallel { work.next() } else { None };
             let Some(second) = second else {
-                rewards.push(build(first)?);
+                entries.push(build(first)?);
                 continue;
             };
             let (first, second) = std::thread::scope(|scope| {
@@ -796,17 +907,17 @@ impl<C: NodeClient + 'static> Payments<C> {
                 )
             });
             // Keep a successful proof even if building its peer failed.
-            let first = first.map(|reward| rewards.push(reward));
-            let second = second.map(|reward| rewards.push(reward));
+            let first = first.map(|reward| entries.push(reward));
+            let second = second.map(|reward| entries.push(reward));
             first.and(second)?;
         }
         check()?;
         for (used, &value) in amounts.iter().enumerate() {
-            let offset = rewards[used..]
+            let offset = entries[used..]
                 .iter()
                 .position(|(amount, _)| *amount == value)
                 .ok_or(crate::Error::Invalid("unpublished reward count"))?;
-            rewards.swap(used, used + offset);
+            entries.swap(used, used + offset);
         }
         Ok(rewards)
     }
@@ -818,7 +929,7 @@ impl<C: NodeClient + 'static> Payments<C> {
         let (mut path, child, indices) = (|| -> Result<_> {
             let mut lock = self.wallet.lock();
             let backend = lock.lc_provider()?.wallet_inst()?;
-            let (parent, start) = Self::require_allocation_ready(backend)?;
+            let (parent, start) = self.require_allocation_ready(backend)?;
             let end = start
                 .checked_add(u32::try_from(count)?)
                 .context("wallet derivation capacity exhausted")?;
@@ -862,6 +973,8 @@ impl<C: NodeClient + 'static> Payments<C> {
             return Err(crate::Error::Invalid("finder signer and wallet differ"));
         }
         let mut cached = self.finder_reward.lock().unwrap_or_else(|e| e.into_inner());
+        self.require_child_indices_reconciled()
+            .map_err(|error| crate::Error::NativeUnavailable(error.to_string()))?;
         if let Some((parent, amount, reward)) = cached.as_ref() {
             if parent == anchor && *amount == value {
                 return Ok(reward.clone());
@@ -1109,7 +1222,7 @@ impl<C: NodeClient + 'static> Payments<C> {
             self.require_catalogue_ready()?;
             let mut lock = self.wallet.lock();
             let backend = lock.lc_provider()?.wallet_inst()?;
-            Self::require_allocation_ready(backend)?;
+            self.require_allocation_ready(backend)?;
             let scanned = backend.last_scanned_block()?;
             let tip = backend.w2n_client().get_chain_tip()?;
             if (scanned.height, scanned.hash) != tip {

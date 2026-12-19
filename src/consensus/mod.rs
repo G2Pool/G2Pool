@@ -150,39 +150,54 @@ impl Facts {
     pub(crate) fn zero_fee_payout(&self) -> Option<&PayoutRecord> {
         self.zero_fee_plan().map(|plan| &plan.record)
     }
-    pub(crate) fn reusable_catalogue(
+    pub(crate) fn catalogue_history(
         &self,
         owner: Point,
         profile: &native::Profile,
         height: u64,
-    ) -> Option<WalletCatalogue> {
-        let job = self
-            .work
-            .values()
-            .map(|work| work.job())
-            .filter(|job| {
-                job.account == owner
-                    && self
-                        .catalogues
-                        .get(&job.inventory)
-                        .is_some_and(|catalogue| {
-                            catalogue.inventory.owner == owner
-                                && profile.coupon_epoch_valid(
-                                    catalogue.inventory.epoch.height,
-                                    job.anchor.height,
-                                )
-                                && profile
-                                    .coupon_epoch_valid(catalogue.inventory.epoch.height, height)
-                        })
-            })
-            .max_by_key(|job| (job.anchor.height, job.inventory_revision, job.inventory))?;
-        Some(WalletCatalogue {
-            pool_id: job.pool_id,
-            owner: job.account,
-            inventory: job.inventory,
-            birth: job.anchor.clone(),
-            revision: job.inventory_revision,
-        })
+    ) -> crate::wallet::CatalogueHistory {
+        // A receipt can still pay from its catalogue after that epoch closes to new jobs.
+        let finance = profile.finance_low(height)..=height;
+        let mut reusable: Option<&Job> = None;
+        let mut payable_pages = std::collections::BTreeSet::new();
+        for job in self.work.values().map(|work| work.job()) {
+            if job.account != owner {
+                continue;
+            }
+            let Some(inventory) = self
+                .catalogues
+                .get(&job.inventory)
+                .map(|catalogue| &catalogue.inventory)
+            else {
+                continue;
+            };
+            if inventory.owner != owner
+                || !profile.coupon_epoch_valid(inventory.epoch.height, job.anchor.height)
+            {
+                continue;
+            }
+            if profile.coupon_epoch_valid(inventory.epoch.height, height)
+                && reusable.is_none_or(|best| {
+                    (job.anchor.height, job.inventory_revision, job.inventory)
+                        > (best.anchor.height, best.inventory_revision, best.inventory)
+                })
+            {
+                reusable = Some(job);
+            }
+            if finance.contains(&job.anchor.height) {
+                payable_pages.extend(inventory.pages);
+            }
+        }
+        crate::wallet::CatalogueHistory {
+            reusable: reusable.map(|job| WalletCatalogue {
+                pool_id: job.pool_id,
+                owner: job.account,
+                inventory: job.inventory,
+                birth: job.anchor.clone(),
+                revision: job.inventory_revision,
+            }),
+            payable_pages,
+        }
     }
     pub(crate) fn work(&self, id: Id) -> Option<&Work> {
         self.work.get(&id).map(Arc::as_ref)
