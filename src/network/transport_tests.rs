@@ -253,15 +253,19 @@ async fn write_header(socket: &mut TcpStream, kind: u8, id: u32, len: usize) {
 }
 
 #[tokio::test]
-async fn unmatched_responses_are_rejected_from_the_header() {
+async fn unmatched_or_oversized_responses_are_rejected_from_the_header() {
     let server = TestServer::loopback();
-    for (kind, len, violations) in [(BULK_RESP, wire::FRAME, 1), (CONTROL_RESP, 1, 2)] {
+    for (kind, len, id_offset, violations) in [
+        (BULK_RESP, wire::FRAME, 1, 1),
+        (CONTROL_RESP, 1, 1, 2),
+        (CONTROL_RESP, 307, 0, 0),
+    ] {
         let mut socket = raw_client(&server).await;
         let (request_kind, id, _) = read_frame(&mut socket).await;
         assert_eq!(request_kind, CONTROL_REQ);
 
-        // Withhold the body while a request for a different ID is pending.
-        write_header(&mut socket, kind, id + 1, len).await;
+        // Withhold the body to exercise rejection before reading it.
+        write_header(&mut socket, kind, id + id_offset, len).await;
         closed(&mut socket).await;
         assert_eq!(server.bans().pending_violations(server.address.ip()), violations);
     }
@@ -399,6 +403,12 @@ async fn late_replies_after_timeout_or_abandonment_keep_connection_open() {
     .await
     .unwrap();
 
+    let next = peer.next_request.load(Ordering::Relaxed);
+    let key = Key::new(Kind::CouponPage, [0; 32]);
+    assert!(peer.request(Message::Get(vec![key, key])).await.is_err());
+    assert_eq!(peer.next_request.load(Ordering::Relaxed), next);
+    assert!(guard(&peer.pending).active.is_empty());
+
     let request = tokio::spawn({
         let peer = peer.clone();
         async move { peer.request(Message::Heads).await }
@@ -419,14 +429,15 @@ async fn late_replies_after_timeout_or_abandonment_keep_connection_open() {
     assert!(guard(&peer.pending).active.is_empty());
     socket.write_all(&[0xff]).await.unwrap();
 
-    let message = Message::GetLineage([0; 32]);
+    let message = Message::GetContinuation(vec![[0; 32]]);
     let ceiling = message.response_ceiling().unwrap();
     let request = tokio::spawn({
         let peer = peer.clone();
         async move { peer.request(message).await }
     });
-    let (kind, expired_id, _) = read_frame(&mut socket).await;
+    let (kind, expired_id, body) = read_frame(&mut socket).await;
     assert_eq!(kind, BULK_REQ);
+    assert_eq!(&body[..2], &[5, 1]);
     assert_eq!(guard(&peer.pending).active.len(), 1);
     tokio::time::pause();
     tokio::time::advance(bulk_timeout(ceiling)).await;
@@ -518,6 +529,7 @@ async fn notice_and_share_push_share_throttle_and_wake_waiter() {
         .copied()
         .unwrap();
     let message = wire::tests::share_push_fixture(0, 0);
+    assert_eq!(message.encode().unwrap()[0], 11);
     let send = async {
         for n in 0..12u32 {
             let request = if n == 9 || n == 11 {
@@ -574,13 +586,16 @@ fn notice_windows_roll_at_each_boundary() {
 
 #[test]
 fn head_notification_falls_back_when_bundle_exceeds_control_limit() {
-    for (outputs, compact) in [(0, true), (128, false)] {
+    for (fixture, compact) in [
+        (wire::tests::largest_share_push(), true),
+        (wire::tests::share_push_fixture(128, 16), false),
+    ] {
         let Message::SharePush {
             tips,
             core,
             finder,
             reward_append,
-        } = wire::tests::share_push_fixture(outputs, 16)
+        } = fixture
         else {
             unreachable!()
         };
@@ -593,6 +608,7 @@ fn head_notification_falls_back_when_bundle_exceeds_control_limit() {
             Ok(object.bytes.clone())
         });
         if compact {
+            assert_eq!(message.encode().unwrap().len(), CONTROL);
             assert!(matches!(message, Message::SharePush { tips: got, .. } if got == tips));
         } else {
             assert!(matches!(message, Message::Notice(got) if got == tips));
