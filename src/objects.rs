@@ -48,11 +48,16 @@ impl Kind {
         self == Self::Core
     }
 }
-pub trait StoredObject: Object {
+mod sealed {
+    pub trait Sealed {}
+}
+
+pub trait StoredObject: Object + sealed::Sealed {
     const KIND: Kind;
 }
 macro_rules! stored {
     ($($record:ty => $kind:ident),* $(,)?) => {$ (
+        impl sealed::Sealed for $record {}
         impl StoredObject for $record { const KIND: Kind=Kind::$kind; }
     )*};
 }
@@ -62,6 +67,16 @@ stored!(CouponPage=>CouponPage,Inventory=>Inventory,
 impl Inventory {
     pub(crate) fn page_keys(&self) -> impl Iterator<Item = Key> + '_ {
         self.pages.iter().map(|id| Key::new(Kind::CouponPage, *id))
+    }
+}
+
+impl Job {
+    pub(crate) fn ordinary_dependencies(&self) -> [Key; 3] {
+        [
+            Key::new(Kind::Inventory, self.inventory),
+            Key::new(Kind::Finder, self.finder_reward),
+            Key::new(Kind::RewardAppend, self.reward_append),
+        ]
     }
 }
 

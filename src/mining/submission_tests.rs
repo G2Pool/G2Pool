@@ -282,10 +282,29 @@ fn native_winner_below_retargeted_pool_target_is_submitted_without_pool_credit()
 #[test]
 fn saved_native_winner_below_pool_target_completes_replay() {
     use grin_core::core::hash::Hashed;
-    let (mut node, signer, payments, _dir) = crate::node::tests::setup();
-    let template = winner_below_pool_target(&mut node, &signer, &payments);
+    let (mut source, signer, payments, dir) = crate::node::tests::setup();
+    let template = winner_below_pool_target(&mut source, &signer, &payments);
+    // The retarget history may already have stored the empty transaction.
+    // Replay from a fresh store to exercise a winner with no prior material.
+    let node = Node::start(
+        source.chain.clone(),
+        source.profile.clone(),
+        Store::open(
+            &dir.path().join("below-target-replay"),
+            source.profile.pool_id,
+            Default::default(),
+        )
+        .unwrap(),
+        source.limits.clone(),
+        crate::node::tests::synchronized(),
+    )
+    .unwrap();
+    let tx = Key::new(Kind::Transaction, template.job.transaction_only);
+    assert!(matches!(node.store.read(tx), Err(Error::Unavailable(key)) if key == tx));
     let solutions = Solutions::new(&node.store);
     let id = solutions.save(&template, &template.block).unwrap();
+    assert_eq!(solutions.pending().unwrap(), vec![id]);
+    assert!(matches!(node.store.read(tx), Err(Error::Unavailable(key)) if key == tx));
     let bytes = node.store.read(Key::new(Kind::Core, id)).unwrap();
     let mut core: codec::Core = codec::decode(&bytes).unwrap();
     let header = native::parse(&core.header.0).unwrap();
@@ -297,6 +316,13 @@ fn saved_native_winner_below_pool_target_completes_replay() {
     solutions.replay(&node).unwrap();
     assert!(node.lock().unwrap().chain.get_block(&hash).is_ok());
     assert!(solutions.pending().unwrap().is_empty());
+    assert!(!solutions
+        .db
+        .auxiliary_snapshot::<_, Error>(|tx, _| Ok(solutions
+            .runtime
+            .retained_in(tx, retention(id))?))
+        .unwrap());
+    assert!(matches!(node.lock().unwrap().store.read(tx), Err(Error::Unavailable(key)) if key == tx));
     assert!(node
         .lock()
         .unwrap()

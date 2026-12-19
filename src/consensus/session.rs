@@ -153,14 +153,7 @@ impl Session {
             .ids()
             .filter_map(|id| self.facts.work(id))
             .filter(move |work| work.job().anchor.height >= low)
-            .flat_map(|work| {
-                let job = work.job();
-                [
-                    Key::new(Kind::Inventory, job.inventory),
-                    Key::new(Kind::Finder, job.finder_reward),
-                    Key::new(Kind::RewardAppend, job.reward_append),
-                ]
-            })
+            .flat_map(|work| work.job().ordinary_dependencies())
     }
     pub(crate) fn related_dependencies(
         &self,
@@ -245,12 +238,7 @@ impl Session {
         jobs: usize,
     ) -> Option<impl Iterator<Item = Key> + '_> {
         let keys = |id| {
-            let job = self.facts.work(id)?.job();
-            Some([
-                Key::new(Kind::Inventory, job.inventory),
-                Key::new(Kind::Finder, job.finder_reward),
-                Key::new(Kind::RewardAppend, job.reward_append),
-            ])
+            Some(self.facts.work(id)?.job().ordinary_dependencies())
         };
         let checks = self.body_checks();
         let active = keys(checks.clone().next()?)?;

@@ -195,13 +195,7 @@ impl Solutions {
         let objects = if below_target {
             // Replay needs the signed binding to classify this winner, but
             // there is no pool share to reconstruct.
-            let tx_key = Key::new(Kind::Transaction, template.job.transaction_only);
-            let tx = template
-                .material
-                .iter()
-                .find(|object| object.key == tx_key)
-                .ok_or(Error::Unavailable(tx_key))?;
-            vec![core, tx.clone()]
+            vec![core]
         } else {
             share_objects(template, &block.header, core)
         };
@@ -572,12 +566,15 @@ impl Solutions {
                 return Ok(None);
             }
         }
-        let mut objects = vec![Object::new(core, bytes)?];
+        let mut objects = vec![Object { key: core, bytes }];
         for key in [
             Key::new(Kind::Finder, job.finder_reward),
             Key::new(Kind::RewardAppend, job.reward_append),
         ] {
-            objects.push(Object::new(key, source.read(key)?)?);
+            objects.push(Object {
+                key,
+                bytes: source.read(key)?,
+            });
         }
         Ok(Some(objects))
     }
