@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn binding_grind_stops_at_its_nonce_bound() {
-    let binding = native::Binding::new(b"test job", &[0; 64]).unwrap();
+    let binding = native::Binding::new([1; 32], &[0; 64]).unwrap();
     assert!(grind_binding(&binding, grin_core::core::hash::ZERO_HASH, || Ok(()))
         .unwrap()
         .is_none());
@@ -469,7 +469,8 @@ mod phase_tests {
             .process_block(block, grin_chain::Options::MINE)
             .unwrap();
         let next = prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
-        assert_eq!(next.job.finder_value, current.job.finder_value);
+        crate::node::tests::assert_finder_amount(&current, node.profile.subsidy);
+        crate::node::tests::assert_finder_amount(&next, node.profile.subsidy);
         assert_ne!(next.job.finder_reward, current.job.finder_reward);
     }
 
@@ -540,7 +541,7 @@ mod phase_tests {
             grin_core::global::max_block_weight()
         );
         assert!(template.block.kernels().contains(&kernel));
-        assert_eq!(template.job.finder_value, subsidy + fee);
+        crate::node::tests::assert_finder_amount(&template, subsidy + fee);
         node.view().unwrap().candidate(&template.block).unwrap();
     }
 
@@ -767,7 +768,7 @@ mod phase_tests {
         assert_eq!(template.job.parent, Parent::Receipt(parent));
         assert_eq!(template.job.inventory, registration);
         assert_eq!(template.revision, updated);
-        assert_eq!(template.job.finder_value, expected.finder);
+        crate::node::tests::assert_finder_amount(&template, expected.finder);
         for (output, kernel) in expected.coupons {
             assert!(template.block.outputs().contains(&output));
             assert!(template.block.kernels().contains(&kernel));
@@ -896,7 +897,7 @@ mod optional_rejection_tests {
                 target.cancel.clone()
             )
             .evaluate(sibling),
-            Err(Error::CandidateRejected("finder allocation"))
+            Err(Error::CandidateRejected("finder reward"))
         ));
         assert!(select(&view).unwrap().is_empty());
         target

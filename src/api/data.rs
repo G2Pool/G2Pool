@@ -1,6 +1,6 @@
 use super::HotCache;
 use crate::{
-    codec::{decode, Anchor, Core, Id, Parent, Point, RewardAppend},
+    codec::{self, decode, Anchor, Core, Id, Parent, Point, RewardAppend},
     consensus::{CouponVerdict, PayoutRecord, Validator},
     limits::Limits,
     native::{self, Profile, View, Work},
@@ -334,9 +334,7 @@ impl Refresher {
             .zip(revision.as_ref())
             .filter(|(view, revision)| view.head == revision.anchor)
         {
-            let parent = revision
-                .tip
-                .map_or_else(|| Parent::Root(view.head.clone()), Parent::Receipt);
+            let parent = revision.tip.map_or(Parent::Root, Parent::Receipt);
             if can_plan
                 && self
                     .last
@@ -424,7 +422,8 @@ impl Refresher {
 
 fn read_work(store: &Store, chain: &Chain, profile: &Profile, id: Id) -> Result<Work> {
     let core: Core = decode(&store.read(Key::new(Kind::Core, id))?)?;
-    let (job, header) = core.job_and_header()?;
+    let job = core.job;
+    let header = native::parse(&core.header.0)?;
     native::check_work_proof_shape(&header, profile)?;
     // A retained share may reference a fork. Use its own parent header to read
     // the per-block target encoded in the two cumulative difficulties.
@@ -437,12 +436,13 @@ fn read_work(store: &Store, chain: &Chain, profile: &Profile, id: Id) -> Result<
         .checked_sub(parent.total_difficulty().to_num())
         .filter(|&target| target != 0)
         .ok_or(Error::Invalid("native target"))?;
+    let binding_job = native::binding_job(codec::id(&job)?, &core.signature);
     Ok(Work {
         id,
         job,
         header,
         native_target,
-        binding_job: native::binding_job(&core.job.0, &core.signature),
+        binding_job,
         bind_nonce: core.bind_nonce,
     })
 }
@@ -472,7 +472,6 @@ pub(super) struct Share {
     is_block: bool,
     grin_hash: String,
     fees: Option<u64>,
-    finder_value: u64,
 }
 
 pub(super) fn share(reader: &Reader, id: Id) -> Result<Option<Share>> {
@@ -487,7 +486,7 @@ pub(super) fn share(reader: &Reader, id: Id) -> Result<Option<Share>> {
     Ok(Some(Share {
         work_id: hex(&id),
         parent_id: match job.parent {
-            Parent::Root(_) => None,
+            Parent::Root => None,
             Parent::Receipt(id) => Some(hex(&id)),
         },
         uncles: job.uncles.0.iter().map(|id| hex(id)).collect(),
@@ -500,7 +499,6 @@ pub(super) fn share(reader: &Reader, id: Id) -> Result<Option<Share>> {
         is_block,
         grin_hash: hex(work.header.hash().as_bytes()),
         fees: work_fees(&store, &reader.chain, &work, is_block)?,
-        finder_value: job.finder_value,
     }))
 }
 
@@ -550,10 +548,13 @@ pub(super) fn payouts(reader: &Reader, id: Id) -> Result<Option<Payouts>> {
         _ => return Ok(None),
     };
 
+    let Some(total_reward) = reader.profile.subsidy.checked_add(known_fees) else {
+        return Ok(None);
+    };
     let mut payouts = vec![PayoutRow {
         row_index: 0,
         account: hex(&job.account),
-        payable: job.finder_value,
+        payable: 0,
         forfeited: 0,
         verdict_code: CouponVerdict::Payable as u8,
         verdict_reason: "finder reward".into(),
@@ -582,18 +583,13 @@ pub(super) fn payouts(reader: &Reader, id: Id) -> Result<Option<Payouts>> {
             });
         }
     }
-    let Some(total_reward) = job.finder_value.checked_add(paid) else {
+    let Some(finder_value) = total_reward.checked_sub(paid) else {
         return Ok(None);
     };
-    let Some(fees) = total_reward.checked_sub(reader.profile.subsidy) else {
-        return Ok(None);
-    };
-    if known_fees != fees {
-        return Ok(None);
-    }
+    payouts[0].payable = finder_value;
     Ok(Some(Payouts {
         work_id: hex(&id),
-        fees,
+        fees: known_fees,
         total_reward,
         winners_count: winners.len() as u32,
         payouts,

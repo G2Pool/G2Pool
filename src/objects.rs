@@ -4,44 +4,44 @@ use std::{fmt, sync::Arc};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Kind {
-    CouponPage = 2,
-    Inventory = 3,
-    Transaction = 7,
-    Finder = 9,
-    Core = 11,
-    RewardAppend = 12,
+    CouponPage = 0,
+    Inventory = 1,
+    Transaction = 2,
+    Finder = 3,
+    Core = 4,
+    RewardAppend = 5,
 }
 
 impl Kind {
     pub fn from_byte(byte: u8) -> Result<Self> {
         match byte {
-            2 => Ok(Self::CouponPage),
-            3 => Ok(Self::Inventory),
-            7 => Ok(Self::Transaction),
-            9 => Ok(Self::Finder),
-            11 => Ok(Self::Core),
-            12 => Ok(Self::RewardAppend),
+            0 => Ok(Self::CouponPage),
+            1 => Ok(Self::Inventory),
+            2 => Ok(Self::Transaction),
+            3 => Ok(Self::Finder),
+            4 => Ok(Self::Core),
+            5 => Ok(Self::RewardAppend),
             _ => Err(Error::Invalid("object kind")),
         }
     }
     pub fn domain(self) -> &'static str {
         match self {
-            Self::CouponPage => "COUPON_PAGE",
-            Self::Inventory => "INVENTORY",
-            Self::Transaction => "TX_ONLY",
+            Self::CouponPage => <CouponPage as Object>::DOMAIN,
+            Self::Inventory => <Inventory as Object>::DOMAIN,
+            Self::Transaction => <TxOnly as Object>::DOMAIN,
             Self::Finder => <Reward as Object>::DOMAIN,
-            Self::Core => "WORK_CORE",
+            Self::Core => <Core as Object>::DOMAIN,
             Self::RewardAppend => <RewardAppend as Object>::DOMAIN,
         }
     }
     pub const fn ceiling(self) -> usize {
         match self {
-            Self::CouponPage => <CouponPage as Object>::MAX,
-            Self::Inventory => <Inventory as Object>::MAX,
-            Self::Transaction => <TxOnly as Object>::MAX,
-            Self::Finder => <Reward as Object>::MAX,
-            Self::Core => <Core as Object>::MAX,
-            Self::RewardAppend => <RewardAppend as Object>::MAX,
+            Self::CouponPage => <CouponPage as Bounded>::MAX,
+            Self::Inventory => <Inventory as Bounded>::MAX,
+            Self::Transaction => <TxOnly as Bounded>::MAX,
+            Self::Finder => <Reward as Bounded>::MAX,
+            Self::Core => <Core as Bounded>::MAX,
+            Self::RewardAppend => <RewardAppend as Bounded>::MAX,
         }
     }
     pub fn addressed_by_work(self) -> bool {

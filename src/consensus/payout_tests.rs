@@ -27,7 +27,7 @@ fn payout_clips_boundary_work_before_splitting_uncle_credit() {
     let parent = Parent::Receipt([4; 32]);
     let mut facts = Facts::default();
     for (n, anchor, parent, difficulty, uncles) in [
-        (0, &genesis, Parent::Root(genesis.clone()), 7, vec![]),
+        (0, &genesis, Parent::Root, 7, vec![]),
         (1, head, ancestor.clone(), 7, vec![]),
         (2, &genesis, ancestor.clone(), 9, vec![]),
         (3, head, ancestor, 9, vec![]),
@@ -206,8 +206,8 @@ fn owner_apportionment_conserves_units_and_rotates_rounding() {
     }
 
     assert_eq!(allocate(832, 1, &[250 * 5, 250 * 5]), [416, 416]);
-    assert_eq!(allocate(9, 1, &[5; 4]), [2, 2, 3, 2]);
-    assert_eq!(allocate(9, 2, &[5; 4]), [2, 2, 2, 3]);
+    assert_eq!(allocate(9, 1, &[5; 4]), [2, 2, 2, 3]);
+    assert_eq!(allocate(9, 2, &[5; 4]), [2, 2, 3, 2]);
     let allocations = allocate(832, 1, &[5; 2048]);
     assert_eq!(allocations.iter().sum::<u16>(), 832);
     assert_eq!(

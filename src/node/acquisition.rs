@@ -622,7 +622,7 @@ impl Node {
                     }
                     tip = parent;
                 }
-                Ok(Parent::Root(_)) | Err(Error::Unavailable(_)) => return Ok(None),
+                Ok(Parent::Root) | Err(Error::Unavailable(_)) => return Ok(None),
                 Err(error) => return Err(error),
             }
         }

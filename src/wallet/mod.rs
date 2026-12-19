@@ -370,11 +370,12 @@ impl Signer {
     pub fn account(&self) -> Point {
         self.account
     }
-    pub(crate) fn sign_job(&self, job: &Job) -> Result<Sig> {
+    pub(crate) fn sign_job(&self, job: &Job) -> Result<(Id, Sig)> {
         if job.account != self.account {
             return Err(Error::Invalid("job signer account"));
         }
-        sign(&self.account_secret, id(job)?)
+        let job_id = id(job)?;
+        Ok((job_id, sign(&self.account_secret, job_id)?))
     }
     pub(crate) fn reward(&self, value: u64, path: Identifier) -> Result<Reward> {
         let switch = SwitchCommitmentType::Regular;

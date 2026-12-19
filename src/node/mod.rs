@@ -416,10 +416,7 @@ impl Node {
         if self.best.is_none() && !self.store.heads()?.is_empty() {
             return Err(Error::Capacity("pool recovery is incomplete"));
         }
-        Ok(self
-            .best
-            .map(Parent::Receipt)
-            .unwrap_or(Parent::Root(view.head)))
+        Ok(self.best.map_or(Parent::Root, Parent::Receipt))
     }
 
     fn peer_tip_priority(&self, bytes: &[u8]) -> Result<PeerTipPriority> {
@@ -432,9 +429,7 @@ impl Node {
         let Ok(core) = decode::<Core>(bytes) else {
             return Ok(Ordinary);
         };
-        let Ok(job) = decode::<Job>(&core.job.0) else {
-            return Ok(Ordinary);
-        };
+        let job = core.job;
         let view = self.view()?;
         if let Some((anchor, _)) = &self.warm {
             if anchor != &view.head && !view.extends(anchor)? {
@@ -447,8 +442,8 @@ impl Node {
             return Ok(OutsideHorizon);
         }
         // In the scoring window, neither age nor one share's target bounds branch work.
-        if matches!(job.parent, Parent::Root(anchor)
-            if view.head.height.saturating_sub(anchor.height) > PREFERRED_REMOTE_ROOT_AGE)
+        if job.parent == Parent::Root
+            && view.head.height.saturating_sub(job.anchor.height) > PREFERRED_REMOTE_ROOT_AGE
         {
             return Ok(Low);
         }

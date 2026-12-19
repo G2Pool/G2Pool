@@ -8,7 +8,7 @@ mod wire;
 #[cfg(test)]
 mod wan_sim_tests;
 use crate::{
-    codec::{decode, Anchor, Core, Id, Job},
+    codec::{decode, Anchor, Core, Id},
     consensus::EvaluationProgress,
     node::{Node, PeerTurn},
     objects::{Key, Kind, Source},
@@ -595,7 +595,7 @@ fn head_notification(
         if decoded.work_id() != tip {
             return Err(Error::Invalid("pushed WorkID"));
         }
-        let job: Job = decode(&decoded.job.0)?;
+        let job = decoded.job;
         let finder = load(Kind::Finder, job.finder_reward)?;
         let reward_append = load(Kind::RewardAppend, job.reward_append)?;
         let message = Message::SharePush {

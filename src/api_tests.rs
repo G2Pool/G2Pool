@@ -3,7 +3,7 @@ use super::{
     initial_cache, serve, serve_connection, Cache, HotCache, HotRoute, Service, MAX_COLD_LOOKUPS,
 };
 use crate::{
-    codec::{decode, encode, hash, Core, Job, Parent, RewardAppend},
+    codec::{decode, encode, hash, Core, Parent, RewardAppend},
     consensus::{CouponVerdict, Outcome, Validator},
     node::{
         tests::{
@@ -184,7 +184,7 @@ async fn http_contract_and_routes_without_node_lock() {
             *etag,
             format!(
                 "\"{}\"",
-                hex(&hash("G2POOL_API_ETAG", response.body.as_bytes()))
+                hex(&hash("API_ETAG", response.body.as_bytes()))
             )
         );
         assert_eq!(response.headers["cache-control"], "public, max-age=2");
@@ -693,21 +693,28 @@ async fn active_window_and_winning_share_report_consensus_payouts() {
             "is_block": true,
             "grin_hash": winner_hash,
             "fees": fee,
-            "finder_value": winner.job.finder_value,
         })
     );
 
+    let finder_value = block_plan.finder
+        + block_plan
+            .accounts
+            .iter()
+            .filter(|row| row.account == signer.account())
+            .map(|row| row.payable())
+            .sum::<u64>();
+    crate::node::tests::assert_finder_amount(&winner, finder_value);
     let payouts = server.get(&payout_route).await.json(200);
     let mut expected_rows = vec![json!({
         "row_index": 0,
         "account": hex(&signer.account()),
-        "payable": winner.job.finder_value,
+        "payable": finder_value,
         "forfeited": 0,
         "verdict_code": CouponVerdict::Payable as u8,
         "verdict_reason": "finder reward",
     })];
     let mut paid_accounts = BTreeSet::from([signer.account()]);
-    let mut total_paid = winner.job.finder_value;
+    let mut total_paid = finder_value;
     for row in block_plan.accounts {
         for outcome in row.outcomes {
             let payable = outcome.verdict == CouponVerdict::Payable;
@@ -768,9 +775,7 @@ async fn active_window_and_winning_share_report_consensus_payouts() {
         .unwrap();
     // The read API uses the header timestamp even if the retained job disagrees.
     let mut core: Core = decode(&retained.bytes).unwrap();
-    let mut job: Job = decode(&core.job.0).unwrap();
-    job.timestamp = header_timestamp - 1;
-    core.job.0 = encode(&job).unwrap();
+    core.job.timestamp = header_timestamp - 1;
     let core = Object::new(retained.key, encode(&core).unwrap()).unwrap();
     pruned.store.stage_checked(&[core]).unwrap();
     assert!(matches!(

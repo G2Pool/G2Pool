@@ -217,7 +217,7 @@ fn public_binding_is_deterministic_and_cancels_while_grin_signing_is_busy() {
     use std::{sync::mpsc, thread, time::Duration};
 
     let pair = || {
-        let binding = Binding::new(b"test job", &[3; 64]).unwrap();
+        let binding = Binding::new([1; 32], &[3; 64]).unwrap();
         [binding.positive(42).unwrap(), binding.negative().unwrap()]
     };
     let expected = pair();

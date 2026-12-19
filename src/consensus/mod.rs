@@ -480,7 +480,7 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
             .ok_or(Error::CandidateRejected("coupon page slot"))?;
         let (output, kernel) = native::reward_bytes(coupon.output, coupon.kernel)
             .map_err(native::candidate_data_error)?;
-        let (coupon_id, reward_id) = coupon.ids()?;
+        let (coupon_id, reward_id) = coupon.ids();
         let material = Arc::new(CouponMaterial {
             coupon_id,
             reward_id,

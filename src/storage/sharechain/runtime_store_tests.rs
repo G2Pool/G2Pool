@@ -103,7 +103,7 @@ fn runtime_limits_are_startup_policy_and_smaller_limits_preserve_retained_data()
 }
 fn rk(n: u8) -> RoutingKey {
     RoutingKey {
-        kind: 1,
+        kind: Kind::Transaction as u8,
         id: [n; 32],
     }
 }
@@ -748,7 +748,7 @@ fn collection_keeps_up_with_sustained_head_updates() {
     bounds.max_head_keys = 10000;
     let store = db.runtime_store(bounds).unwrap();
     let route = |n: u64| RoutingKey {
-        kind: 1,
+        kind: Kind::Transaction as u8,
         id: digest(&n.to_be_bytes()),
     };
     let initial: Vec<_> = (0..2000u64).map(route).collect();
@@ -1472,7 +1472,10 @@ fn collection_reports_cursor_continuation_and_refcount_protection() {
         .map(|n| {
             let mut id = [0; 32];
             id[..2].copy_from_slice(&n.to_be_bytes());
-            RoutingKey { kind: 1, id }
+            RoutingKey {
+                kind: Kind::Transaction as u8,
+                id,
+            }
         })
         .collect();
     let objects: Vec<_> = keys.iter().map(|key| object(*key)).collect();

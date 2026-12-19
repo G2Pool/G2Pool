@@ -116,7 +116,7 @@ impl Node {
         self.check_low_priority_push(core.key.id, priority)?;
         self.check_push_space()?;
         let decoded: Core = decode(&core.bytes)?;
-        let job: Job = decode(&decoded.job.0)?;
+        let job = decoded.job;
         if finder.key != Key::new(Kind::Finder, job.finder_reward)
             || reward_append.key != Key::new(Kind::RewardAppend, job.reward_append)
         {
@@ -314,12 +314,12 @@ impl Node {
                 return Ok(None);
             }
             let core: Core = decode(&object.bytes)?;
-            match decode::<Job>(&core.job.0)?.parent {
+            match core.job.parent {
                 Parent::Receipt(parent) if self.can_continue_from(parent) => {
                     return Ok(Some(index))
                 }
                 Parent::Receipt(parent) => tip = parent,
-                Parent::Root(_) => break,
+                Parent::Root => break,
             }
         }
         Ok(None)

@@ -1,5 +1,5 @@
 use crate::{
-    codec::{decode, Core, Id, Job, Parent},
+    codec::{decode, Core, Id, Parent},
     objects::{Key, Kind},
     storage::Object,
     Error, Result,
@@ -24,8 +24,8 @@ pub(super) fn core_parent(key: Key, bytes: &[u8]) -> Result<Option<Key>> {
     if key.kind != Kind::Core || core.work_id() != key.id {
         return Err(Error::Invalid("lineage WorkID"));
     }
-    Ok(match decode::<Job>(&core.job.0)?.parent {
-        Parent::Root(_) => None,
+    Ok(match core.job.parent {
+        Parent::Root => None,
         Parent::Receipt(parent) => Some(Key::new(Kind::Core, parent)),
     })
 }

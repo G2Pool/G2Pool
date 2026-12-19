@@ -4,12 +4,7 @@ use grin_util::secp;
 impl<S: Source> Validator<'_, '_, S> {
     pub(super) fn parent(&mut self, core: &Work) -> Result<Option<Arc<Work>>> {
         match &core.job.parent {
-            Parent::Root(a) => {
-                if a != &core.job.anchor {
-                    return Err(Error::CandidateRejected("root anchor"));
-                }
-                Ok(None)
-            }
+            Parent::Root => Ok(None),
             Parent::Receipt(id) => {
                 let p = self.work(*id)?;
                 if p.job.anchor.height > core.job.anchor.height || p.id == core.id {
@@ -106,10 +101,7 @@ impl<S: Source> Validator<'_, '_, S> {
         let mut previous = anchor;
         while slots > 0 {
             let core = match cursor {
-                Parent::Root(anchor) => {
-                    self.view.anchor(&anchor)?;
-                    break;
-                }
+                Parent::Root => break,
                 Parent::Receipt(id) => self.work(id)?,
             };
             let height = core.job.anchor.height;

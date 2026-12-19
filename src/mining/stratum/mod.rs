@@ -626,7 +626,7 @@ fn rpc_error(error: &Error) -> Value {
 fn pool_parent(template: &Template) -> Option<String> {
     match &template.job.parent {
         Parent::Receipt(id) => Some(hex(id)),
-        Parent::Root(_) => None,
+        Parent::Root => None,
     }
 }
 

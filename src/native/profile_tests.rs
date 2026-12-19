@@ -12,6 +12,11 @@ fn pool_id_commits_to_version_key_and_genesis() {
     .unwrap();
     let pool_id = Profile::new([2; 32], ChainTypes::Mainnet, &pool).pool_id;
     assert_eq!(pool_id, derive_pool_id(CONSENSUS_VERSION, [1; 32], [2; 32]));
+    // BLAKE2b-256 of G2POOL_POOL_ID\0, the big-endian version, the pool key and the genesis hash.
+    assert_eq!(
+        crate::objects::hex(&pool_id),
+        "84f58ccae0bb2564cd32d0e746961211b6d9307ba4ce5ff68c6c8a3ca2f63798"
+    );
     assert_ne!(derive_pool_id(CONSENSUS_VERSION + 1, [1; 32], [2; 32]), pool_id);
     assert_ne!(derive_pool_id(CONSENSUS_VERSION, [2; 32], [2; 32]), pool_id);
     assert_ne!(derive_pool_id(CONSENSUS_VERSION, [1; 32], [3; 32]), pool_id);
@@ -176,15 +181,13 @@ fn retarget_receipt_budget_preserves_uncle_placement_and_work() {
                         ..anchor.clone()
                     },
                     timestamp: i64::from(n),
-                    parent: parent.map_or_else(|| Parent::Root(anchor.clone()), Parent::Receipt),
+                    parent: parent.map_or(Parent::Root, Parent::Receipt),
                     account: [0; 33],
                     inventory: [0; 32],
                     inventory_revision: 0,
                     difficulty,
                     uncles: List(uncles),
-                    tx_offset: [0; 32],
                     transaction_only: [0; 32],
-                    finder_value: 1,
                     finder_reward: [0; 32],
                     reward_append: [0; 32],
                 },
@@ -326,7 +329,7 @@ fn retarget_restarts_after_native_progress_without_a_share() {
     let work = |id, parent: Option<Id>, height, timestamp, difficulty, uncles| {
         let mut job = template.job.clone();
         job.anchor.height = height;
-        job.parent = parent.map_or_else(|| Parent::Root(job.anchor.clone()), Parent::Receipt);
+        job.parent = parent.map_or(Parent::Root, Parent::Receipt);
         job.timestamp = timestamp;
         job.difficulty = difficulty;
         job.uncles = List(uncles);

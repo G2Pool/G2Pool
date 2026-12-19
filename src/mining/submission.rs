@@ -190,7 +190,7 @@ impl Solutions {
     ) -> Result<Id> {
         let core = signed_core(template, &block.header)?;
         let below_target =
-            below_pool_target(&core, &template.job, &block.header, &template.native_parent)?;
+            below_pool_target(&core, &block.header, &template.native_parent)?;
         let core = core_object(&core)?;
         let objects = if below_target {
             // Replay needs the signed binding to classify this winner, but
@@ -559,7 +559,7 @@ impl Solutions {
         let core = Key::new(Kind::Core, id);
         let bytes = source.read(core)?;
         let decoded: codec::Core = codec::decode(&bytes)?;
-        let job: codec::Job = codec::decode(&decoded.job.0)?;
+        let job = &decoded.job;
         // Only a job bound to this accepted native header can establish the
         // terminal below-target case. Other semantic failures go to accounting.
         if header.pow.to_difficulty(header.height).to_num() < job.difficulty
@@ -568,7 +568,7 @@ impl Solutions {
             let parent = chain
                 .get_previous_header(header)
                 .map_err(|error| Error::NativeUnavailable(error.to_string()))?;
-            if below_pool_target(&decoded, &job, header, &parent)? {
+            if below_pool_target(&decoded, header, &parent)? {
                 return Ok(None);
             }
         }
@@ -587,24 +587,24 @@ fn retention(id: Id) -> Id {
 }
 fn below_pool_target(
     core: &codec::Core,
-    job: &codec::Job,
     header: &BlockHeader,
     parent: &BlockHeader,
 ) -> Result<bool> {
+    let job = &core.job;
     if header.pow.to_difficulty(header.height).to_num() >= job.difficulty {
         return Ok(false);
     }
     let Ok(account) = native::public_key(job.account) else {
         return Ok(false);
     };
-    if !native::signature_valid(core.signature, codec::id(job)?, &account) {
+    let job_id = codec::id(job)?;
+    if !native::signature_valid(core.signature, job_id, &account) {
         return Ok(false);
     }
     match native::verify_header_binding(
         header,
         parent,
-        &core.job.0,
-        job,
+        job_id,
         &core.signature,
         core.bind_nonce,
         &core.binding_path.0,
@@ -618,7 +618,7 @@ fn below_pool_target(
 fn signed_core(template: &Template, header: &BlockHeader) -> Result<codec::Core> {
     Ok(codec::Core {
         header: codec::Blob(native::native_bytes(header)?),
-        job: codec::Blob(codec::encode(&template.job)?),
+        job: template.job.clone(),
         signature: template.job_signature,
         bind_nonce: template.bind_nonce,
         binding_path: codec::List(template.binding_path.clone()),

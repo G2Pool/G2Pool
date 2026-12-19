@@ -277,9 +277,6 @@ impl<S: Source> Validator<'_, '_, S> {
 
     fn cached_plan(&mut self, parent: &Parent, anchor: &Anchor) -> Result<Option<Arc<PayoutState>>> {
         self.view.anchor(anchor)?;
-        if matches!(parent, Parent::Root(root) if root != anchor) {
-            return Err(Error::Invalid("plan root anchor"));
-        }
         let state = self.facts.payout.clone().filter(|state| {
             self.reuse_plans
                 && state.financial.record.parent == *parent

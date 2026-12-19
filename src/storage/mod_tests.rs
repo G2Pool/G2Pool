@@ -513,7 +513,20 @@ fn full_receipt_window_retains_inventory_keys_without_coupon_pages() {
             );
             let core = Core {
                 header: Blob(bytes.to_vec()),
-                job: Blob(vec![]),
+                job: Job {
+                    pool_id: profile.pool_id,
+                    anchor: anchor.clone(),
+                    timestamp: 0,
+                    parent: Parent::Root,
+                    account: [2; 33],
+                    inventory: objects.last().unwrap().key.id,
+                    inventory_revision: 0,
+                    difficulty: 1,
+                    uncles: List(vec![]),
+                    transaction_only: [0; 32],
+                    finder_reward: [0; 32],
+                    reward_append: [0; 32],
+                },
                 signature: [0; 64],
                 bind_nonce: 0,
                 binding_path: List(vec![]),

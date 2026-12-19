@@ -398,7 +398,6 @@ impl Preparation {
                     && template.job.difficulty == difficulty
                     && template.job.uncles.0 == uncles
                     && template.job.transaction_only == tx.key.id
-                    && template.job.finder_value == finder_value
             }) {
                 return Ok(None);
             }
@@ -438,15 +437,13 @@ impl Preparation {
                 inventory_revision: own_registration.revision,
                 difficulty,
                 uncles: List(uncles.clone()),
-                tx_offset,
                 transaction_only: tx.key.id,
-                finder_value,
                 finder_reward: finder.key.id,
                 reward_append: append.key.id,
             };
             check_selection()?;
-            let job_signature = wallet.sign_job(&job)?;
-            let binding = native::Binding::new(&encode(&job)?, &job_signature)?;
+            let (job_id, job_signature) = wallet.sign_job(&job)?;
+            let binding = native::Binding::new(job_id, &job_signature)?;
             let e2 = binding.negative()?;
             let smallest = transaction
                 .kernels()
@@ -683,7 +680,7 @@ fn uncles(
         forbidden.extend(work.job().uncles.0.iter().copied());
         cursor = match work.job().parent {
             Parent::Receipt(id) => Some(id),
-            Parent::Root(_) => None,
+            Parent::Root => None,
         };
         ancestors.push(work);
     }
@@ -715,7 +712,7 @@ fn uncles(
             }
             next = match parent {
                 Parent::Receipt(id) => Some(id),
-                Parent::Root(_) => None,
+                Parent::Root => None,
             };
         }
     }
