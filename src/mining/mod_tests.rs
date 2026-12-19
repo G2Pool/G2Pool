@@ -142,7 +142,6 @@ fn selected_uncle_dependencies_are_covered_by_branch_evaluation_and_template_pin
             producers.push(node);
         }
         // Keep historical finder objects distinct even at one Grin anchor.
-        payments.forget_finder_reward();
         let (tip, _) = losing_share_with_transaction(
             &mut producers[i],
             &signer,

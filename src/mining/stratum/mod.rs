@@ -876,7 +876,7 @@ impl Mining {
         Ok(template)
     }
 
-    pub(crate) fn status(&self) -> Value {
+    pub(crate) fn status(&self) -> crate::status::runtime::MiningSnapshot {
         let current = self.current_template();
         let age = current
             .as_ref()
@@ -884,21 +884,19 @@ impl Mining {
             .and_then(Option::as_ref)
             .map(|job| job.published_at.elapsed().as_secs());
         match current.and_then(|current| self.usable_job(current, u64::MAX)) {
-            Ok((id, template, difficulty, _)) => json!({
-                "state": "ready",
-                "last_publication_age_seconds": age,
-                "job_id": id,
-                "height": template.block.header.height,
-                "difficulty": difficulty,
-                "pool_difficulty": template.job.difficulty,
-                "native_parent": hex(&template.job.anchor.hash),
-                "pool_parent": pool_parent(&template),
-            }),
-            Err(error) => json!({
-                "state": "waiting",
-                "last_publication_age_seconds": age,
-                "reason": error.to_string(),
-            }),
+            Ok((id, template, difficulty, _)) => crate::status::runtime::MiningSnapshot::Ready {
+                last_publication_age_seconds: age,
+                job_id: id,
+                height: template.block.header.height,
+                difficulty,
+                pool_difficulty: template.job.difficulty,
+                native_parent: hex(&template.job.anchor.hash),
+                pool_parent: pool_parent(&template),
+            },
+            Err(error) => crate::status::runtime::MiningSnapshot::Waiting {
+                last_publication_age_seconds: age,
+                reason: error.to_string(),
+            },
         }
     }
 

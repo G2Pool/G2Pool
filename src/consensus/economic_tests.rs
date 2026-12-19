@@ -103,7 +103,10 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
     crate::node::tests::acquire(&right, &mut target, b);
     let primary = target.revision().unwrap().tip.unwrap();
     let uncle = if primary == a { b } else { a };
-    payments.forget_finder_reward();
+    // Ensure `child` allocates a distinct finder reward from `primary` on the same Grin head.
+    payments
+        .finder_reward(&signer, &target.view().unwrap().head, 1)
+        .unwrap();
     let (child, included) = crate::node::tests::share(&mut target, &signer, &payments);
     assert_eq!(included.job.uncles.0, vec![uncle]);
     let view = target.view().unwrap();

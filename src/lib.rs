@@ -1,6 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod secure_file;
+mod tcp;
 mod tui;
 
 pub mod api;
@@ -60,6 +61,10 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("wallet: {0}")]
+    Wallet(#[from] grin_wallet_libwallet::Error),
+    #[error("{0}")]
+    Message(String),
 }
 impl From<heed::Error> for Error {
     fn from(error: heed::Error) -> Self {

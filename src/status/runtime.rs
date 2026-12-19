@@ -1,5 +1,6 @@
 use crate::{
     node::{Node, Published},
+    objects::hex,
     Error, Result,
 };
 use grin_chain::SyncStatus;
@@ -45,6 +46,24 @@ pub struct StratumSnapshot {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MiningSnapshot {
+    Ready {
+        last_publication_age_seconds: Option<u64>,
+        job_id: u64,
+        height: u64,
+        difficulty: u64,
+        pool_difficulty: u64,
+        native_parent: String,
+        pool_parent: Option<String>,
+    },
+    Waiting {
+        last_publication_age_seconds: Option<u64>,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
     pub pool_name: String,
@@ -66,7 +85,52 @@ pub struct Snapshot {
     pub database_limit_bytes: u64,
     pub database_allocated_bytes: u64,
 }
-pub(crate) fn sync_label(status: SyncStatus) -> String {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalletSnapshot {
+    pub account: String,
+    pub pool_id: String,
+    pub native_height: u64,
+    pub native_head: String,
+    pub updated_at: i64,
+    pub state: String,
+    pub scanned_pmmr_position: u64,
+    pub balance: Option<grin_wallet_libwallet::WalletInfo>,
+    pub output_count: usize,
+    pub error: Option<String>,
+    pub withdrawal: Option<crate::wallet::payments::Withdrawal>,
+}
+
+pub fn wallet_snapshot(
+    account: &[u8; 33],
+    pool_id: &[u8; 32],
+    head: Option<(u64, [u8; 32])>,
+    scanned_pmmr_position: u64,
+    state: &str,
+    balance: Option<(grin_wallet_libwallet::WalletInfo, usize)>,
+    error: Option<String>,
+) -> WalletSnapshot {
+    let (native_height, native_head) = head
+        .map(|(height, hash)| (height, hex(&hash)))
+        .unwrap_or_default();
+    let (balance, output_count) =
+        balance.map_or((None, 0), |(balance, count)| (Some(balance), count));
+    WalletSnapshot {
+        account: hex(account),
+        pool_id: hex(pool_id),
+        native_height,
+        native_head,
+        updated_at: crate::unix_now_i64(),
+        state: state.into(),
+        scanned_pmmr_position,
+        balance,
+        output_count,
+        error,
+        withdrawal: None,
+    }
+}
+
+fn sync_label(status: SyncStatus) -> String {
     match status {
         SyncStatus::Initial => "Initializing".into(),
         SyncStatus::NoSync => "Synchronized".into(),
@@ -143,19 +207,17 @@ fn state(
 pub struct Status {
     pool_name: String,
     pool_id: String,
-    chain: std::sync::Arc<grin_chain::Chain>,
+    pub(crate) chain: Arc<grin_chain::Chain>,
+    pub(crate) profile: crate::native::Profile,
     native_peer_count: Arc<dyn Fn() -> usize + Send + Sync>,
     published: Arc<RwLock<Published>>,
     pool_peer_count: Arc<AtomicUsize>,
     verified_outbound: Arc<RwLock<Vec<SocketAddr>>>,
     sync: Arc<grin_chain::SyncState>,
     path: PathBuf,
-    database: crate::storage::SnapshotReader,
+    pub(crate) database: crate::storage::SnapshotReader,
 }
 impl Status {
-    pub(crate) fn sync_status(&self) -> grin_chain::SyncStatus {
-        self.sync.status()
-    }
     pub fn new(
         node: &Node,
         pool_name: String,
@@ -166,6 +228,7 @@ impl Status {
             pool_name,
             pool_id: crate::objects::hex(&node.profile.pool_id),
             chain: node.chain.clone(),
+            profile: node.profile.clone(),
             native_peer_count: Arc::new(native_peer_count),
             published: node.published.clone(),
             pool_peer_count: node.connected.clone(),
@@ -176,7 +239,14 @@ impl Status {
         }
     }
     pub fn snapshot(&self) -> Result<Snapshot> {
-        let snapshot = self
+        self.snapshot_with_publication()
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    pub(crate) fn snapshot_with_publication(
+        &self,
+    ) -> Result<(Snapshot, Option<crate::storage::Revision>)> {
+        let publication = self
             .published
             .read()
             .map_err(|_| Error::Invalid("publication snapshot poisoned"))?
@@ -187,7 +257,7 @@ impl Status {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let sync_status = self.sync_status();
+        let sync_status = self.sync.status();
         let syncing = sync_status != SyncStatus::NoSync;
         let head = self
             .chain
@@ -197,18 +267,25 @@ impl Status {
         let pressure = free.is_none_or(|bytes| bytes < RESERVE);
         let native_hash = crate::native::hash_bytes(head.hash());
         let native_head = crate::objects::hex(&native_hash);
-        let pool_ready = snapshot.matches_native(head.height, native_hash);
-        let current_pool = !syncing && !snapshot.recovering && pool_ready;
-        let payout_estimate = snapshot.payout_estimate.filter(|estimate| {
+        let pool_ready = publication.matches_native(head.height, native_hash);
+        let current_pool = !syncing && !publication.recovering && pool_ready;
+        let payout_estimate = publication.payout_estimate.filter(|estimate| {
             current_pool
                 && estimate.native_height == head.height
                 && estimate.native_head == native_head
         });
-        Ok(Snapshot {
+        let snapshot = Snapshot {
             pool_name: self.pool_name.clone(),
             pool_id: self.pool_id.clone(),
             updated_at: crate::unix_now_i64(),
-            state: state(syncing, snapshot.recovering, pool_peer_count, pool_ready, pressure).into(),
+            state: state(
+                syncing,
+                publication.recovering,
+                pool_peer_count,
+                pool_ready,
+                pressure,
+            )
+            .into(),
             native_height: head.height,
             native_head,
             payout_estimate,
@@ -217,9 +294,10 @@ impl Status {
             verified_outbound,
             native_syncing: syncing,
             native_sync_status: sync_label(sync_status),
-            pool_recovering: snapshot.recovering,
-            pool_tip: snapshot
+            pool_recovering: publication.recovering,
+            pool_tip: publication
                 .revision
+                .as_ref()
                 .filter(|_| current_pool)
                 .and_then(|revision| revision.tip)
                 .map(|tip| crate::objects::hex(&tip)),
@@ -227,7 +305,8 @@ impl Status {
             database_bytes: self.database.used_bytes()?,
             database_limit_bytes: self.database.byte_limit(),
             database_allocated_bytes: self.database.allocated_bytes()?,
-        })
+        };
+        Ok((snapshot, publication.revision))
     }
 }
 

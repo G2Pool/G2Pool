@@ -38,7 +38,7 @@ fn screen() -> Screen {
                 database_limit_bytes: 4 * 1024 * 1024 * 1024,
                 database_allocated_bytes: 8192,
             }),
-            wallet: Ok(status::wallet::snapshot(
+            wallet: Ok(status::runtime::wallet_snapshot(
                 &[0; 33],
                 &[0; 32],
                 None,
@@ -47,7 +47,15 @@ fn screen() -> Screen {
                 None,
                 None,
             )),
-            job: Ok(serde_json::json!({"height":11,"job_id":1,"difficulty":3,"pool_difficulty":3})),
+            mining: MiningSnapshot::Ready {
+                height: 11,
+                job_id: 1,
+                difficulty: 3,
+                pool_difficulty: 3,
+                native_parent: "cd".repeat(32),
+                pool_parent: None,
+                last_publication_age_seconds: Some(0),
+            },
             stratum: StratumSnapshot {
                 connected_workers: 0,
                 connections: 0,
@@ -59,11 +67,9 @@ fn screen() -> Screen {
                 estimated_gps_15m: 0.0,
                 workers: Vec::new(),
             },
-            sync: SyncStatus::NoSync,
         }),
         tab: 0,
         scroll: (0, 0),
-        warnings_scroll: 0,
         events_follow: true,
         withdrawal: withdrawal::Panel::default(),
     }
@@ -139,7 +145,7 @@ fn conditions_survive_repeated_retries_and_all_tabs_render_at_both_sizes() {
 
 #[test]
 fn withdrawal_input_requires_explicit_actions_and_preserves_the_saved_offer() {
-    use crate::wallet::payments::{Phase, Withdrawal, WorkerAction, MAX_SLATEPACK_BYTES};
+    use crate::wallet::payments::{Withdrawal, WorkerAction, MAX_SLATEPACK_BYTES};
     use crossterm::event::KeyEvent;
     let key = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
     let plain = |code| key(code, KeyModifiers::NONE);
@@ -150,12 +156,16 @@ fn withdrawal_input_requires_explicit_actions_and_preserves_the_saved_offer() {
         panel.event(&plain(KeyCode::Enter), None),
         Some(WorkerAction::Offer(1_250_000_000))
     ));
-    panel.complete(Ok(serde_json::json!({"state":"awaiting_response"})));
-    let mut pending = Withdrawal {
+    panel.complete(Ok(WithdrawalResult::AwaitingResponse {
         id: "test".into(),
         amount: 1_250_000_000,
         fee: 7,
-        stage: Phase::AwaitingResponse,
+        slatepack: "offer".into(),
+    }));
+    let pending = Withdrawal {
+        id: "test".into(),
+        amount: 1_250_000_000,
+        fee: 7,
         outgoing: "offer".into(),
     };
     assert!(panel
@@ -174,17 +184,11 @@ fn withdrawal_input_requires_explicit_actions_and_preserves_the_saved_offer() {
     assert!(!panel.editing());
     assert!(matches!(
         panel.event(&plain(KeyCode::Char('x')), Some(&pending)),
-        Some(WorkerAction::Cancel)
+        Some(WorkerAction::Cancel(Some(id))) if id == pending.id
     ));
-    pending.stage = Phase::ReadyToPost;
     assert!(panel
-        .event(&plain(KeyCode::Char('x')), Some(&pending))
+        .event(&plain(KeyCode::Char('r')), Some(&pending))
         .is_none());
-    assert!(matches!(
-        panel.event(&plain(KeyCode::Char('r')), Some(&pending)),
-        Some(WorkerAction::Resume)
-    ));
-    pending.stage = Phase::AwaitingResponse;
     panel.event(&plain(KeyCode::Char('p')), Some(&pending));
     panel.event(
         &Event::Paste("a".repeat(MAX_SLATEPACK_BYTES + 1)),
@@ -199,49 +203,7 @@ fn withdrawal_input_requires_explicit_actions_and_preserves_the_saved_offer() {
     panel.busy = true;
     assert!(!panel.editing());
     assert!(panel
-        .event(&plain(KeyCode::Char('r')), Some(&pending))
+        .event(&plain(KeyCode::Char('x')), Some(&pending))
         .is_none());
 }
 
-#[test]
-fn warnings_box_measures_word_wrapping_and_scrolls_when_overflowing() {
-    const WARNINGS: [&str; 8] = [
-        "Warn00", "Warn01", "Warn02", "Warn03", "Warn04", "Warn05", "Warn06", "Warn07",
-    ];
-    let reporting = reporting();
-    // At width 24 (inner width 22), naive character div_ceil(22) yields 2 lines,
-    // while word wrapping requires 3 lines so "tailtoken" must not be clipped.
-    reporting.condition("Disk", Some("alpha longword1234567890 tailtoken".into()));
-    let mut screen = screen();
-    let wrapped = compact(&render(&mut screen, &reporting, 24, 24));
-    assert!(wrapped.contains("Disk: alpha"), "{wrapped}");
-    assert!(wrapped.contains("tailtoken"), "{wrapped}");
-
-    for (i, component) in WARNINGS.into_iter().enumerate() {
-        reporting.condition(component, Some(format!("issue-{i:02}")));
-    }
-    let top = compact(&render(&mut screen, &reporting, 60, 15));
-    assert!(top.contains("Disk: alpha"), "{top}");
-    assert!(top.contains("Warn00: issue-00"), "{top}");
-    assert!(!top.contains("Warn07: issue-07"), "{top}");
-
-    for _ in 0..20 {
-        screen.handle_navigation(KeyCode::Char(']'));
-    }
-    let bottom = compact(&render(&mut screen, &reporting, 60, 15));
-    assert!(bottom.contains("Warn07: issue-07"), "{bottom}");
-    assert!(!bottom.contains("Disk: alpha"), "{bottom}");
-
-    screen.handle_key_navigation(KeyCode::Up, KeyModifiers::SHIFT);
-    let up_one = compact(&render(&mut screen, &reporting, 60, 15));
-    assert!(up_one.contains("Warn06: issue-06"), "{up_one}");
-    assert!(!up_one.contains("Warn07: issue-07"), "{up_one}");
-
-    assert!(reporting.condition("Disk", None));
-    for component in WARNINGS {
-        assert!(reporting.condition(component, None));
-    }
-    let cleared = compact(&render(&mut screen, &reporting, 60, 15));
-    assert!(!cleared.contains("issue-"), "{cleared}");
-    assert!(!cleared.contains("Disk: alpha"), "{cleared}");
-}

@@ -1,6 +1,6 @@
 # How G2Pool Works
 
-This guide explains G2Pool from the ground up. You do not need to know how P2Pool or Mimblewimble work beforehand; each section builds on the previous one.
+This guide describes how G2Pool shares mining rewards, verifies shares, and runs a node.
 
 ## 1. Why mining pools exist, and why centralized pools are a tradeoff
 
@@ -14,13 +14,13 @@ The tradeoff is trust and centralization. A traditional pool operator chooses wh
 
 A peer-to-peer mining pool (pioneered by Bitcoin and Monero P2Pool) removes the central operator completely.
 
-Instead of sending shares to one company's server, every miner runs their own node and links their shares together into a shared mini-blockchain called a **sharechain**. The sharechain works just like a normal blockchain, except it targets a much faster pace: one share roughly every **10 seconds**, at a much lower difficulty than Grin itself.
+Each miner runs a node that links its shares into a shared chain called a **sharechain**. G2Pool targets one share every **10 seconds**, with a lower difficulty than Grin.
 
-Here is the key trick: every share on the sharechain is actually a **real Grin block candidate** built on top of the latest Grin block.
+Each share commits to a Grin block candidate anchored to a Grin block.
 
 - Most of the time, a share meets the pool's easier difficulty but not Grin's full network difficulty. That **losing share** is still valuable: it enters the sharechain as cryptographic proof that its miner did real work.
-- Eventually, one of those shares happens to meet Grin's full network difficulty too. Because it was already built as a valid Grin block, it is immediately broadcast to the Grin network as a **winning block**.
-- Inside every block's coinbase (the transaction that creates the newly minted 60 GRIN reward), the miner includes payouts for everyone who contributed work in the recent sharechain window. Because every node follows the exact same deterministic rules to calculate those payouts, peers will only accept a share if it pays the right miners the right amounts.
+- A share that also meets Grin's difficulty can become a **winning block**. G2Pool validates the full block through the embedded Grin node before relaying it.
+- The candidate's coinbase pays contributors from the recent sharechain window. Peers use the same deterministic settlement rules to check the payouts.
 
 ![Sharechain riding on top of the Grin blockchain, showing losing shares, an included uncle, and a winning Grin block](images/sharechain-and-uncles.png)
 
@@ -66,14 +66,14 @@ C == E + v*H
 
 If that equation holds, the Bulletproof rangeproof is valid, the kernel's Schnorr signature is valid under public key `E`, and `E` also signed an authorization binding that coupon to Bob's pool account key, the pool ID, and the catalogue's epoch, then every peer knows for certain that the coupon is a genuine, valid Grin coinbase output for the exact amount `v`.
 
-### Why coupons never collide, stall the pool, or get poisoned
+### Coupon reuse and forfeitures
 
-Four consensus rules keep the coupon system safe even against buggy or malicious miners:
+Consensus ties coupon eligibility to the Grin chain and the contributing share.
 
-- **The 360 + 1,080 = 1,440 maturity rule:** Grin coinbase outputs cannot be spent for **1,440 blocks** (about 24 hours). A coupon catalogue is tied to a recent Grin block height (its **epoch**) and can only be cited by shares mined within **360 Grin blocks** (about 6 hours) of that epoch. Meanwhile, payout windows look back at most **1,080 Grin blocks** (about 18 hours). Because `360 + 1,080 = 1,440`, once any coupon lands in a winning Grin block it is mathematically guaranteed to stay unspent in Grin's UTXO set for the entire remaining lifetime of every share that could possibly cite it. A coupon can never be spent, vanish from the UTXO set, and accidentally get selected a second time.
-- **No pre-existing UTXOs:** Every peer verifies that a selected coupon was *not* already unspent on Grin when the miner's share was mined. Combined with Bob's account authorization signature, no one can point at someone else's existing output or poison another miner's payout.
-- **Forfeiture to the block finder:** If a miner publishes a malformed coupon (wrong amount, bad proof, bad signature, already on-chain at birth, or duplicate commitment) or runs out of all 12 backups in a row, that row's payout goes to the block finder instead of stalling block creation. A broken or malicious catalogue can never halt the pool.
-- **Single finder output:** The miner who actually finds the block does not spend their own coupons. Their historical entitlement, their current share's entitlement, all Grin transaction fees in the block, any forfeited rows, and the tiny rounding remainder all collapse into one fresh coinbase output created on the spot.
+- Mainnet and testnet require **1,440 blocks** of coinbase maturity. A share can use a catalogue at most **360 Grin blocks** after its epoch, and the payout window considers shares less than **1,080 Grin blocks** old. This reserves a maturity period for coupons throughout the eligible payout window.
+- A coupon already unspent at the contributing share's Grin anchor cannot pay from that share. The account signature ties each coupon to its catalogue epoch and pool.
+- An unusable coupon row forfeits its payout to the finder. This covers exhausted rows and selected coupons that fail value, signature, proof, ownership, or duplicate checks.
+- The finder receives one fresh coinbase output containing its historical entitlement, credit from the current share, transaction fees, forfeited rows, and the subsidy remainder.
 
 ## 5. Embedding sharechain data in an unmodified Grin block
 
@@ -84,11 +84,11 @@ G2Pool solves this using a pair of cancelling **coinbase binding kernels**, with
 1. When a miner prepares a share, they bundle all pool metadata (pool ID, parent Grin block, parent share, uncles, difficulty, catalogue, finder reward, compact proof hash, and mempool transaction hash) into a `Job` and sign it with their pool account key.
 2. G2Pool hashes the 32-byte `job_id` followed by the 64-byte signature under the `BINDING_JOB` domain. It uses that digest to derive a public scalar `b` and constructs two zero-value coinbase kernels with opposite excesses, `E1 = +b*G` and `E2 = -b*G`. Because `+b*G + (-b*G) = 0`, the pair cancels out completely in Mimblewimble's block balance equation, adds zero UTXOs, touches no wallet keys, and leaves Grin's normal cumulative header offset (`total_kernel_offset = parent_offset + tx_offset`) untouched.
 3. Grin sorts all kernels in a block by kernel hash. Every coupon, finder, and `E2` kernel is required to start with a hash byte of at least `0x01`. Miners initially include ordinary transactions regardless of kernel hash, varying a public nonce in `E1`'s signature until `E1` sorts strictly first among the block's kernels. If the search exhausts 4,096 attempts against a low-hash transaction kernel, subsequent selections on that native parent exclude transaction kernels below `0x01`, falling back to an empty transaction selection if necessary.
-4. Alongside the signed job and nonce, the share carries a compact Merkle proof showing that `E1` sits at the first appended kernel position under the Grin header's `kernel_root`. Because Cuckatoo proof of work hashes the header (including `kernel_root`), mining the block commits directly to that signed share, and because stock Grin compact blocks always transmit coinbase kernels in full, every Grin peer hydrates winning pool blocks directly from its mempool.
+4. The share carries a compact Merkle proof showing that `E1` occupies the first appended kernel position under the Grin header's `kernel_root`. The proof of work commits to that header and, through `E1`, to the signed job. Grin compact blocks carry coinbase kernels in full and allow peers to reconstruct ordinary transactions from their mempools when available.
 
 ## 6. Verifying losing shares without downloading mempool transactions
 
-A real Grin block candidate does not only hold coinbase payouts; it also includes normal user transactions from the Grin mempool.
+A Grin block candidate can include ordinary transactions from the Grin mempool alongside its coinbase payouts.
 
 Because the sharechain produces a new share every 10 seconds, a naive design would force peers to download every mempool transaction inside every losing share just to verify that the share's block header roots (its cryptographic commitments to outputs, rangeproofs, and kernels) are valid. When the mempool is busy, relaying full transaction bodies for shares that did not even win a Grin block would waste huge bandwidth and disk space.
 
@@ -96,9 +96,9 @@ G2Pool takes advantage of how Grin stores chain state in append-only **Prunable 
 
 - Every G2Pool node already has the parent Grin block's PMMR peaks in its local embedded Grin node. A child block simply appends its new outputs, rangeproofs, and kernels (in sorted order) onto those parent peaks.
 - For a **losing share** (below Grin's full network difficulty), the miner supplies a compact **reward-append proof** (bounded at **296,410 bytes**, matching the worst-case block of ordinary output/kernel pairs after cut-through) containing:
-  - the 32-byte hashes of the non-reward (mempool) output identifiers and rangeproofs, plus the sorted slot indices where the pool's coinbase outputs sit;
-  - the mempool transaction kernels (small records, needed both to rebuild the kernel PMMR root and to sum the exact transaction fees owed to the block finder while confirming none of them are extra coinbase kernels); and
-  - the block's UTXO bitmap root.
+  - The 32-byte hashes of the ordinary output identifiers and rangeproofs, plus the sorted positions of the pool's coinbase outputs.
+  - The ordinary transaction kernels. They let peers rebuild the kernel PMMR root, check kernel features, and sum transaction fees owed to the finder.
+  - The block's UTXO bitmap root.
 - To verify a losing share, peers compute the expected historical coupon payouts and both binding kernels. They append the reward data and the proof's hidden output hashes and mempool kernels to the parent Grin block's PMMR peaks and check all three header roots (`output_root`, `range_proof_root`, `kernel_root`). They derive the finder amount by adding the fees from the verified hidden kernels to the settlement remainder, then verify the finder reward against that amount. Losing-share validation omits the transaction body and cumulative kernel offset check.
 - For a **winning share** (meeting Grin's full network difficulty), peers first verify the append proof and the derived finder reward. They can then match the proof against a Grin block already on-chain. When reconstructing a winner, they fetch the committed transaction body and check that its offset plus the parent header's cumulative offset equals the candidate header's cumulative offset. They assemble the block, confirm it reproduces the append proof, validate it through stock Grin consensus, and broadcast it to the Grin network.
 
@@ -108,11 +108,11 @@ G2Pool takes advantage of how Grin stores chain state in append-only **Prunable 
 
 To decide who gets paid in a new block candidate, every node walks backward along the sharechain, visiting each primary share followed by its included uncles. The walk stops as soon as it hits any of three bounds:
 
-- **2,048 share positions** (an expired uncle still occupies a position),
-- cumulative share work reaching **twice Grin's current network difficulty** (the final share that crosses the cap is credited only up to the remaining budget), or
+- **2,047 historical share positions**, with one additional position reserved for the current candidate. An expired uncle still occupies a historical position.
+- cumulative work reaching **twice Grin's current network difficulty**, including the candidate's reserved work. The final contribution can receive partial credit.
 - a primary share anchored **1,080 or more Grin blocks** (about 18 hours) behind the current Grin head.
 
-The candidate share's *own* work (capped at Grin's network difficulty) is also counted as a fixed final slice of the window. That gives two clean properties: even a brand-new miner or a lone miner starting an empty pool earns credit on their very first share, and the historical payout calculation for all prior contributors does not depend on which miner finds the next share (so nodes can pre-compute and reuse one payout plan per sharechain tip and Grin head).
+The candidate's assigned work, capped at Grin's difficulty, is reserved before walking historical contributions and allocated last. A new miner can earn credit on its first share. For a given parent, Grin head, and assigned difficulty, nodes can reuse the historical settlement calculation across finders.
 
 ### Why uncles exist
 
@@ -124,7 +124,7 @@ G2Pool lets each new share reference up to **8 uncle shares** (competing sibling
 
 Because a block's subsidy is split into 511 discrete units (~0.1174 GRIN each), a small miner might earn a fraction of a unit on a single block, such as 0.3 units. Simply rounding down would starve small miners of payouts forever.
 
-Instead, G2Pool places every contributor's work weight along a single ordered line `[0, W)` and shifts all rounding boundaries by a deterministic random offset derived from the parent Grin block hash. Each miner receives the number of integer unit boundaries crossed by their interval. Every block's payouts still add up to exactly 511 units, and a miner whose work equals 0.3 units wins 1 unit 30% of the time and 0 units 70% of the time. Over time, every miner's expected payout matches their exact share of work without carrying balances across blocks.
+G2Pool orders contributors by account key and shifts the rounding boundaries by a deterministic offset derived from the parent Grin block hash. Each contributor receives the units whose boundaries fall within its weighted interval. All 511 units are allocated before forfeitures, and a miner with an entitlement of 0.3 units has about a 30% chance of receiving one unit.
 
 ## 8. Choosing the winning branch and adapting difficulty
 
@@ -132,30 +132,29 @@ Instead, G2Pool places every contributor's work weight along a single ordered li
 
 In a normal blockchain, nodes score branches all the way back to the genesis block. On a 10-second sharechain, scoring back to day one would stop nodes from pruning old history and make joining a running pool painfully slow.
 
-Instead, G2Pool scores competing branches strictly over the most recent **64 Grin blocks** (about one hour of history). Each share anchored `offset` blocks above the oldest block in that 64-block window contributes `difficulty * min(offset + 1, 16)` to its branch score.
+G2Pool scores retained branch contributions anchored within the most recent **64 Grin blocks**, about one hour. A contribution anchored `offset` blocks above the oldest height in that window adds `difficulty * min(offset + 1, 16)` to its branch score.
 
 ![Plateau+Taper fork-choice weight curve over the 64-block scoring horizon](images/fork-choice-curve.png)
 
-This **Plateau+Taper** curve avoids two traps of naive bounded windows:
-
-- **No withholding bonus:** If newer blocks simply had a strictly higher linear multiplier, an attacker could briefly hold back a share and re-anchor it to a newer Grin block for extra score. Keeping the newest 49 blocks on a flat plateau (`weight = 16`) removes that incentive completely.
-- **No score cliffs:** If all 64 blocks had equal weight with a sudden drop to zero at block 64, a burst of shares aging out of the window could trigger abrupt branch flips. Tapering the oldest 15 blocks linearly from 15 down to 1 lets old work exit smoothly.
+The curve gives the newest 49 heights equal weight and tapers the oldest 15 heights.
 
 Common verified prefixes cancel out when comparing two forks, and exact ties break deterministically by lowest share ID.
 
 ### Difficulty retargeting and reviving an idle pool
 
-To hold the 10-second share target, G2Pool continuously retargets difficulty over a roughly 6-hour window that samples up to 2,160 shares plus any remaining uncles on the final sampled primary frame, for a maximum of 2,168 shares. G2Pool trims the highest 10% and lowest 10% of timestamps in the window so a small group of peers with skewed clocks cannot manipulate difficulty.
+To target one share every 10 seconds, G2Pool estimates the work rate from up to 2,160 recent receipts, including uncles. Sampling finishes the last primary share and its uncles together, so a sample can contain up to 2,168 receipts. The estimate uses elapsed time and cumulative work between approximately the 10th and 90th timestamp percentiles.
 
-G2Pool also has no hardcoded pool genesis block. An empty pool starts mining a root job at a small fraction of Grin's network difficulty (`ceil(native_difficulty / 4096)`, floored at Grin's graph weight). If an active pool goes quiet for 6 or more Grin blocks without a share, its difficulty halves once for every complete 6-block idle interval, and peer admission filters halve in lockstep. That lets even a single small miner revive a quiet pool without permission.
+An empty pool starts with a root job at `ceil(native_difficulty / 4096)`, floored at Grin's graph weight. When the pool has been idle for at least six Grin blocks, the starting difficulty halves for each full six-block interval, subject to the same graph-weight floor. The peer admission difficulty threshold also decays during inactivity.
 
 ## 9. How a G2Pool node runs end-to-end
 
 A single `g2pool` binary runs four tightly integrated components together: an embedded Grin node, an embedded Grin wallet, the sharechain engine, and a local Stratum server.
 
-- **Wallet and coupon lifecycle:** Your 24-word Grin seed derives both your normal Grin wallet keys and your G2Pool account key. In the background, G2Pool pre-generates your 108-coupon catalogue, attaches it to your shares, and automatically refreshes backup slots as coupons get used in winning blocks or as the 6-hour epoch ages. Because the wallet runs right beside the embedded Grin node, it continuously scans new Grin blocks to detect both your finder outputs and any coupon outputs other miners included for you.
-- **Joining a running pool (cold join):** A new node never needs months of sharechain history. Once its embedded Grin node is synced, it connects to G2Pool peers, learns candidate tips, fetches only the shares, catalogues, and coupon pages needed to validate the active 64-block scoring horizon and payout window, verifies everything independently against its own Grin chain, and begins publishing Stratum jobs.
+- Your Grin seed derives both the Grin wallet keys and the G2Pool account key. The wallet pre-generates its 108-coupon catalogue and replaces used slots as needed. It renews the catalogue as its epoch ages. The wallet worker refreshes against the embedded Grin chain. With a canonical scan checkpoint and no pending transactions, it can scan just the newly added blocks. A reorganization triggers reconciliation of spent outputs and pending sends.
+- A new node validates the shares, catalogues, and coupon pages needed for branch selection and payouts using its own Grin chain. It learns candidate tips from peers and publishes jobs after the embedded Grin node synchronizes and G2Pool finishes preparing work.
 - **Sharechain identity:** Each pool's `pool_id` is derived from its consensus version, pool key, and Grin genesis hash. Peers verify `pool_id` during the TCP handshake so nodes with mismatched consensus rules, pool keys, or Grin chains cannot mix sharechains, while TCP wire framing (`G2P1`) and the local LMDB storage format remain independent.
-- **Fast share propagation:** Pool peers speak directly over framed TCP. Control messages always take priority over bulk sync data on the same connection so live share announcements never stall behind a cold-join download, and fresh shares whose compact proof fits in a small control frame are pushed in a single hop without waiting for a round-trip request.
-- **Grin reorganizations:** Every share is anchored to a specific Grin block hash. If the Grin blockchain reorganizes, shares anchored on the orphaned Grin fork automatically fail validation on the new canonical chain, and G2Pool re-evaluates its tip and pushes updated Stratum jobs on the new Grin head.
-- **Bounded storage:** Sharechain objects live in a local LMDB database with a configurable size budget (2 GiB by default). Background garbage collection automatically prunes shares and catalogues that have aged past the active scoring and payout windows so disk usage stays bounded indefinitely.
+- Pool peers speak over framed TCP. Control frames take priority when choosing the next frame to write. A bulk frame already being written finishes first. New shares whose compact proof fits in a small control frame can be pushed directly to peers.
+- Each share refers to a specific Grin block hash. After a reorganization, G2Pool selects work against the new canonical chain and updates Stratum jobs once the new view is ready.
+- The sharechain uses a local LMDB database with a configurable size budget of 2 GiB by default. Garbage collection prunes older objects, subject to the history and references the node still needs.
+
+The daemon also serves local status and withdrawal commands. An optional read-only HTTP API caches its status snapshots for two seconds and refreshes them when requested. See the [operator and miner guide](guide.md) for listener options and wallet commands.

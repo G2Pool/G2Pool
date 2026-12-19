@@ -95,7 +95,3 @@ impl From<&Outcome> for Row {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "payout_tests.rs"]
-mod tests;

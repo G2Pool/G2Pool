@@ -1,4 +1,4 @@
-use crate::{control, daemon, network::seeds::Seed, wallet};
+use crate::{control, daemon, network::seeds::Seed, wallet, Error, Result};
 use clap::{parser::ValueSource, Arg, ArgMatches, Command};
 use grin_util::ZeroingString;
 use std::{
@@ -12,6 +12,7 @@ const MAX_MNEMONIC_INPUT_BYTES: u64 = 4096;
 pub(crate) fn command() -> Command {
     Command::new("g2pool")
         .about("P2Pool implementation for Grin")
+        .version(crate::VERSION)
         .arg(Arg::new("network").long("network").global(true).value_parser(["mainnet", "testnet"]).default_value("mainnet").help("Grin network to join"))
         .arg(Arg::new("data-dir").long("data-dir").global(true).value_name("DIR").value_parser(clap::value_parser!(PathBuf)).help("Override the default local data directory"))
         .arg(Arg::new("wallet-passphrase-file").long("wallet-passphrase-file").global(true).value_name("PATH").value_parser(clap::value_parser!(PathBuf)).help("Read the wallet seed passphrase from a private file"))
@@ -78,7 +79,7 @@ pub(crate) fn config(matches: &ArgMatches) -> crate::Result<daemon::Config> {
     config.wallet_passphrase_file = wallet_passphrase_file(matches).map(Path::to_owned);
     Ok(config)
 }
-fn validate_daemon_options(matches: &ArgMatches) -> anyhow::Result<()> {
+fn validate_daemon_options(matches: &ArgMatches) -> Result<()> {
     if matches.subcommand_name().is_some()
         && [
             "stratum-listen",
@@ -94,12 +95,14 @@ fn validate_daemon_options(matches: &ArgMatches) -> anyhow::Result<()> {
         .iter()
         .any(|arg| matches.value_source(arg) == Some(ValueSource::CommandLine))
     {
-        anyhow::bail!("daemon options apply only when starting the daemon");
+        return Err(Error::Invalid(
+            "daemon options apply only when starting the daemon",
+        ));
     }
     Ok(())
 }
 
-fn read_mnemonic(input: impl BufRead, terminal: bool) -> anyhow::Result<ZeroingString> {
+fn read_mnemonic(input: impl BufRead, terminal: bool) -> Result<ZeroingString> {
     let mut input = input.take(MAX_MNEMONIC_INPUT_BYTES + 1);
     let mut phrase = String::new();
     let read = if terminal {
@@ -109,12 +112,12 @@ fn read_mnemonic(input: impl BufRead, terminal: bool) -> anyhow::Result<ZeroingS
     };
     let phrase = ZeroingString::from(phrase);
     if read? as u64 > MAX_MNEMONIC_INPUT_BYTES {
-        anyhow::bail!("wallet recovery phrase input is too large");
+        return Err(Error::Capacity("wallet recovery phrase input"));
     }
     Ok(phrase)
 }
 
-pub fn run() -> anyhow::Result<()> {
+pub fn run() -> Result<()> {
     let matches = command().get_matches();
     validate_daemon_options(&matches)?;
     match matches.subcommand() {
@@ -122,7 +125,7 @@ pub fn run() -> anyhow::Result<()> {
             let response = control::call(&data_dir(&matches), control::Command::Status)?;
             println!("{}", serde_json::to_string_pretty(&response)?);
             if let control::ResponseResult::Err { message, .. } = response.result {
-                anyhow::bail!(message);
+                return Err(Error::Message(message));
             }
         }
         Some(("wallet", args)) => run_wallet(&matches, args, &data_dir(&matches))?,
@@ -132,7 +135,7 @@ pub fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_wallet(matches: &ArgMatches, args: &ArgMatches, data: &Path) -> anyhow::Result<()> {
+fn run_wallet(matches: &ArgMatches, args: &ArgMatches, data: &Path) -> Result<()> {
     match args.subcommand_name() {
         Some("withdraw") => println!("{}", wallet::payments::cli::run(data)?),
         Some("mnemonic") => {

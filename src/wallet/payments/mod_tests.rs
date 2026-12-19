@@ -1,44 +1,30 @@
 impl<C: NodeClient + 'static> Payments<C> {
-    pub(crate) fn create(data: &std::path::Path, client: C) -> anyhow::Result<Self> {
+    pub(crate) fn create(data: &std::path::Path, client: C) -> crate::Result<Self> {
         Self::create_with_passphrase(data, client, ZeroingString::from(""))
     }
-    pub(crate) fn open(data: &std::path::Path, client: C) -> anyhow::Result<Self> {
+    pub(crate) fn open(data: &std::path::Path, client: C) -> crate::Result<Self> {
         Self::open_with_passphrase(data, client, ZeroingString::from(""))
-    }
-    pub(crate) fn forget_finder_reward(&self) {
-        self.finder_reward
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
     }
 }
 
-use super::{check_payment_weight, wallet_mnemonic, wallet_restore, Payments, MAX_NATIVE_FEE};
+use super::{wallet_mnemonic, wallet_restore, DirectNodeClient, Payments, WithdrawalResult};
 use grin_core::{
-    core::{FeeFields, Transaction},
-    global,
+    core::{hash::Hashed, Block, BlockHeader, Output, Transaction},
+    global, pow,
 };
 
 use grin_core::core::{Transaction as NativeTransaction, TxKernel};
 use grin_util::secp::pedersen::{Commitment, RangeProof};
 use grin_util::ZeroingString;
-use grin_wallet_libwallet::{Error, NodeClient, NodeVersionInfo};
+use grin_wallet_libwallet::{
+    api_impl::{foreign, owner},
+    Error, NodeClient, NodeVersionInfo,
+};
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
-
-struct WalletProxyGuard(Arc<AtomicBool>, Vec<std::thread::JoinHandle<()>>);
-
-impl Drop for WalletProxyGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
-        for thread in self.1.drain(..) {
-            thread.join().unwrap();
-        }
-    }
-}
 
 #[derive(Clone)]
 pub(crate) struct Offline;
@@ -88,30 +74,9 @@ impl NodeClient for Offline {
 }
 
 #[test]
-fn payment_weight_counts_receiver_at_native_boundary() {
-    for chain in [
-        global::ChainTypes::AutomatedTesting,
-        global::ChainTypes::Mainnet,
-    ] {
-        global::set_local_chain_type(chain);
-        let limit = global::max_block_weight() / 2;
-        let base = Transaction::weight_by_iok(0, 2, 1);
-        let input_weight = Transaction::weight_by_iok(1, 2, 1) - base;
-        let inputs = (limit - base) / input_weight;
-        assert!(check_payment_weight(inputs, 1).is_ok());
-        assert!(check_payment_weight(inputs + 1, 1).is_err());
-        assert!(check_payment_weight(u64::MAX, 1).is_err());
-        assert!(check_payment_weight(1, u64::MAX).is_err());
-    }
-    assert_eq!(
-        FeeFields::new(0, MAX_NATIVE_FEE).unwrap().fee(),
-        MAX_NATIVE_FEE
-    );
-    assert!(FeeFields::new(0, MAX_NATIVE_FEE + 1).is_err());
-}
-
-#[test]
 fn wallet_seed_lifecycle_preserves_account_and_files_under_passphrases() {
+    use crate::wallet::lifecycle::WalletSeed;
+
     global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing");
@@ -148,16 +113,38 @@ fn wallet_seed_lifecycle_preserves_account_and_files_under_passphrases() {
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
     }
     assert!(Payments::open_with_passphrase(&restored, Offline, original_passphrase()).is_err());
-    let reopened = Payments::open_with_passphrase(&restored, Offline, restored_passphrase()).unwrap();
+    let reopened =
+        Payments::open_with_passphrase(&restored, Offline, restored_passphrase()).unwrap();
     assert_eq!(reopened.signer().unwrap().account(), account);
-
     let existing = dir.path().join("existing");
     let existing_wallet = crate::wallet::dir(&existing);
     std::fs::create_dir_all(&existing_wallet).unwrap();
     let mnemonic = || ZeroingString::from(format!("{}art", "abandon ".repeat(23)));
     let passphrase = || ZeroingString::from("restore test passphrase");
+    // Grin Wallet 5.5.1 reads this seed file as the zero-entropy mnemonic.
+    let fixture = br#"{
+  "encrypted_seed": "c743df07b8b3d55d671eea46aae64eb6335f2c7020617d480c7ab42a41c9bb776fe70151002adfe2ac18c65a7b6e82c7",
+  "salt": "0001020304050607",
+  "nonce": "08090a0b0c0d0e0f10111213"
+}"#;
+    let seed = WalletSeed::from_mnemonic(&mnemonic()).unwrap();
+    let salt = [0, 1, 2, 3, 4, 5, 6, 7];
+    let nonce = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
+    assert_eq!(seed.encrypt(&passphrase(), salt, nonce).unwrap(), fixture);
+    let imported = dir.path().join("imported");
+    let seed_path = crate::wallet::seed_path(&imported);
+    std::fs::create_dir_all(seed_path.parent().unwrap()).unwrap();
+    crate::secure_file::publish_atomic(&seed_path, fixture, false).unwrap();
+    assert_eq!(
+        &*wallet_mnemonic(&imported, passphrase()).unwrap(),
+        &*mnemonic()
+    );
+
     assert!(wallet_restore(&existing, mnemonic(), passphrase()).is_err());
-    assert!(std::fs::read_dir(&existing_wallet).unwrap().next().is_none());
+    assert!(std::fs::read_dir(&existing_wallet)
+        .unwrap()
+        .next()
+        .is_none());
 
     let fresh = dir.path().join("fresh");
     wallet_restore(&fresh, mnemonic(), passphrase()).unwrap();
@@ -170,55 +157,13 @@ fn wallet_seed_lifecycle_preserves_account_and_files_under_passphrases() {
 #[test]
 fn coinbases_follow_reorgs_without_losing_pending_withdrawal_locks() {
     use crate::node::tests::{native_block, setup};
-    use grin_chain::{Chain, Options};
-    use grin_core::{
-        core::{hash::Hashed, Block, BlockHeader},
-        pow,
-    };
-    use grin_servers::common::adapters::{PoolToChainAdapter, PoolToNetAdapter};
+    use grin_chain::Options;
     use grin_wallet_libwallet::OutputStatus;
-    use std::sync::Arc;
-
-    fn mine_reward(
-        chain: &Chain,
-        parent: &BlockHeader,
-        reward: &crate::wallet::Reward,
-    ) -> BlockHeader {
-        let target = grin_core::consensus::next_difficulty(
-            parent.height + 1,
-            grin_chain::store::DifficultyIter::from(parent.hash(), chain.store()),
-        );
-        let mut block = Block::new(
-            parent,
-            &[],
-            target.difficulty,
-            (reward.output, reward.kernel),
-        )
-        .unwrap();
-        block.header.timestamp = parent.timestamp + chrono::Duration::seconds(60);
-        block.header.pow.secondary_scaling = target.secondary_scaling;
-        chain.set_txhashset_roots(&mut block).unwrap();
-        pow::pow_size(
-            &mut block.header,
-            target.difficulty,
-            global::proofsize(),
-            global::min_edge_bits(),
-        )
-        .unwrap();
-        let header = block.header.clone();
-        chain.process_block(block, Options::MINE).unwrap();
-        header
-    }
 
     let (node, signer, offline, dir) = setup();
     drop(offline);
     let chain = &node.chain;
-    let pool = Arc::new(grin_util::RwLock::new(grin_pool::TransactionPool::new(
-        Default::default(),
-        Arc::new(PoolToChainAdapter::new()),
-        Arc::new(PoolToNetAdapter::new(Default::default())),
-    )));
-    let client = super::DirectNodeClient::new(chain.clone(), pool, Arc::default());
+    let client = direct_client(chain.clone());
     let wallet = Payments::open(dir.path(), client).unwrap();
     let rewards: Vec<_> = (0..3)
         .map(|_| {
@@ -230,7 +175,7 @@ fn coinbases_follow_reorgs_without_losing_pending_withdrawal_locks() {
     let parent = chain.head_header().unwrap();
     let mut original = parent.clone();
     for reward in &rewards {
-        original = mine_reward(chain, &original, reward);
+        original = mine_reward(chain, &original, (reward.output, reward.kernel), &[]);
     }
     let maturity = global::coinbase_maturity();
     for child in 0..maturity as u32 {
@@ -238,7 +183,7 @@ fn coinbases_follow_reorgs_without_losing_pending_withdrawal_locks() {
         original = block.header.clone();
         chain.process_block(block, Options::MINE).unwrap();
     }
-    wallet.refresh().unwrap();
+    wallet.refresh(chain).unwrap();
     let read_output = |reward: &crate::wallet::Reward| {
         let mut lock = wallet.wallet.lock();
         let backend = lock.lc_provider().unwrap().wallet_inst().unwrap();
@@ -272,10 +217,10 @@ fn coinbases_follow_reorgs_without_losing_pending_withdrawal_locks() {
         replacement = block.header.clone();
         chain.process_block(block, Options::MINE).unwrap();
     }
-    let replacement = mine_reward(chain, &replacement, moved);
-    let tip = mine_reward(chain, &replacement, locked);
+    let replacement = mine_reward(chain, &replacement, (moved.output, moved.kernel), &[]);
+    let tip = mine_reward(chain, &replacement, (locked.output, locked.kernel), &[]);
     assert_eq!(chain.head().unwrap().last_block_h, tip.hash());
-    wallet.refresh().unwrap();
+    wallet.refresh(chain).unwrap();
 
     assert!(chain
         .get_unspent(orphaned.output.commitment())
@@ -300,845 +245,414 @@ fn coinbases_follow_reorgs_without_losing_pending_withdrawal_locks() {
         still_locked.mmr_index,
         Some(chain.get_output_pos(&locked.output.commitment()).unwrap() + 1)
     );
-    assert!(wallet.cancel().unwrap());
+    assert!(wallet.cancel(None).unwrap());
     let cancelled = read_output(locked);
     assert_eq!(cancelled.status, OutputStatus::Unspent);
     assert!(!cancelled.eligible_to_spend(tip.height, 1));
 }
 
-struct WithdrawalEnv {
-    _guard: WalletProxyGuard,
-    sender: Payments<grin_wallet_impls::test_framework::LocalWalletClient>,
-    receiver: Payments<grin_wallet_impls::test_framework::LocalWalletClient>,
-    sender_client: grin_wallet_impls::test_framework::LocalWalletClient,
-    sender_dir: std::path::PathBuf,
-    chain: Arc<grin_chain::Chain>,
-    posts: Arc<std::sync::atomic::AtomicUsize>,
-    kernel_lookups: Arc<std::sync::atomic::AtomicUsize>,
-    broadcast: Arc<AtomicBool>,
-    _dir: tempfile::TempDir,
+fn direct_client(chain: Arc<grin_chain::Chain>) -> DirectNodeClient {
+    use grin_servers::common::adapters::{PoolToChainAdapter, PoolToNetAdapter};
+    let pool = Arc::new(grin_util::RwLock::new(grin_pool::TransactionPool::new(
+        Default::default(),
+        Arc::new(PoolToChainAdapter::new()),
+        Arc::new(PoolToNetAdapter::new(Default::default())),
+    )));
+    DirectNodeClient::new(chain, pool, Arc::default())
 }
 
-impl WithdrawalEnv {
-    fn reopen_sender(self) -> Self {
-        let WithdrawalEnv {
-            sender,
-            receiver,
-            sender_client,
-            sender_dir,
-            chain,
-            posts,
-            kernel_lookups,
-            broadcast,
-            _guard,
-            _dir,
-        } = self;
-        drop(sender);
-        let sender = Payments::open(&sender_dir, sender_client.clone()).unwrap();
-        WithdrawalEnv {
-            sender,
-            receiver,
-            sender_client,
-            sender_dir,
-            chain,
-            posts,
-            kernel_lookups,
-            broadcast,
-            _guard,
-            _dir,
-        }
-    }
-}
-
-fn withdrawal_env() -> WithdrawalEnv {
-    use grin_keychain::ExtKeychain;
-    use grin_wallet_impls::{
-        test_framework::{self, LocalWalletClient, WalletProxy},
-        DefaultLCProvider,
-    };
-
-    global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-    global::set_local_accept_fee_base(1);
-    let dir = tempfile::tempdir().unwrap();
-    let mut proxy: WalletProxy<
-        'static,
-        DefaultLCProvider<LocalWalletClient, ExtKeychain>,
-        LocalWalletClient,
-        ExtKeychain,
-    > = WalletProxy::new(dir.path().to_str().unwrap());
-    let sender_dir = dir.path().join("sender");
-    let receiver_dir = dir.path().join("receiver");
-    std::fs::create_dir_all(&sender_dir).unwrap();
-    std::fs::create_dir_all(&receiver_dir).unwrap();
-    let (relay, incoming) = std::sync::mpsc::channel();
-    let sender_client = LocalWalletClient::new("sender", relay);
-    let receiver_client = LocalWalletClient::new("receiver", proxy.tx.clone());
-    let sender = super::Payments::create(&sender_dir, sender_client.clone()).unwrap();
-    let receiver = super::Payments::create(&receiver_dir, receiver_client.clone()).unwrap();
-    let signer = sender.signer().unwrap();
-    proxy.add_wallet(
-        "sender",
-        sender_client.get_send_instance(),
-        sender.wallet.clone(),
-        sender.mask.clone(),
+fn mine_reward(
+    chain: &grin_chain::Chain,
+    parent: &BlockHeader,
+    reward: (Output, TxKernel),
+    txs: &[Transaction],
+) -> BlockHeader {
+    let target = grin_core::consensus::next_difficulty(
+        parent.height + 1,
+        grin_chain::store::DifficultyIter::from(parent.hash(), chain.store()),
     );
-    proxy.add_wallet(
-        "receiver",
-        receiver_client.get_send_instance(),
-        receiver.wallet.clone(),
-        receiver.mask.clone(),
-    );
-    let chain = proxy.chain.clone();
-    let running = proxy.running.clone();
-    let backend = proxy.tx.clone();
-    let sender_response = sender_client.get_send_instance();
-    let thread = std::thread::spawn(move || proxy.run().unwrap());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !running.load(Ordering::Relaxed) {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::yield_now();
-    }
-    let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let observed = posts.clone();
-    let kernel_lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let observed_lookups = kernel_lookups.clone();
-    let alive = running.clone();
-    let broadcast = Arc::new(AtomicBool::new(false));
-    let relay_broadcast = broadcast.clone();
-    let forwarding = std::thread::spawn(move || {
-        while alive.load(Ordering::Relaxed) {
-            match incoming.recv_timeout(std::time::Duration::from_millis(10)) {
-                Ok(mut message)
-                    if message.method == "post_tx" && !relay_broadcast.load(Ordering::Acquire) =>
-                {
-                    observed.fetch_add(1, Ordering::SeqCst);
-                    message.dest = std::mem::replace(&mut message.sender_id, "node".into());
-                    message.body.clear();
-                    sender_response.send(message).unwrap();
-                }
-                Ok(message) if message.method == "get_kernel" => {
-                    observed_lookups.fetch_add(1, Ordering::SeqCst);
-                    backend.send(message).unwrap();
-                }
-                Ok(message) => backend.send(message).unwrap(),
-                Err(_) => {}
-            }
-        }
-    });
-    let guard = WalletProxyGuard(running, vec![thread, forwarding]);
-    let reward = sender
-        .reward(&signer, grin_core::consensus::REWARD)
+    let mut block = Block::new(parent, txs, target.difficulty, reward).unwrap();
+    block.header.timestamp = parent.timestamp + chrono::Duration::seconds(60);
+    block.header.pow.secondary_scaling = target.secondary_scaling;
+    chain.set_txhashset_roots(&mut block).unwrap();
+    pow::pow_size(
+        &mut block.header,
+        target.difficulty,
+        global::proofsize(),
+        global::min_edge_bits(),
+    )
+    .unwrap();
+    let header = block.header.clone();
+    chain
+        .process_block(block, grin_chain::Options::MINE)
         .unwrap();
-    test_framework::add_block_with_reward(&chain, &[], reward.output, reward.kernel);
-    test_framework::award_blocks_to_wallet(
-        &chain,
-        sender.wallet.clone(),
-        sender.mask.as_ref(),
-        5,
+    header
+}
+
+fn fund_wallet<C: NodeClient + 'static>(chain: &grin_chain::Chain, wallet: &Payments<C>) {
+    let signer = wallet.signer().unwrap();
+    for _ in 0..6 {
+        let reward = wallet
+            .reward(&signer, grin_core::consensus::REWARD)
+            .unwrap();
+        mine_reward(
+            chain,
+            &chain.head_header().unwrap(),
+            (reward.output, reward.kernel),
+            &[],
+        );
+    }
+    wallet.refresh(chain).unwrap();
+}
+
+fn mine_payment(chain: &grin_chain::Chain, tx: &Transaction) {
+    let parent = chain.head_header().unwrap();
+    let (keychain, path) = crate::node::tests::native_reward_key(100_000 + parent.height as u32);
+    let reward = grin_core::libtx::reward::output(
+        &keychain,
+        &grin_core::libtx::ProofBuilder::new(&keychain),
+        &path,
+        tx.fee(),
         false,
     )
     .unwrap();
-    sender.refresh().unwrap();
-    assert!(
-        sender
-            .status_snapshot([7; 32], "ready", None)
-            .unwrap()
-            .balance
-            .unwrap()
-            .amount_currently_spendable
-            > 0
-    );
-    WithdrawalEnv {
-        sender,
-        receiver,
-        sender_client,
-        sender_dir,
-        chain,
-        posts,
-        kernel_lookups,
-        broadcast,
-        _guard: guard,
-        _dir: dir,
+    mine_reward(chain, &parent, reward, std::slice::from_ref(tx));
+}
+
+// Simulate the post result while all wallet reads use the embedded chain.
+#[derive(Clone)]
+struct PostClient {
+    direct: DirectNodeClient,
+    posts: Arc<AtomicUsize>,
+    blocked: Arc<AtomicBool>,
+}
+
+impl PostClient {
+    fn new(chain: Arc<grin_chain::Chain>) -> Self {
+        Self {
+            direct: direct_client(chain),
+            posts: Arc::default(),
+            blocked: Arc::default(),
+        }
     }
 }
 
-fn offer_receive_pack(
-    sender: &Payments<grin_wallet_impls::test_framework::LocalWalletClient>,
-    receiver: &Payments<grin_wallet_impls::test_framework::LocalWalletClient>,
+impl NodeClient for PostClient {
+    fn node_url(&self) -> &str {
+        self.direct.node_url()
+    }
+    fn set_node_url(&mut self, url: &str) {
+        self.direct.set_node_url(url);
+    }
+    fn node_api_secret(&self) -> Option<String> {
+        self.direct.node_api_secret()
+    }
+    fn set_node_api_secret(&mut self, secret: Option<String>) {
+        self.direct.set_node_api_secret(secret);
+    }
+    fn post_tx(&self, _: &Transaction, _: bool) -> Result<(), Error> {
+        if self.blocked.load(Ordering::SeqCst) {
+            return Err(Error::ClientCallback("post blocked".into()));
+        }
+        self.posts.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn get_version_info(&mut self) -> Option<NodeVersionInfo> {
+        self.direct.get_version_info()
+    }
+    fn get_chain_tip(&self) -> Result<(u64, String), Error> {
+        self.direct.get_chain_tip()
+    }
+    fn get_kernel(
+        &mut self,
+        excess: &Commitment,
+        min: Option<u64>,
+        max: Option<u64>,
+    ) -> Result<Option<(TxKernel, u64, u64)>, Error> {
+        self.direct.get_kernel(excess, min, max)
+    }
+    fn get_outputs_from_node(
+        &self,
+        outputs: Vec<Commitment>,
+    ) -> Result<HashMap<Commitment, (String, u64, u64)>, Error> {
+        self.direct.get_outputs_from_node(outputs)
+    }
+    fn get_outputs_by_pmmr_index(
+        &self,
+        start: u64,
+        end: Option<u64>,
+        max: u64,
+    ) -> Result<(u64, u64, Vec<(Commitment, RangeProof, bool, u64, u64)>), Error> {
+        self.direct.get_outputs_by_pmmr_index(start, end, max)
+    }
+    fn height_range_to_pmmr_indices(
+        &self,
+        start: u64,
+        end: Option<u64>,
+    ) -> Result<(u64, u64), Error> {
+        self.direct.height_range_to_pmmr_indices(start, end)
+    }
+}
+
+fn offer_receive_pack<S: NodeClient + 'static, R: NodeClient + 'static>(
+    sender: &Payments<S>,
+    receiver: &Payments<R>,
     amount: u64,
 ) -> (
     grin_wallet_libwallet::Slate,
     grin_wallet_libwallet::Slate,
     String,
 ) {
-    let offer = sender.offer(amount).unwrap();
-    let offer_slate = sender
-        .owner
-        .slate_from_slatepack_message(sender.mask.as_ref(), offer, vec![])
-        .unwrap();
-    let foreign = grin_wallet_api::Foreign::new(
+    let WithdrawalResult::AwaitingResponse {
+        slatepack: offer, ..
+    } = sender.offer(amount).unwrap()
+    else {
+        panic!("expected withdrawal offer");
+    };
+    let offer_slate = owner::slate_from_slatepack_message(
+        sender.wallet.clone(),
+        sender.mask.as_ref(),
+        offer,
+        vec![],
+    )
+    .unwrap();
+    let reply = {
+        let mut wallet = receiver.wallet.lock();
+        let backend = wallet.lc_provider().unwrap().wallet_inst().unwrap();
+        foreign::receive_tx(backend, receiver.mask.as_ref(), &offer_slate, None, false).unwrap()
+    };
+    let packed = owner::create_slatepack_message(
         receiver.wallet.clone(),
-        receiver.directory.join("grin-wallet.toml"),
-        receiver.mask.clone(),
+        receiver.mask.as_ref(),
+        &reply,
         None,
-        false,
-    );
-    let reply = foreign.receive_tx(&offer_slate, None, None).unwrap();
-    let packed = receiver
-        .owner
-        .create_slatepack_message(receiver.mask.as_ref(), &reply, None, vec![])
-        .unwrap();
+        vec![],
+    )
+    .unwrap();
     (offer_slate, reply, packed)
 }
 
 #[test]
-fn withdrawal_cancels_invalid_replies_and_recovers_ready_to_post_broadcasts() {
-    let mut env = withdrawal_env();
+fn withdrawal_round_trip_recovers_crashes_and_guards_stale_head() {
+    use grin_wallet_libwallet::{retrieve_txs, SlateState, TxLogEntryType};
 
-    let offer = env.sender.offer(1_000_000_000).unwrap();
-    let offer_slate = env
-        .sender
-        .owner
-        .slate_from_slatepack_message(env.sender.mask.as_ref(), offer, vec![])
+    global::set_local_accept_fee_base(1);
+    let (chain, _, dir) = crate::node::tests::test_chain(None);
+    let sender_dir = dir.path().join("sender");
+    let client = PostClient::new(chain.clone());
+    let mut sender = Payments::create(&sender_dir, client.clone()).unwrap();
+    let receiver =
+        Payments::create(&dir.path().join("receiver"), direct_client(chain.clone())).unwrap();
+    fund_wallet(&chain, &sender);
+
+    let amount = 1_000_000_000;
+    let block = crate::node::tests::chain_block(&chain, &chain.head_header().unwrap(), 99_001);
+    chain
+        .process_block(block, grin_chain::Options::MINE)
         .unwrap();
-    let intent_before = std::fs::read(env.sender.directory.join("intent.json")).unwrap();
-    let wallet_before = env
-        .sender
-        .owner
-        .retrieve_summary_info(env.sender.mask.as_ref(), false, 1)
-        .unwrap()
-        .1;
-    for _ in 0..2 {
-        let status = env
-            .sender
-            .status_snapshot([7; 32], "refreshing", None)
-            .unwrap();
-        let pending = status.withdrawal.unwrap();
-        assert_eq!(pending.amount, 1_000_000_000);
-        assert_eq!(pending.fee, offer_slate.fee_fields.fee());
-        assert_eq!(pending.stage, super::Phase::AwaitingResponse);
-        assert_eq!(pending.id, offer_slate.id.to_string());
-        assert_eq!(
-            std::fs::read(env.sender.directory.join("intent.json")).unwrap(),
-            intent_before
-        );
-    }
-    assert_eq!(
-        env.sender
-            .owner
-            .retrieve_summary_info(env.sender.mask.as_ref(), false, 1)
-            .unwrap()
-            .1,
-        wallet_before
-    );
-    assert_eq!(env.posts.load(Ordering::SeqCst), 0);
-    let mut intent = env.sender.load_intent().unwrap().unwrap().0;
-    intent.response = Some("\0".repeat(super::MAX_SLATEPACK_BYTES));
-    env.sender.save(&intent).unwrap();
-    assert_eq!(
-        env.sender
-            .load_intent()
-            .unwrap()
-            .unwrap()
-            .0
-            .response
-            .unwrap()
-            .len(),
-        super::MAX_SLATEPACK_BYTES
-    );
-    intent.response.as_mut().unwrap().push('\0');
-    assert!(env.sender.save(&intent).is_err());
-    intent.response = None;
-    env.sender.save(&intent).unwrap();
-    let partial_path = env
-        .sender
-        .directory
-        .join("wallet_data/saved_txs")
-        .join(format!("{}.grintx", offer_slate.id));
-    let partial = std::fs::read(&partial_path).unwrap();
-    std::fs::remove_file(&partial_path).unwrap();
-    env.sender.refresh().unwrap();
-    env.sender.rebroadcast().unwrap();
-    std::fs::write(&partial_path, b"invalid encoding").unwrap();
-    env.sender.refresh().unwrap();
-    assert!(!env.sender.rebroadcast().unwrap_err().retry);
-    std::fs::write(&partial_path, partial).unwrap();
-    std::fs::remove_file(&partial_path).unwrap();
-    assert!(env.sender.cancel().unwrap());
-    assert!(!env.sender.directory.join("intent.json").exists());
-    assert!(env
-        .sender
-        .status_snapshot([7; 32], "refreshing", None)
-        .unwrap()
-        .withdrawal
-        .is_none());
+    assert!(sender.offer(amount).is_err());
+    assert!(sender.withdrawal().unwrap().is_none());
+    sender.refresh(&chain).unwrap();
 
-    env.sender.refresh().unwrap();
-    let (offer_slate, mut reply, _) =
-        offer_receive_pack(&env.sender, &env.receiver, 1_000_000_000);
-    reply.participant_data[0].public_blind_excess =
-        offer_slate.participant_data[0].public_blind_excess;
-    let invalid = env
-        .receiver
-        .owner
-        .create_slatepack_message(env.receiver.mask.as_ref(), &reply, None, vec![])
-        .unwrap();
-    assert!(env
-        .sender
-        .finalize(&invalid, &AtomicBool::new(false))
-        .is_err());
-    assert!(!env.sender.directory.join("intent.json").exists());
-
-    env.sender.refresh().unwrap();
-    let (_, reply, packed) = offer_receive_pack(&env.sender, &env.receiver, 1_000_000_000);
-    let (disconnected, receive) = std::sync::mpsc::channel();
-    drop(receive);
-    let relay = std::mem::replace(&mut *env.sender_client.proxy_tx.lock(), disconnected);
-    assert!(env
-        .sender
-        .finalize(&packed, &AtomicBool::new(false))
-        .is_err());
-    assert!(env.sender.load_intent().unwrap().unwrap().0.stage == super::Phase::ReadyToPost);
-    assert!(super::is_signed(
-        &env.sender
-            .stored_transaction(&reply.id.to_string())
-            .unwrap()
-            .unwrap()
-    ));
-    assert!(env.sender.cancel().is_err());
-    let pending_intent = std::fs::read(env.sender.directory.join("intent.json")).unwrap();
-    let first_payment_id = reply.id;
-    let error = env.sender.rebroadcast().unwrap_err();
-    assert!(error.retry);
-    assert_eq!(
-        std::fs::read(env.sender.directory.join("intent.json")).unwrap(),
-        pending_intent,
-        "failed rebroadcast must preserve the signed handoff"
-    );
-    *env.sender_client.proxy_tx.lock() = relay;
-    env.sender.refresh().unwrap();
-    let mut mismatch = env.sender.load_intent().unwrap().unwrap().0;
-    mismatch.finalized = Some("different transaction".into());
-    env.sender.save(&mismatch).unwrap();
-    assert!(env.sender.rebroadcast().is_err());
-    assert!(
-        env.sender.directory.join("intent.json").exists(),
-        "posting must not clear a handoff with mismatched signed identity"
-    );
-    crate::secure_file::publish_atomic(
-        &env.sender.directory.join("intent.json"),
-        &pending_intent,
-        true,
-    )
-    .unwrap();
-    env.sender.rebroadcast().unwrap();
-    assert!(
-        !env.sender.directory.join("intent.json").exists(),
-        "automatic rebroadcast must complete the handoff without interactive finalize"
-    );
-    env.sender.finalize(&packed, &AtomicBool::new(false)).unwrap();
-    let (_, entries) = env
-        .sender
-        .owner
-        .retrieve_txs(
-            env.sender.mask.as_ref(),
-            false,
-            None,
-            Some(reply.id),
-            None,
-        )
-        .unwrap();
-    assert_eq!(
-        entries[0].tx_slate_state,
-        Some(grin_wallet_libwallet::SlateState::Standard3)
-    );
-
-    env.sender.refresh().unwrap();
-    let (_, _reply, packed) = offer_receive_pack(&env.sender, &env.receiver, 1_000_000_000);
-    let mut intent = env.sender.load_intent().unwrap().unwrap().0;
-    intent.response = Some(packed.clone());
-    intent.stage = super::Phase::Finalizing;
-    env.sender.save(&intent).unwrap();
-    let intent_path = env.sender.directory.join("intent.json");
-    let finalizing_intent = std::fs::read(&intent_path).unwrap();
-    env.sender.finalize(&packed, &AtomicBool::new(false)).unwrap();
-    assert!(!intent_path.exists());
-
-    env = env.reopen_sender();
-    assert_eq!(
-        env.sender.resume(&AtomicBool::new(false)).unwrap()["state"],
-        "idle"
-    );
-    env.sender.refresh().unwrap();
-    env.sender.rebroadcast().unwrap();
-    env.broadcast.store(true, Ordering::Release);
-    env.sender.refresh().unwrap();
-    env.sender.rebroadcast().unwrap();
-    assert!(!intent_path.exists());
-    env.sender.refresh().unwrap();
-    let (_, confirmed) = env
-        .sender
-        .owner
-        .retrieve_txs(
-            env.sender.mask.as_ref(),
-            false,
-            None,
-            Some(first_payment_id),
-            None,
-        )
-        .unwrap();
-    assert!(confirmed.iter().any(|entry| entry.confirmed));
-    crate::secure_file::publish_atomic(
-        &env.sender.directory.join("intent.json"),
-        &pending_intent,
-        false,
-    )
-    .unwrap();
-    env.broadcast.store(false, Ordering::Release);
-    let before_posts = env.posts.load(Ordering::SeqCst);
-    env.sender.rebroadcast().unwrap();
-    assert_eq!(env.posts.load(Ordering::SeqCst), before_posts);
-    assert!(
-        !env.sender.directory.join("intent.json").exists(),
-        "confirmed handoff must reconcile even outside the rebroadcast set"
-    );
-    crate::secure_file::publish_atomic(&intent_path, &finalizing_intent, false).unwrap();
-    env.sender.rebroadcast().unwrap();
-    assert_eq!(env.posts.load(Ordering::SeqCst), before_posts);
-    assert!(
-        !intent_path.exists(),
-        "confirmed signing crash is recovered without reposting"
-    );
-    assert_eq!(
-        env.sender.resume(&AtomicBool::new(false)).unwrap()["state"],
-        "idle"
-    );
-    env.receiver.refresh().unwrap();
-    let received = env
-        .receiver
-        .status_snapshot([7; 32], "ready", None)
-        .unwrap();
-    assert_eq!(received.balance.unwrap().total, 2_000_000_000);
-}
-
-#[test]
-fn withdrawal_recovers_interrupted_finalization_and_corrupt_signed_files() {
-    let mut env = withdrawal_env();
-
-    env.sender.refresh().unwrap();
-    let (_, reply, packed) = offer_receive_pack(&env.sender, &env.receiver, 1_000_000_000);
-    let mut intent = env.sender.load_intent().unwrap().unwrap().0;
-    intent.response = Some(packed.clone());
-    intent.stage = super::Phase::Finalizing;
-    env.sender.save(&intent).unwrap();
-    let stored_path = env
-        .sender
-        .directory
-        .join("wallet_data/saved_txs")
-        .join(format!("{}.grintx", reply.id));
-    std::fs::write(&stored_path, b"interrupted native transaction write").unwrap();
-    let (disconnected, receive) = std::sync::mpsc::channel();
-    drop(receive);
-    let relay = std::mem::replace(&mut *env.sender_client.proxy_tx.lock(), disconnected);
-    assert!(env
-        .sender
-        .finalize(&packed, &AtomicBool::new(false))
-        .is_err());
-    assert!(env.sender.load_intent().unwrap().unwrap().0.stage == super::Phase::ReadyToPost);
-    assert!(super::is_signed(
-        &env.sender
-            .stored_transaction(&reply.id.to_string())
-            .unwrap()
-            .unwrap()
-    ));
-    assert!(env.sender.cancel().is_err());
-    let pending_intent = std::fs::read(env.sender.directory.join("intent.json")).unwrap();
-    let error = env.sender.rebroadcast().unwrap_err();
-    assert!(error.retry);
-    assert_eq!(
-        std::fs::read(env.sender.directory.join("intent.json")).unwrap(),
-        pending_intent,
-        "failed rebroadcast must preserve the signed handoff"
-    );
-    *env.sender_client.proxy_tx.lock() = relay;
-    env.sender.refresh().unwrap();
-    env.sender.rebroadcast().unwrap();
-    assert!(
-        !env.sender.directory.join("intent.json").exists(),
-        "automatic recovery completes interrupted signing"
-    );
-    env.sender.finalize(&packed, &AtomicBool::new(false)).unwrap();
-    let first_signed_path = stored_path;
-    let (_, entries) = env
-        .sender
-        .owner
-        .retrieve_txs(
-            env.sender.mask.as_ref(),
-            false,
-            None,
-            Some(reply.id),
-            None,
-        )
-        .unwrap();
-    assert_eq!(
-        entries[0].tx_slate_state,
-        Some(grin_wallet_libwallet::SlateState::Standard3)
-    );
-
-    env.posts.store(0, Ordering::SeqCst);
-    env.sender.refresh().unwrap();
-    let (_, reply, packed) = offer_receive_pack(&env.sender, &env.receiver, 1_000_000_000);
-    let mut intent = env.sender.load_intent().unwrap().unwrap().0;
-    intent.response = Some(packed.clone());
-    intent.stage = super::Phase::Finalizing;
-    env.sender.save(&intent).unwrap();
-    let intent_path = env.sender.directory.join("intent.json");
-    let finalizing_intent = std::fs::read(&intent_path).unwrap();
-    let second_signed_path = env
-        .sender
-        .directory
-        .join("wallet_data/saved_txs")
-        .join(format!("{}.grintx", reply.id));
-    env.sender.rebroadcast().unwrap();
-    assert_eq!(std::fs::read(&intent_path).unwrap(), finalizing_intent);
-    assert_eq!(
-        env.posts.load(Ordering::SeqCst),
-        1,
-        "only the earlier signed withdrawal is posted"
-    );
-    let (_, mut txs) = env
-        .sender
-        .owner
-        .retrieve_txs(
-            env.sender.mask.as_ref(),
-            false,
-            None,
-            Some(reply.id),
-            None,
-        )
-        .unwrap();
-    let unfinished = txs.remove(0);
-    let mask = env.sender.mask.clone();
-    let context = {
-        let mut wallet = env.sender.wallet.lock();
-        wallet
-            .lc_provider()
-            .unwrap()
-            .wallet_inst()
-            .unwrap()
-            .get_private_context(mask.as_ref(), reply.id.as_bytes())
+    let intent_path = sender.directory.join("intent.json");
+    let entry = |sender: &Payments<PostClient>, slate: &grin_wallet_libwallet::Slate| {
+        sender
+            .with_backend(|backend| {
+                let parent = backend.parent_key_id();
+                Ok(
+                    retrieve_txs(backend, None, Some(slate.id), None, Some(&parent), false)?
+                        .remove(0),
+                )
+            })
             .unwrap()
     };
-    env.sender
-        .owner
-        .finalize_tx(mask.as_ref(), &reply)
-        .unwrap();
-    {
-        let parent = unfinished.parent_key_id.clone();
-        let mut wallet = env.sender.wallet.lock();
-        let backend = wallet.lc_provider().unwrap().wallet_inst().unwrap();
-        let mut batch = backend.batch(mask.as_ref()).unwrap();
-        batch.save_tx_log_entry(unfinished, &parent).unwrap();
-        batch
-            .save_private_context(reply.id.as_bytes(), &context)
-            .unwrap();
-        batch.commit().unwrap();
-    }
-    assert!(env.sender.cancel().is_err());
-    env = env.reopen_sender();
-    let second_signed = std::fs::read(&second_signed_path).unwrap();
-    std::fs::copy(&first_signed_path, &second_signed_path).unwrap();
-    let before_posts = env.posts.load(Ordering::SeqCst);
-    assert!(env.sender.rebroadcast().is_err());
-    assert_eq!(std::fs::read(&intent_path).unwrap(), finalizing_intent);
-    assert_eq!(env.posts.load(Ordering::SeqCst), before_posts + 1);
-    std::fs::write(&second_signed_path, second_signed).unwrap();
-    let before_lookups = env.kernel_lookups.load(Ordering::SeqCst);
-    let before_posts = env.posts.load(Ordering::SeqCst);
-    env.sender.rebroadcast().unwrap();
-    assert_eq!(env.kernel_lookups.load(Ordering::SeqCst), before_lookups);
-    assert!(
-        !intent_path.exists(),
-        "automatic recovery completes interrupted signing"
-    );
-    assert_eq!(env.posts.load(Ordering::SeqCst), before_posts + 2);
-    env.sender.finalize(&packed, &AtomicBool::new(false)).unwrap();
-    assert_eq!(env.posts.load(Ordering::SeqCst), before_posts + 2);
 
-    env.sender.refresh().unwrap();
-    let signed_bytes = std::fs::read(&first_signed_path).unwrap();
-    std::fs::write(&first_signed_path, b"invalid encoding").unwrap();
-    let before_posts = env.posts.load(Ordering::SeqCst);
-    let error = env.sender.rebroadcast().unwrap_err();
-    assert!(!error.retry);
-    assert!(env.posts.load(Ordering::SeqCst) > before_posts);
-    let (disconnected, receive) = std::sync::mpsc::channel();
-    drop(receive);
-    let relay = std::mem::replace(&mut *env.sender_client.proxy_tx.lock(), disconnected);
-    let mixed_failure = env.sender.rebroadcast().unwrap_err();
-    *env.sender_client.proxy_tx.lock() = relay;
-    assert!(mixed_failure.retry);
-    std::fs::write(&first_signed_path, signed_bytes).unwrap();
-    assert!(env
-        .sender
+    // A crash after locking inputs but before publishing the offer leaves an orphan.
+    sender.offer(amount).unwrap();
+    let (_, orphan) = sender.load_intent().unwrap().unwrap();
+    std::fs::remove_file(&intent_path).unwrap();
+    drop(sender);
+    sender = Payments::open(&sender_dir, client.clone()).unwrap();
+    assert_eq!(sender.resume().unwrap(), WithdrawalResult::Idle);
+    assert_eq!(
+        entry(&sender, &orphan).tx_type,
+        TxLogEntryType::TxSentCancelled
+    );
+
+    sender.offer(amount).unwrap();
+    let (_, orphan) = sender.load_intent().unwrap().unwrap();
+    std::fs::remove_file(&intent_path).unwrap();
+    let (first, _, packed) = offer_receive_pack(&sender, &receiver, amount);
+    assert_eq!(
+        entry(&sender, &orphan).tx_type,
+        TxLogEntryType::TxSentCancelled
+    );
+    let pending = sender.withdrawal().unwrap().unwrap();
+    assert_eq!(pending.id, first.id.to_string());
+    assert_eq!(pending.amount, amount);
+    assert_eq!(pending.fee, first.fee_fields.fee());
+    assert_eq!(sender.resume().unwrap(), sender.offer(amount).unwrap());
+    assert!(sender.finalize("invalid reply").is_err());
+    assert_eq!(sender.withdrawal().unwrap(), Some(pending));
+
+    client.blocked.store(true, Ordering::SeqCst);
+    assert_eq!(
+        sender.finalize(&packed).unwrap(),
+        WithdrawalResult::Completed
+    );
+    assert!(!intent_path.exists());
+    assert!(!sender.cancel(None).unwrap());
+    assert_eq!(
+        sender.finalize(&packed).unwrap(),
+        WithdrawalResult::NoPendingWithdrawal
+    );
+    assert!(sender.rebroadcast().unwrap_err().1);
+    assert_eq!(
+        entry(&sender, &first).tx_slate_state,
+        Some(SlateState::Standard3)
+    );
+    client.blocked.store(false, Ordering::SeqCst);
+    sender.rebroadcast().unwrap();
+    let first_tx = sender
+        .stored_transaction(&first.id.to_string())
+        .unwrap()
+        .unwrap();
+    assert!(super::is_signed(&first_tx));
+    mine_payment(&chain, &first_tx);
+    sender.refresh(&chain).unwrap();
+    assert!(entry(&sender, &first).confirmed);
+
+    let (_, reply, _) = offer_receive_pack(&sender, &receiver, amount);
+    let intent = sender.load_intent().unwrap().unwrap().0;
+    // Interrupt the SDK after writing the signed transaction and its kernel excess,
+    // before deleting the signing context and advancing the stored slate state.
+    sender
+        .with_backend(|backend| {
+            let context = backend.get_private_context(sender.mask.as_ref(), reply.id.as_bytes())?;
+            owner::finalize_tx(backend, sender.mask.as_ref(), &reply)?;
+            let parent = backend.parent_key_id();
+            let mut entry =
+                retrieve_txs(backend, None, Some(reply.id), None, Some(&parent), false)?.remove(0);
+            entry.tx_slate_state = Some(SlateState::Standard1);
+            let mut batch = backend.batch(sender.mask.as_ref())?;
+            batch.save_tx_log_entry(entry, &parent)?;
+            batch.save_private_context(reply.id.as_bytes(), &context)?;
+            batch.commit()?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(sender.cancel(None).is_err());
+    drop(sender);
+    sender = Payments::open(&sender_dir, client.clone()).unwrap();
+    let before_posts = client.posts.load(Ordering::SeqCst);
+    assert_eq!(sender.resume().unwrap(), WithdrawalResult::Completed);
+    assert!(!intent_path.exists());
+    assert_eq!(client.posts.load(Ordering::SeqCst), before_posts + 1);
+    assert_eq!(
+        entry(&sender, &reply).tx_slate_state,
+        Some(SlateState::Standard3)
+    );
+    assert!(sender
+        .with_backend(|backend| Ok(
+            backend.get_private_context(sender.mask.as_ref(), reply.id.as_bytes())?
+        ))
+        .is_err());
+
+    let tx = sender
         .stored_transaction(&reply.id.to_string())
         .unwrap()
-        .is_some());
-    let before_posts = env.posts.load(Ordering::SeqCst);
-    let before_retry = env.chain.head().unwrap().last_block_h;
-    env.sender.rebroadcast().unwrap();
-    assert!(env.posts.load(Ordering::SeqCst) > before_posts);
-    assert_eq!(env.chain.head().unwrap().last_block_h, before_retry);
-    {
-        let (_, txs) = env
-            .sender
-            .owner
-            .retrieve_txs(
-                env.sender.mask.as_ref(),
-                false,
-                None,
-                Some(reply.id),
-                None,
-            )
-            .unwrap();
-        assert_eq!(
-            txs[0].tx_slate_state,
-            Some(grin_wallet_libwallet::SlateState::Standard3)
-        );
-        let mask = env.sender.mask.clone();
-        let mut wallet = env.sender.wallet.lock();
-        assert!(wallet
-            .lc_provider()
-            .unwrap()
-            .wallet_inst()
-            .unwrap()
-            .get_private_context(mask.as_ref(), reply.id.as_bytes())
-            .is_err());
-    }
-    let (_, info) = env
-        .sender
-        .owner
-        .retrieve_summary_info(env.sender.mask.as_ref(), false, 1)
         .unwrap();
-    assert!(info.amount_locked > 0);
-    assert!(!env.sender.cancel().unwrap());
-    env = env.reopen_sender();
-    assert_eq!(
-        env.sender.resume(&AtomicBool::new(false)).unwrap()["state"],
-        "idle"
-    );
-}
+    let stored_path = sender
+        .directory
+        .join("wallet_data/saved_txs")
+        .join(format!("{}.grintx", reply.id));
+    let signed_bytes = std::fs::read(&stored_path).unwrap();
+    std::fs::write(&stored_path, b"invalid encoding").unwrap();
+    assert!(!sender.rebroadcast().unwrap_err().1);
+    std::fs::write(&stored_path, signed_bytes).unwrap();
+    mine_payment(&chain, &tx);
+    sender.refresh(&chain).unwrap();
+    assert!(entry(&sender, &reply).confirmed);
+    sender.save(&intent).unwrap();
+    let before_posts = client.posts.load(Ordering::SeqCst);
+    sender.rebroadcast().unwrap();
+    assert!(!intent_path.exists());
+    assert_eq!(client.posts.load(Ordering::SeqCst), before_posts);
+    receiver.refresh(&chain).unwrap();
+    let received = receiver.status_snapshot([7; 32], "ready", None).unwrap();
+    assert_eq!(received.balance.unwrap().total, 2 * amount);
 
-#[test]
-fn direct_withdrawal_guards_stale_head_and_derivation_exhaustion() {
-    use crate::node::tests::{chain_block, test_chain};
-    use grin_servers::common::adapters::{PoolToChainAdapter, PoolToNetAdapter};
-    use grin_wallet_impls::test_framework;
-
-    global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-    global::set_local_accept_fee_base(1);
-    let (chain, _profile, dir) = test_chain(None);
-    let pool = Arc::new(grin_util::RwLock::new(grin_pool::TransactionPool::new(
-        Default::default(),
-        Arc::new(PoolToChainAdapter::new()),
-        Arc::new(PoolToNetAdapter::new(Default::default())),
-    )));
-    let client = super::DirectNodeClient::new(chain.clone(), pool, Arc::default());
-    let sender = Payments::create(&dir.path().join("sender"), client).unwrap();
+    sender
+        .with_backend(|backend| {
+            let parent = backend.parent_key_id();
+            let mut batch = backend.batch(sender.mask.as_ref())?;
+            batch.save_child_index(&parent, u32::MAX)?;
+            batch.commit()?;
+            Ok(())
+        })
+        .unwrap();
     let signer = sender.signer().unwrap();
-    let reward = sender.reward(&signer, grin_core::consensus::REWARD).unwrap();
-    test_framework::add_block_with_reward(&chain, &[], reward.output, reward.kernel);
-    test_framework::award_blocks_to_wallet(
-        &chain,
-        sender.wallet.clone(),
-        sender.mask.as_ref(),
-        5,
-        false,
-    )
-    .unwrap();
-    sender.refresh().unwrap();
-    assert!(
-        sender
-            .status_snapshot([7; 32], "ready", None)
-            .unwrap()
-            .balance
-            .unwrap()
-            .amount_currently_spendable
-            > 0
-    );
-
-    let checkpoint = sender.status_snapshot([7; 32], "ready", None).unwrap();
-    let block = chain_block(&chain, &chain.head_header().unwrap(), 99_001);
-    chain.process_block(block, grin_chain::Options::MINE).unwrap();
-    let unchanged = sender.status_snapshot([7; 32], "ready", None).unwrap();
-    assert_eq!(unchanged.native_height, checkpoint.native_height);
-    assert!(unchanged.native_height < chain.head().unwrap().height);
-    assert!(sender.offer(1_000_000_000).is_err());
-    assert!(sender.withdrawal().unwrap().is_none());
-    sender.refresh().unwrap();
-
-    {
-        let mut lock = sender.wallet.lock();
-        let backend = lock.lc_provider().unwrap().wallet_inst().unwrap();
-        let parent = backend.parent_key_id();
-        let mut batch = backend.batch(sender.mask.as_ref()).unwrap();
-        batch.save_child_index(&parent, u32::MAX - 1).unwrap();
-        batch.commit().unwrap();
-    }
-    let start = std::sync::Barrier::new(2);
-    let (reward, offer) = std::thread::scope(|scope| {
-        let reward = scope.spawn(|| {
-            global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-            start.wait();
-            sender.reward(&signer, grin_core::consensus::REWARD)
-        });
-        let offer = scope.spawn(|| {
-            global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-            global::set_local_accept_fee_base(1);
-            start.wait();
-            sender.offer(1_000_000_000)
-        });
-        (reward.join().unwrap(), offer.join().unwrap())
-    });
-    assert_ne!(reward.is_ok(), offer.is_ok());
-}
-
-#[test]
-fn rebuilding_grin_wallet_database_blocks_allocation_until_the_scan_finishes() {
-    use crate::node::tests::test_chain;
-    use grin_servers::common::adapters::{PoolToChainAdapter, PoolToNetAdapter};
-
-    global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-    let (chain, _profile, dir) = test_chain(None);
-    let pool = Arc::new(grin_util::RwLock::new(grin_pool::TransactionPool::new(
-        Default::default(),
-        Arc::new(PoolToChainAdapter::new()),
-        Arc::new(PoolToNetAdapter::new(Default::default())),
-    )));
-    let client = super::DirectNodeClient::new(chain.clone(), pool, Arc::default());
-    let original_dir = dir.path().join("original");
-    let restored_dir = dir.path().join("rebuilt");
-    let original = super::Payments::create(&original_dir, client.clone()).unwrap();
-    let signer = original.signer().unwrap();
-    let existing = original
-        .reward(&signer, grin_core::consensus::REWARD)
-        .unwrap();
-    grin_wallet_impls::test_framework::add_block_with_reward(
-        &chain,
-        &[],
-        existing.output,
-        existing.kernel,
-    );
-    std::fs::create_dir_all(crate::wallet::dir(&restored_dir).join("wallet_data")).unwrap();
-    std::fs::copy(
-        crate::wallet::seed_path(&original_dir),
-        crate::wallet::seed_path(&restored_dir),
-    )
-    .unwrap();
-    drop(original);
-    let restored = super::Payments::open(&restored_dir, client).unwrap();
-    assert_eq!(restored.signer().unwrap().account(), signer.account());
-    assert!(restored
+    assert!(sender
         .reward(&signer, grin_core::consensus::REWARD)
         .is_err());
-    assert!(restored.offer(1_000_000_000).is_err());
-    restored.refresh().unwrap();
-    let recovered = restored.status_snapshot([7; 32], "ready", None).unwrap();
-    assert_eq!(
-        recovered.balance.unwrap().total,
-        grin_core::consensus::REWARD
-    );
-    let next = restored
-        .reward(&signer, grin_core::consensus::REWARD)
-        .unwrap();
-    assert_ne!(next.path, existing.path);
-    assert_ne!(next.output.commitment(), existing.output.commitment());
-    assert!(chain
-        .get_unspent(next.output.commitment())
-        .unwrap()
-        .is_none());
+    assert!(sender.offer(amount).is_err());
+    assert!(sender.withdrawal().unwrap().is_none());
 }
 
 #[test]
 fn reorged_confirmed_withdrawal_keeps_its_coinbase_locked_and_rebroadcasts() {
     use crate::node::tests::{native_block, setup};
     use grin_chain::Options;
-    use grin_core::core::hash::Hashed;
-    use grin_wallet_impls::test_framework::{
-        add_block_with_reward, LocalWalletClient, WalletProxy,
-    };
     use grin_wallet_libwallet::{OutputStatus, TxLogEntryType};
 
     let (node, signer, offline, dir) = setup();
     drop(offline);
     global::set_local_accept_fee_base(1);
     let chain = &node.chain;
-    let mut proxy = WalletProxy::new(dir.path().to_str().unwrap());
-    proxy.chain = chain.clone();
-    let sender_client = LocalWalletClient::new("sender", proxy.tx.clone());
-    let receiver_client = LocalWalletClient::new("receiver", proxy.tx.clone());
-    let sender = Payments::open(dir.path(), sender_client.clone()).unwrap();
-    let receiver = Payments::create(&dir.path().join("receiver"), receiver_client.clone()).unwrap();
-    proxy.add_wallet(
-        "sender",
-        sender_client.get_send_instance(),
-        sender.wallet.clone(),
-        sender.mask.clone(),
-    );
-    proxy.add_wallet(
-        "receiver",
-        receiver_client.get_send_instance(),
-        receiver.wallet.clone(),
-        receiver.mask.clone(),
-    );
-    let running = proxy.running.clone();
-    let thread = std::thread::spawn(move || proxy.run().unwrap());
-    let _proxy = WalletProxyGuard(running, vec![thread]);
+    let client = PostClient::new(chain.clone());
+    let sender = Payments::open(dir.path(), client.clone()).unwrap();
+    let receiver =
+        Payments::create(&dir.path().join("receiver"), direct_client(chain.clone())).unwrap();
     let reward = sender
         .reward(&signer, grin_core::consensus::REWARD)
         .unwrap();
-    add_block_with_reward(chain, &[], reward.output, reward.kernel);
+    mine_reward(
+        chain,
+        &chain.head_header().unwrap(),
+        (reward.output, reward.kernel),
+        &[],
+    );
     for child in 98_000..98_000 + global::coinbase_maturity() as u32 {
         let block = native_block(&node, &chain.head_header().unwrap(), child);
         chain.process_block(block, Options::MINE).unwrap();
     }
-    sender.refresh().unwrap();
+    sender.refresh(chain).unwrap();
     let fork = chain.head_header().unwrap();
-    let offer = sender.offer(1_000_000_000).unwrap();
-    let slate = sender
-        .owner
-        .slate_from_slatepack_message(sender.mask.as_ref(), offer, vec![])
-        .unwrap();
-    let foreign = grin_wallet_api::Foreign::new(
-        receiver.wallet.clone(),
-        receiver.directory.join("grin-wallet.toml"),
-        receiver.mask.clone(),
-        None,
-        false,
-    );
-    let reply = foreign.receive_tx(&slate, None, None).unwrap();
-    let packed = receiver
-        .owner
-        .create_slatepack_message(receiver.mask.as_ref(), &reply, None, vec![])
-        .unwrap();
-    sender.finalize(&packed, &AtomicBool::new(false)).unwrap();
+    let (slate, _, packed) = offer_receive_pack(&sender, &receiver, 1_000_000_000);
+    sender.finalize(&packed).unwrap();
     let tx = sender
         .stored_transaction(&slate.id.to_string())
         .unwrap()
-        .unwrap()
-        .tx
         .unwrap();
     let canonical_kernel = || {
         chain
             .get_kernel_height(&tx.kernels()[0].excess, None, None)
             .unwrap()
     };
+    assert_eq!(client.posts.load(Ordering::SeqCst), 1);
+    mine_payment(chain, &tx);
     assert!(canonical_kernel().is_some());
     let entry = || {
-        let (_, mut entries) = sender
-            .owner
-            .retrieve_txs(sender.mask.as_ref(), false, None, Some(slate.id), None)
-            .unwrap();
+        let (_, mut entries) = owner::retrieve_txs(
+            sender.wallet.clone(),
+            sender.mask.as_ref(),
+            &None,
+            false,
+            None,
+            Some(slate.id),
+            None,
+        )
+        .unwrap();
         assert_eq!(entries.len(), 1);
         entries.remove(0)
     };
@@ -1155,7 +669,7 @@ fn reorged_confirmed_withdrawal_keeps_its_coinbase_locked_and_rebroadcasts() {
             .unwrap()
             .status
     };
-    sender.refresh().unwrap();
+    sender.refresh(chain).unwrap();
     assert!(entry().confirmed);
     assert_eq!(input_status(), OutputStatus::Spent);
 
@@ -1171,17 +685,16 @@ fn reorged_confirmed_withdrawal_keeps_its_coinbase_locked_and_rebroadcasts() {
         .unwrap()
         .is_some());
     assert!(canonical_kernel().is_none());
-    sender.refresh().unwrap();
+    sender.refresh(chain).unwrap();
     assert!(!entry().confirmed);
     assert_eq!(entry().tx_type, TxLogEntryType::TxSent);
     assert_eq!(input_status(), OutputStatus::Locked);
     assert!(sender.offer(1_000_000_000).is_err());
     sender.rebroadcast().unwrap();
-    assert!(
-        canonical_kernel().is_some(),
-        "the wallet proxy mines each post"
-    );
-    sender.refresh().unwrap();
+    assert_eq!(client.posts.load(Ordering::SeqCst), 2);
+    mine_payment(chain, &tx);
+    assert!(canonical_kernel().is_some());
+    sender.refresh(chain).unwrap();
     assert!(entry().confirmed);
     assert_eq!(entry().tx_type, TxLogEntryType::TxSent);
     assert_eq!(input_status(), OutputStatus::Spent);
@@ -1190,7 +703,6 @@ fn reorged_confirmed_withdrawal_keeps_its_coinbase_locked_and_rebroadcasts() {
 #[test]
 fn interrupted_scan_reconciles_committed_outputs_for_each_parent() {
     use grin_keychain::{ExtKeychain, Keychain};
-    use grin_servers::common::adapters::{PoolToChainAdapter, PoolToNetAdapter};
     use grin_util::ToHex;
     use grin_wallet_libwallet::{
         OutputData, OutputStatus, TxLogEntry, TxLogEntryType, WalletInitStatus,
@@ -1198,26 +710,33 @@ fn interrupted_scan_reconciles_committed_outputs_for_each_parent() {
 
     global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
     let (chain, _profile, dir) = crate::node::tests::test_chain(None);
-    let pool = Arc::new(grin_util::RwLock::new(grin_pool::TransactionPool::new(
-        Default::default(),
-        Arc::new(PoolToChainAdapter::new()),
-        Arc::new(PoolToNetAdapter::new(Default::default())),
-    )));
-    let client = super::DirectNodeClient::new(chain.clone(), pool, Arc::default());
+    let client = direct_client(chain.clone());
+    let original_dir = dir.path().join("original");
     let data = dir.path().join("interrupted");
-    let wallet = Payments::create(&data, client.clone()).unwrap();
-    let signer = wallet.signer().unwrap();
+    let original = Payments::create(&original_dir, client.clone()).unwrap();
+    let signer = original.signer().unwrap();
+    std::fs::create_dir_all(crate::wallet::dir(&data).join("wallet_data")).unwrap();
+    std::fs::copy(
+        crate::wallet::seed_path(&original_dir),
+        crate::wallet::seed_path(&data),
+    )
+    .unwrap();
+    drop(original);
+    let wallet = Payments::open(&data, client.clone()).unwrap();
+    assert_eq!(wallet.signer().unwrap().account(), signer.account());
     let value = grin_core::consensus::REWARD;
     let path = ExtKeychain::derive_key_id(3, 0, 0, 49, 0);
     let parent = path.parent_path();
     let reward = signer.reward(value, path.clone()).unwrap();
     let commit = reward.output.commitment();
-    grin_wallet_impls::test_framework::add_block_with_reward(
+    mine_reward(
         &chain,
+        &chain.head_header().unwrap(),
+        (reward.output, reward.kernel),
         &[],
-        reward.output,
-        reward.kernel,
     );
+    assert!(wallet.reward(&signer, value).is_err());
+    assert!(wallet.offer(1_000_000_000).is_err());
     let position = chain.get_unspent(commit).unwrap().unwrap().1;
     let spent = ExtKeychain::derive_key_id(3, 1, 0, 23, 0);
     let ahead = ExtKeychain::derive_key_id(3, 2, 0, 31, 0);
@@ -1230,8 +749,7 @@ fn interrupted_scan_reconciles_committed_outputs_for_each_parent() {
             .save_init_status(WalletInitStatus::InitNeedsScanning)
             .unwrap();
         let log_id = batch.next_tx_log_id(&parent).unwrap();
-        let mut entry =
-            TxLogEntry::new(parent.clone(), TxLogEntryType::ConfirmedCoinbase, log_id);
+        let mut entry = TxLogEntry::new(parent.clone(), TxLogEntryType::ConfirmedCoinbase, log_id);
         entry.confirmed = true;
         entry.amount_credited = value;
         entry.num_outputs = 1;
@@ -1277,9 +795,17 @@ fn interrupted_scan_reconciles_committed_outputs_for_each_parent() {
 
     let resumed = Payments::open(&data, client).unwrap();
     assert!(resumed.reward(&signer, value).is_err());
-    resumed.refresh().unwrap();
+    assert!(resumed.offer(1_000_000_000).is_err());
+    resumed.refresh(&chain).unwrap();
+    let recovered = resumed.status_snapshot([7; 32], "ready", None).unwrap();
+    assert_eq!(recovered.balance.unwrap().total, value);
     let next = resumed.reward(&signer, value).unwrap();
     assert!(next.path.to_path().last_path_index() >= 50);
+    assert_ne!(next.output.commitment(), commit);
+    assert!(chain
+        .get_unspent(next.output.commitment())
+        .unwrap()
+        .is_none());
     let mut lock = resumed.wallet.lock();
     let backend = lock.lc_provider().unwrap().wallet_inst().unwrap();
     assert_eq!(

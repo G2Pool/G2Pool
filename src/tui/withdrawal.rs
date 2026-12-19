@@ -1,5 +1,11 @@
-use super::render::{aligned_field, amount, wrapped_line_count};
-use crate::wallet::payments::{parse_amount, Phase, Withdrawal, WorkerAction, MAX_SLATEPACK_BYTES};
+use super::render::aligned_field;
+use crate::{
+    wallet::{
+        format_amount,
+        payments::{parse_amount, Withdrawal, WithdrawalResult, WorkerAction, MAX_SLATEPACK_BYTES},
+    },
+    Result,
+};
 use crossterm::{
     clipboard::CopyToClipboard,
     event::{Event, KeyCode, KeyModifiers},
@@ -12,11 +18,10 @@ use ratatui::{
     widgets::{Block, Padding, Paragraph, Wrap},
     Frame,
 };
-use ratatui_textarea::TextArea;
 
 enum Editor {
-    Amount(TextArea<'static>),
-    Reply(TextArea<'static>),
+    Amount(String),
+    Reply(String),
 }
 
 #[derive(Default)]
@@ -33,39 +38,17 @@ impl Panel {
         self.editor.is_some() && !self.busy
     }
 
-    pub fn captures_navigation(
-        &self,
-        code: KeyCode,
-        modifiers: KeyModifiers,
-        pending: Option<&Withdrawal>,
-    ) -> bool {
-        self.show_offer
-            && pending.is_some()
-            && !self.editing()
-            && !self.busy
-            && !modifiers.contains(KeyModifiers::SHIFT)
-            && matches!(
-                code,
-                KeyCode::Up
-                    | KeyCode::Down
-                    | KeyCode::PageUp
-                    | KeyCode::PageDown
-                    | KeyCode::Home
-                    | KeyCode::End
-            )
-    }
-
-    pub fn complete(&mut self, result: anyhow::Result<serde_json::Value>) {
+    pub fn complete(&mut self, result: Result<WithdrawalResult>) {
         self.busy = false;
         self.offer_scroll = 0;
         match result {
             Ok(value) => {
                 self.editor = None;
-                self.message = match value["state"].as_str() {
-                    Some("completed") => Some("Withdrawal submitted to Grin. Check the receiving wallet for confirmation."),
-                    Some("cancelled") => Some("Unsigned withdrawal cancelled."),
-                    Some("no_pending_withdrawal" | "idle") => Some("No pending withdrawal."),
-                    _ => None,
+                self.message = match value {
+                    WithdrawalResult::Completed => Some("Withdrawal finalized and saved. G2Pool will retry broadcast until confirmed."),
+                    WithdrawalResult::Cancelled => Some("Unsigned withdrawal cancelled."),
+                    WithdrawalResult::NoPendingWithdrawal | WithdrawalResult::Idle => Some("No pending withdrawal."),
+                    WithdrawalResult::AwaitingResponse { .. } => None,
                 }.map(Line::raw);
             }
             Err(error) => {
@@ -103,9 +86,9 @@ impl Panel {
                         && key.code == KeyCode::Char('s')
                         && key.modifiers.contains(KeyModifiers::CONTROL))
             }) {
-                let value = input.lines().join("\n");
+                let value = input.trim();
                 let action = if is_amount {
-                    match parse_amount(value.trim()) {
+                    match parse_amount(value) {
                         Ok(value) => WorkerAction::Offer(value),
                         Err(error) => {
                             self.message = Some(Line::styled(
@@ -115,64 +98,62 @@ impl Panel {
                             return None;
                         }
                     }
-                } else if value.trim().is_empty() {
+                } else if value.is_empty() {
                     self.message = Some(Line::styled(
                         "Paste the recipient's reply before submitting.",
                         Style::default().fg(Color::Red),
                     ));
                     return None;
                 } else {
-                    WorkerAction::Finalize(value.trim().to_owned())
+                    WorkerAction::Finalize(value.to_owned())
                 };
                 self.message = None;
                 return Some(action);
             }
-            let length = input.lines().iter().map(String::len).sum::<usize>()
-                + input.lines().len().saturating_sub(1);
             let extra = match event {
-                Event::Paste(text) => text.len(),
-                Event::Key(key) => match key.code {
-                    KeyCode::Char(c) => c.len_utf8(),
-                    KeyCode::Enter => 1,
-                    _ => 0,
-                },
-                _ => 0,
+                Event::Paste(text) => text.replace("\r\n", "\n").replace('\r', "\n"),
+                Event::Key(key) if key.code == KeyCode::Backspace => {
+                    input.pop();
+                    return None;
+                }
+                Event::Key(key)
+                    if key.code == KeyCode::Char('u')
+                        && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    input.clear();
+                    return None;
+                }
+                Event::Key(key)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    match key.code {
+                        KeyCode::Char(c) => c.to_string(),
+                        KeyCode::Enter => "\n".into(),
+                        _ => return None,
+                    }
+                }
+                _ => return None,
             };
-            if length.saturating_add(extra) > MAX_SLATEPACK_BYTES {
+            if input.len().saturating_add(extra.len()) > MAX_SLATEPACK_BYTES {
                 self.message = Some(Line::styled(
                     "Input exceeds the Slatepack size limit.",
                     Style::default().fg(Color::Red),
                 ));
-                return None;
-            }
-            match event {
-                Event::Paste(text) => {
-                    input.insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
-                }
-                Event::Key(key) if key.code != KeyCode::Tab => {
-                    input.input(*key);
-                }
-                _ => {}
+            } else {
+                input.push_str(&extra);
+                self.message = None;
             }
             return None;
         }
         match key.map(|key| key.code) {
             Some(KeyCode::Char('w')) if pending.is_none() => {
-                let mut input = TextArea::default();
-                input.set_block(Block::bordered().title("Amount in GRIN"));
-                input.set_placeholder_text("Amount, excluding transaction fee");
-                input.set_cursor_line_style(Style::default());
-                self.editor = Some(Editor::Amount(input));
+                self.editor = Some(Editor::Amount(String::new()));
                 self.message = None;
             }
-            Some(KeyCode::Char('p'))
-                if pending.is_some_and(|pending| pending.stage == Phase::AwaitingResponse) =>
-            {
-                let mut input = TextArea::default();
-                input.set_block(Block::bordered().title("Recipient reply"));
-                input.set_placeholder_text("Paste the reply Slatepack here");
-                input.set_cursor_line_style(Style::default());
-                self.editor = Some(Editor::Reply(input));
+            Some(KeyCode::Char('p')) if pending.is_some() => {
+                self.editor = Some(Editor::Reply(String::new()));
                 self.show_offer = false;
                 self.offer_scroll = 0;
                 self.message = None;
@@ -197,26 +178,14 @@ impl Panel {
                 self.show_offer = !self.show_offer;
                 self.offer_scroll = 0;
             }
-            Some(code)
-                if key.is_some_and(|key| self.captures_navigation(code, key.modifiers, pending)) =>
-            {
-                match code {
-                    KeyCode::Up => self.offer_scroll = self.offer_scroll.saturating_sub(1),
-                    KeyCode::Down => self.offer_scroll = self.offer_scroll.saturating_add(1),
-                    KeyCode::PageUp => self.offer_scroll = self.offer_scroll.saturating_sub(10),
-                    KeyCode::PageDown => self.offer_scroll = self.offer_scroll.saturating_add(10),
-                    KeyCode::Home => self.offer_scroll = 0,
-                    KeyCode::End => self.offer_scroll = u16::MAX,
-                    _ => {}
-                }
+            Some(KeyCode::Char('k')) if self.show_offer && pending.is_some() => {
+                self.offer_scroll = self.offer_scroll.saturating_sub(1);
             }
-            Some(KeyCode::Char('r')) if pending.is_some() => return Some(WorkerAction::Resume),
-            Some(KeyCode::Char('x'))
-                if pending.is_some_and(|pending| {
-                    matches!(pending.stage, Phase::Locking | Phase::AwaitingResponse)
-                }) =>
-            {
-                return Some(WorkerAction::Cancel)
+            Some(KeyCode::Char('j')) if self.show_offer && pending.is_some() => {
+                self.offer_scroll = self.offer_scroll.saturating_add(1);
+            }
+            Some(KeyCode::Char('x')) => {
+                return pending.map(|pending| WorkerAction::Cancel(Some(pending.id.clone())));
             }
             _ => {}
         }
@@ -224,7 +193,8 @@ impl Panel {
     }
 
     pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, pending: Option<&Withdrawal>) {
-        if !self.show_offer || pending.is_none() {
+        self.show_offer &= pending.is_some();
+        if !self.show_offer {
             self.offer_scroll = 0;
         }
         let inner = Block::bordered()
@@ -233,124 +203,94 @@ impl Panel {
         let mut lines = Vec::new();
         if let Some(pending) = pending {
             lines.extend([
-                aligned_field(8, "Amount", amount(pending.amount)),
-                aligned_field(8, "Fee", amount(pending.fee)),
-                aligned_field(8, "Total", amount(pending.amount.saturating_add(pending.fee))),
+                aligned_field(8, "Amount", format_amount(pending.amount)),
+                aligned_field(8, "Fee", format_amount(pending.fee)),
+                aligned_field(
+                    8,
+                    "Total",
+                    format_amount(pending.amount.saturating_add(pending.fee)),
+                ),
             ]);
-            lines.push(Line::raw(match pending.stage {
-                Phase::Locking => "Offer preparation was interrupted. Resume to continue.",
-                Phase::AwaitingResponse => {
-                    "Copy the offer into your receiving wallet, then paste its reply."
-                }
-                Phase::Finalizing => "Finalization was interrupted. Resume the saved withdrawal.",
-                Phase::ReadyToPost => "Signed payment saved. Automatic rebroadcast is active.",
-            }));
+            lines.push(Line::raw(
+                "Copy the offer into your receiving wallet, then paste its reply.",
+            ));
         } else {
             lines.push(Line::raw("Send GRIN to another wallet using Slatepack."));
         }
         let feedback = if self.busy {
-            vec![Line::styled("Working…", Style::default().fg(Color::Cyan))]
+            Some(Line::styled("Working…", Style::default().fg(Color::Cyan)))
         } else {
-            self.message.iter().cloned().collect::<Vec<_>>()
+            self.message.clone()
         };
         let help = if self.busy {
             "You can change tabs while the wallet finishes."
         } else {
-            match &self.editor {
-                Some(Editor::Amount(_)) => "Enter: create offer   Esc: close",
-                Some(Editor::Reply(_)) => "Ctrl+S: submit reply   Esc: close",
-                None if self.show_offer
-                    && pending.is_some_and(|pending| pending.stage == Phase::AwaitingResponse) =>
-                {
-                    "↑/↓: scroll   c: copy   v: hide   p: paste reply   x: cancel"
+            match (&self.editor, pending) {
+                (Some(Editor::Amount(_)), _) => "Enter: create offer   Esc: close",
+                (Some(Editor::Reply(_)), _) => "Ctrl+S: submit reply   Esc: close",
+                (None, Some(_)) if self.show_offer => {
+                    "j/k: scroll   c: copy   v: hide   p: paste reply   x: cancel"
                 }
-                None if self.show_offer && pending.is_some() => {
-                    "↑/↓: scroll   c: copy offer   v: hide   r: resume"
-                }
-                None if pending.is_some_and(|pending| pending.stage == Phase::AwaitingResponse) => {
-                    "c: copy   v: view   p: paste reply   x: cancel"
-                }
-                None if pending.is_some_and(|pending| pending.stage == Phase::Locking) => {
-                    "r: resume   x: cancel"
-                }
-                None if pending.is_some() => "c: copy offer   v: view   r: resume",
-                None => "w: withdraw",
+                (None, Some(_)) => "c: copy   v: view   p: paste reply   x: cancel",
+                (None, None) => "w: withdraw",
             }
         };
-        let height = |lines: &[Line<'_>]| {
-            wrapped_line_count(lines, inner.width, true).min(u16::MAX as usize) as u16
-        };
-        let help_line = [Line::raw(help)];
-        let help_height = height(&help_line).max(1);
-        let feedback_height = height(&feedback);
-        let mut summary_height = height(&lines);
-        if self.editor.is_none() && self.show_offer && pending.is_some() {
-            let max_summary = inner
-                .height
-                .saturating_sub(feedback_height.saturating_add(help_height))
-                .saturating_sub(2);
-            summary_height = summary_height.min(max_summary);
-        }
-        let [summary, editor, feedback_area, _, help_area] = Layout::vertical([
-            Constraint::Length(summary_height),
-            if matches!(self.editor, Some(Editor::Amount(_))) {
-                Constraint::Length(3)
+        let mut footer = vec![Line::styled(help, Style::default().fg(Color::Cyan))];
+        footer.extend(feedback);
+        let summary = Paragraph::new(lines).wrap(Wrap { trim: true });
+        let footer = Paragraph::new(footer).wrap(Wrap { trim: true });
+        let [summary_area, editor, footer_area] = Layout::vertical([
+            Constraint::Max(summary.line_count(inner.width).min(u16::MAX as usize) as u16),
+            Constraint::Min(if self.editor.is_some() || self.show_offer {
+                3
             } else {
-                Constraint::Min(0)
-            },
-            Constraint::Length(feedback_height),
-            if matches!(self.editor, Some(Editor::Amount(_))) {
-                Constraint::Min(0)
-            } else {
-                Constraint::Length(0)
-            },
-            Constraint::Length(help_height),
+                0
+            }),
+            Constraint::Length(footer.line_count(inner.width).min(u16::MAX as usize) as u16),
         ])
         .areas(inner);
-        let mut title = "Withdrawal".to_owned();
-        let offer = if self.editor.is_none() && self.show_offer {
-            pending.map(|pending| {
-                let offer = Text::from(pending.outgoing.as_str());
-                let total = wrapped_line_count(&offer.lines, editor.width, false);
-                let visible = usize::from(editor.height);
-                let max_scroll = total.saturating_sub(visible).min(u16::MAX as usize) as u16;
-                self.offer_scroll = self.offer_scroll.min(max_scroll);
-                if max_scroll > 0 && visible > 0 {
-                    let first = usize::from(self.offer_scroll) + 1;
-                    let last = (usize::from(self.offer_scroll) + visible).min(total);
-                    title = format!("Withdrawal (offer {first}-{last}/{total})");
-                }
-                offer
-            })
-        } else {
-            None
-        };
         frame.render_widget(
             Block::bordered()
-                .title(title)
+                .title("Withdrawal")
                 .padding(Padding::horizontal(1)),
             area,
         );
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), summary);
-        if let Some(Editor::Amount(input) | Editor::Reply(input)) = &self.editor {
-            frame.render_widget(input, editor);
-        } else if let Some(offer) = offer {
-            frame.render_widget(
-                Paragraph::new(offer)
-                    .wrap(Wrap { trim: false })
-                    .scroll((self.offer_scroll, 0)),
-                editor,
-            );
+        frame.render_widget(summary, summary_area);
+        if let Some(input) = &self.editor {
+            let (text, title, placeholder) = match input {
+                Editor::Amount(input) => {
+                    (input, "Amount in GRIN", "Amount, excluding transaction fee")
+                }
+                Editor::Reply(input) => {
+                    (input, "Recipient reply", "Paste the reply Slatepack here")
+                }
+            };
+            let block = if editor.height >= 3 && editor.width >= 3 {
+                Block::bordered().title(title)
+            } else {
+                Block::default()
+            };
+            let content = block.inner(editor);
+            let text = if text.is_empty() {
+                Text::styled(placeholder, Style::default().fg(Color::DarkGray))
+            } else {
+                Text::raw(format!("{text}▏"))
+            };
+            let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+            let scroll = paragraph
+                .line_count(content.width)
+                .saturating_sub(usize::from(content.height))
+                .min(u16::MAX as usize) as u16;
+            frame.render_widget(paragraph.block(block).scroll((scroll, 0)), editor);
+        } else if let Some(pending) = pending.filter(|_| self.show_offer) {
+            let offer = Paragraph::new(pending.outgoing.as_str()).wrap(Wrap { trim: false });
+            let max_scroll = offer
+                .line_count(editor.width)
+                .saturating_sub(usize::from(editor.height))
+                .min(u16::MAX as usize) as u16;
+            self.offer_scroll = self.offer_scroll.min(max_scroll);
+            frame.render_widget(offer.scroll((self.offer_scroll, 0)), editor);
         }
-        frame.render_widget(
-            Paragraph::new(feedback).wrap(Wrap { trim: true }),
-            feedback_area,
-        );
-        frame.render_widget(
-            Paragraph::new(help)
-                .wrap(Wrap { trim: true })
-                .style(Style::default().fg(Color::Cyan)),
-            help_area,
-        );
+        frame.render_widget(footer, footer_area);
     }
 }

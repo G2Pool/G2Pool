@@ -4,121 +4,17 @@ use crate::{
     status::{
         self,
         reporting::Reporting,
-        runtime::{sync_label, WorkerSnapshot},
+        runtime::{MiningSnapshot, WorkerSnapshot},
     },
+    wallet::format_amount,
 };
 use ratatui::{
-    layout::{Constraint, Layout, Rect},
+    layout::{Constraint, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Padding, Paragraph, Tabs, Wrap},
     Frame,
 };
-use std::collections::VecDeque;
-
-pub(super) fn wrapped_line_count(lines: &[Line<'_>], width: u16, trim: bool) -> usize {
-    let max_width = usize::from(width);
-    if max_width == 0 {
-        return 0;
-    }
-    let mut total = 0;
-    let mut pending_ws = VecDeque::new();
-    for line in lines {
-        let mut wrapped = 0usize;
-        let mut line_has_content = false;
-        let mut line_width = 0usize;
-        let mut word_has_content = false;
-        let mut word_width = 0usize;
-        let mut whitespace_width = 0usize;
-        let mut non_whitespace_previous = false;
-        pending_ws.clear();
-
-        for grapheme in line.styled_graphemes(Style::default()) {
-            let is_whitespace = grapheme.symbol != "\u{00a0}"
-                && grapheme.symbol.chars().all(char::is_whitespace);
-            let symbol_width = Span::raw(grapheme.symbol).width();
-            if symbol_width > max_width {
-                continue;
-            }
-
-            let word_found = non_whitespace_previous && is_whitespace;
-            let trimmed_overflow =
-                !line_has_content && trim && word_width + symbol_width > max_width;
-            let whitespace_overflow =
-                !line_has_content && trim && whitespace_width + symbol_width > max_width;
-            let untrimmed_overflow = !line_has_content
-                && !trim
-                && word_width + whitespace_width + symbol_width > max_width;
-
-            if word_found || trimmed_overflow || whitespace_overflow || untrimmed_overflow {
-                if line_has_content || !trim {
-                    if !pending_ws.is_empty() {
-                        line_has_content = true;
-                    }
-                    line_width += whitespace_width;
-                }
-                if word_has_content {
-                    line_has_content = true;
-                }
-                line_width += word_width;
-                pending_ws.clear();
-                whitespace_width = 0;
-                word_width = 0;
-                word_has_content = false;
-            }
-
-            let line_full = line_width >= max_width;
-            let pending_word_overflow =
-                symbol_width > 0 && line_width + whitespace_width + word_width >= max_width;
-            if line_full || pending_word_overflow {
-                let mut remaining_width = max_width.saturating_sub(line_width);
-                wrapped += 1;
-                line_has_content = false;
-                line_width = 0;
-                while let Some(&w) = pending_ws.front() {
-                    if w > remaining_width {
-                        break;
-                    }
-                    whitespace_width -= w;
-                    remaining_width -= w;
-                    pending_ws.pop_front();
-                }
-                if is_whitespace && pending_ws.is_empty() {
-                    continue;
-                }
-            }
-
-            if is_whitespace {
-                whitespace_width += symbol_width;
-                pending_ws.push_back(symbol_width);
-            } else {
-                word_width += symbol_width;
-                word_has_content = true;
-            }
-            non_whitespace_previous = !is_whitespace;
-        }
-
-        if !line_has_content && !word_has_content && !pending_ws.is_empty() && trim {
-            wrapped += 1;
-        }
-        if (line_has_content || !trim) && !pending_ws.is_empty() {
-            line_has_content = true;
-        }
-        if word_has_content {
-            line_has_content = true;
-        }
-        if line_has_content {
-            wrapped += 1;
-        }
-        total += wrapped.max(1);
-    }
-    total
-}
-
-fn field(label: &str, value: impl std::fmt::Display) -> Line<'static> {
-    aligned_field(23, label, value)
-}
-
 pub(super) fn aligned_field(
     width: usize,
     label: &str,
@@ -128,14 +24,6 @@ pub(super) fn aligned_field(
         Span::styled(format!("{label:<width$}"), Style::default().fg(Color::Cyan)),
         Span::raw(value.to_string()),
     ])
-}
-
-pub(super) fn amount(value: u64) -> String {
-    format!(
-        "{}.{:09} GRIN",
-        value / 1_000_000_000,
-        value % 1_000_000_000
-    )
 }
 
 fn short_hash(hex: &str) -> String {
@@ -151,10 +39,6 @@ fn section(title: &str) -> Line<'static> {
         title.to_owned(),
         Style::default().add_modifier(Modifier::BOLD),
     )
-}
-
-fn pool_field(label: &str, value: impl std::fmt::Display) -> Line<'static> {
-    aligned_field(16, label, value)
 }
 
 fn format_age(secs: u64) -> String {
@@ -216,7 +100,7 @@ fn workers_lines(config: &Config, snapshot: &Snapshot) -> Vec<Line<'static>> {
         return vec![
             Line::raw("No miners connected yet."),
             Line::raw(""),
-            pool_field("Stratum", config.stratum),
+            aligned_field(16, "Stratum", config.stratum),
         ];
     }
     let mut lines = vec![Line::styled(
@@ -233,17 +117,20 @@ fn workers_lines(config: &Config, snapshot: &Snapshot) -> Vec<Line<'static>> {
 }
 
 fn pool_lines(config: &Config, snapshot: &Snapshot) -> Vec<Line<'static>> {
-    let job = match &snapshot.job {
-        Ok(job) => {
-            let difficulty = &job["difficulty"];
-            let pool_difficulty = &job["pool_difficulty"];
-            let mut work = format!("Height {} | Diff {difficulty}", job["height"]);
+    let job = match &snapshot.mining {
+        MiningSnapshot::Ready {
+            height,
+            difficulty,
+            pool_difficulty,
+            ..
+        } => {
+            let mut work = format!("Height {height} | Diff {difficulty}");
             if difficulty != pool_difficulty {
                 work.push_str(&format!(" (pool {pool_difficulty})"));
             }
             work
         }
-        Err(reason) => format!("Waiting ({reason})"),
+        MiningSnapshot::Waiting { reason, .. } => format!("Waiting ({reason})"),
     };
     let stratum = &snapshot.stratum;
     let workers = if stratum.workers.is_empty() && stratum.connections == 0 {
@@ -273,34 +160,37 @@ fn pool_lines(config: &Config, snapshot: &Snapshot) -> Vec<Line<'static>> {
     ));
     let mut lines = vec![
         section("Mining"),
-        pool_field("Job", job),
-        pool_field("Workers", workers),
-        pool_field("Shares", shares),
+        aligned_field(16, "Job", job),
+        aligned_field(16, "Workers", workers),
+        aligned_field(16, "Shares", shares),
     ];
 
     let node = snapshot.node.as_ref().ok();
     match node.and_then(|node| node.payout_estimate.as_ref()) {
-        Some(est) if est.forfeited == 0 => lines.push(pool_field(
+        Some(est) if est.forfeited == 0 => lines.push(aligned_field(
+            16,
             "Next payout",
-            format!("{} (if peer wins)", amount(est.payable)),
+            format!("{} (if peer wins)", format_amount(est.payable)),
         )),
         Some(est) => {
-            lines.push(pool_field(
+            lines.push(aligned_field(
+                16,
                 "Next payout",
                 format!(
                     "{} payable | {} forfeited",
-                    amount(est.payable),
-                    amount(est.forfeited)
+                    format_amount(est.payable),
+                    format_amount(est.forfeited)
                 ),
             ));
             for row in est.outcomes.iter().filter(|row| row.code != 0) {
-                lines.push(pool_field(
+                lines.push(aligned_field(
+                    16,
                     &format!("Coupon row {}", row.row),
-                    format!("{} ({})", amount(row.value), row.reason),
+                    format!("{} ({})", format_amount(row.value), row.reason),
                 ));
             }
         }
-        None => lines.push(pool_field("Next payout", "Not yet available")),
+        None => lines.push(aligned_field(16, "Next payout", "Not yet available")),
     }
 
     lines.extend([Line::raw(""), section("Sharechain")]);
@@ -322,10 +212,15 @@ fn pool_lines(config: &Config, snapshot: &Snapshot) -> Vec<Line<'static>> {
                 .map_or_else(|| "None".into(), short_hash)
         };
         lines.extend([
-            pool_field("Pool", format!("{} ({:?})", node.pool_name, config.network)),
-            pool_field("Peers", peers),
-            pool_field("Tip", tip),
-            pool_field(
+            aligned_field(
+                16,
+                "Pool",
+                format!("{} ({:?})", node.pool_name, config.network),
+            ),
+            aligned_field(16, "Peers", peers),
+            aligned_field(16, "Tip", tip),
+            aligned_field(
+                16,
                 "Database",
                 format!(
                     "{:.1} / {:.0} MiB",
@@ -335,7 +230,11 @@ fn pool_lines(config: &Config, snapshot: &Snapshot) -> Vec<Line<'static>> {
             ),
         ]);
     } else {
-        lines.push(pool_field("Network", format!("{:?}", config.network)));
+        lines.push(aligned_field(
+            16,
+            "Network",
+            format!("{:?}", config.network),
+        ));
     }
     let pool_listeners = config
         .pool_listeners
@@ -343,7 +242,8 @@ fn pool_lines(config: &Config, snapshot: &Snapshot) -> Vec<Line<'static>> {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    lines.push(pool_field(
+    lines.push(aligned_field(
+        16,
         "Listeners",
         format!("Pool {pool_listeners} | Stratum {}", config.stratum),
     ));
@@ -352,35 +252,31 @@ fn pool_lines(config: &Config, snapshot: &Snapshot) -> Vec<Line<'static>> {
     lines.extend([Line::raw(""), section("Grin")]);
     if let Some(node) = node {
         lines.extend([
-            pool_field("Sync", &node.native_sync_status),
-            pool_field(
+            aligned_field(16, "Sync", &node.native_sync_status),
+            aligned_field(
+                16,
                 "Head",
                 format!("{} ({})", node.native_height, short_hash(&node.native_head)),
             ),
-            pool_field(
+            aligned_field(
+                16,
                 "Peers",
                 format!("{} connected | P2P {grin_p2p}", node.native_peer_count),
             ),
         ]);
     } else {
-        lines.extend([
-            pool_field("Sync", sync_label(snapshot.sync)),
-            pool_field("Peers", format!("P2P {grin_p2p}")),
-        ]);
+        lines.push(aligned_field(16, "Peers", format!("P2P {grin_p2p}")));
     }
     lines
-}
-
-fn wallet_field(label: &str, value: impl std::fmt::Display) -> Line<'static> {
-    aligned_field(22, label, value)
 }
 
 fn wallet_lines(snapshot: &Snapshot) -> Vec<Line<'static>> {
     let wallet = match &snapshot.wallet {
         Ok(wallet) => wallet,
-        Err(error) => return vec![wallet_field("Wallet unavailable", error)],
+        Err(error) => return vec![aligned_field(22, "Wallet unavailable", error)],
     };
-    let mut lines = vec![wallet_field(
+    let mut lines = vec![aligned_field(
+        22,
         "Verified height",
         if wallet.native_head.is_empty() {
             "Not yet available".into()
@@ -395,7 +291,7 @@ fn wallet_lines(snapshot: &Snapshot) -> Vec<Line<'static>> {
             ("Immature", balance.amount_immature),
             ("Total", balance.total),
         ] {
-            lines.push(wallet_field(name, amount(value)));
+            lines.push(aligned_field(22, name, format_amount(value)));
         }
         for (name, value) in [
             ("Locked", balance.amount_locked),
@@ -410,15 +306,15 @@ fn wallet_lines(snapshot: &Snapshot) -> Vec<Line<'static>> {
             ("Reverted", balance.amount_reverted),
         ] {
             if value > 0 {
-                lines.push(wallet_field(name, amount(value)));
+                lines.push(aligned_field(22, name, format_amount(value)));
             }
         }
-        lines.push(wallet_field("Tracked outputs", wallet.output_count));
+        lines.push(aligned_field(22, "Tracked outputs", wallet.output_count));
     } else {
-        lines.push(wallet_field("Balance", "Not yet available"));
+        lines.push(aligned_field(22, "Balance", "Not yet available"));
     }
     if let Some(error) = &wallet.error {
-        lines.push(wallet_field("Attention", error));
+        lines.push(aligned_field(22, "Attention", error));
     }
     lines
 }
@@ -451,15 +347,15 @@ impl Screen {
             .collect();
         if let Some(snapshot) = snapshot {
             if let Err(error) = &snapshot.node {
-                attention.push(field("Node status", error));
+                attention.push(aligned_field(23, "Node status", error));
             }
             match &snapshot.wallet {
                 Ok(wallet) => {
                     if let Some(error) = &wallet.error {
-                        attention.push(field("Wallet", error));
+                        attention.push(aligned_field(23, "Wallet", error));
                     }
                 }
-                Err(error) => attention.push(field("Wallet", error)),
+                Err(error) => attention.push(aligned_field(23, "Wallet", error)),
             }
             if let Ok(node) = &snapshot.node {
                 match node.free_disk_bytes {
@@ -471,26 +367,19 @@ impl Screen {
                 }
             }
         }
-        let tabs_width = TABS
-            .iter()
-            .map(|title| Line::from(*title).width())
-            .sum::<usize>()
-            + 3 * TABS.len()
-            + 1;
         let attention_width = frame.area().width.saturating_sub(2);
-        let attention_wrapped = if attention.is_empty() {
-            0
-        } else {
-            wrapped_line_count(&attention, attention_width.max(1), true)
-        };
-        let attention_height = if attention.is_empty() {
+        let has_attention = !attention.is_empty();
+        let attention = Paragraph::new(attention).wrap(Wrap { trim: true });
+        let attention_wrapped = attention.line_count(attention_width.max(1));
+        let attention_height = if !has_attention {
             0
         } else {
             let cap = usize::from(frame.area().height / 3).max(3);
             (attention_wrapped + 2).min(cap).min(u16::MAX as usize) as u16
         };
-        let [top, mut body, attention_area] = Layout::vertical([
+        let [top, tabs, body, attention_area] = Layout::vertical([
             Constraint::Length(3),
+            Constraint::Length(1),
             Constraint::Min(0),
             Constraint::Length(attention_height),
         ])
@@ -498,14 +387,6 @@ impl Screen {
         let [header, statuses] = Layout::horizontal([Constraint::Min(0), Constraint::Length(41)])
             .spacing(2)
             .areas(top);
-        if usize::from(header.width) >= tabs_width && body.height > 0 {
-            body = body.union(Rect {
-                x: header.x,
-                y: top.bottom().saturating_sub(1),
-                width: tabs_width as u16,
-                height: 1,
-            });
-        }
         let [mining_area, wallet_area] =
             Layout::horizontal([Constraint::Length(20), Constraint::Length(20)])
                 .spacing(1)
@@ -522,7 +403,7 @@ impl Screen {
             ("stopping", "stopping")
         } else if let Some(snapshot) = snapshot {
             (
-                if snapshot.job.is_ok() {
+                if matches!(snapshot.mining, MiningSnapshot::Ready { .. }) {
                     "work available"
                 } else {
                     "waiting"
@@ -583,14 +464,10 @@ impl Screen {
                 _ => pool_lines(config, snapshot),
             }
         } else {
-            vec![Line::raw(*reporting.phase.read().unwrap_or_else(|e| e.into_inner()))]
+            vec![Line::raw(
+                *reporting.phase.read().unwrap_or_else(|e| e.into_inner()),
+            )]
         };
-        let tabs_area = Rect {
-            width: (tabs_width as u16).min(body.width),
-            height: body.height.min(3),
-            ..body
-        };
-        let [_, body] = Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(body);
         let content = Block::bordered();
         let inner = content.inner(body);
         frame.render_widget(content, body);
@@ -637,40 +514,14 @@ impl Screen {
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
-                )
-                .block(Block::bordered().border_set(ratatui::symbols::border::Set {
-                    bottom_left: "├",
-                    bottom_right: if tabs_area.width == body.width {
-                        "┤"
-                    } else {
-                        "┴"
-                    },
-                    ..ratatui::symbols::border::PLAIN
-                })),
-            tabs_area,
+                ),
+            tabs,
         );
-        if attention.is_empty() {
-            self.warnings_scroll = 0;
-        } else {
-            let inner_height = usize::from(attention_area.height.saturating_sub(2));
-            let max_warnings_scroll = attention_wrapped
-                .saturating_sub(inner_height)
-                .min(u16::MAX as usize) as u16;
-            self.warnings_scroll = self.warnings_scroll.min(max_warnings_scroll);
-            let title = if max_warnings_scroll == 0 || inner_height == 0 {
-                "Warnings".to_owned()
-            } else {
-                let first = usize::from(self.warnings_scroll) + 1;
-                let last =
-                    (usize::from(self.warnings_scroll) + inner_height).min(attention_wrapped);
-                format!("Warnings ({first}-{last}/{attention_wrapped}, [/] scroll)")
-            };
+        if has_attention {
             frame.render_widget(
-                Paragraph::new(attention)
-                    .wrap(Wrap { trim: true })
-                    .scroll((self.warnings_scroll, 0))
+                attention
                     .style(Style::default().fg(Color::Yellow))
-                    .block(Block::bordered().title(title)),
+                    .block(Block::bordered().title("Warnings")),
                 attention_area,
             );
         }

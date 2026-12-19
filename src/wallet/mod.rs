@@ -1,4 +1,13 @@
+mod lifecycle;
 pub mod payments;
+
+pub(crate) fn format_amount(value: u64) -> String {
+    format!(
+        "{}.{:09} GRIN",
+        value / 1_000_000_000,
+        value % 1_000_000_000
+    )
+}
 
 pub(crate) fn dir(data: &std::path::Path) -> std::path::PathBuf {
     data.join("wallet")
@@ -39,7 +48,11 @@ use grin_core::{
 };
 use grin_keychain::{ExtKeychain, Identifier, Keychain, SwitchCommitmentType};
 use grin_util::{secp, static_secp_instance};
-use std::{collections::BTreeSet, sync::Mutex};
+use grin_wallet_libwallet::{NodeClient, WalletBackend};
+use std::{
+    collections::BTreeSet,
+    sync::{atomic::Ordering, Mutex},
+};
 
 pub struct Signer {
     keychain: ExtKeychain,
@@ -53,13 +66,135 @@ pub struct Reward {
     pub kernel: TxKernel,
     pub path: Identifier,
 }
+type FinderReward = (Anchor, u64, Reward);
+
+impl<C: NodeClient + 'static> payments::Payments<C> {
+    pub(crate) fn catalogue_recovery_pending(&self) -> bool {
+        self.pending_catalogue.load(Ordering::Acquire)
+    }
+
+    fn require_catalogue_ready(&self) -> Result<()> {
+        if self.catalogue_recovery_pending() {
+            return Err(Error::Invalid(
+                "wallet is waiting to recover its coupon catalogue",
+            ));
+        }
+        Ok(())
+    }
+
+    fn preserve_catalogue_derivation(
+        &self,
+        account: [u8; 33],
+        floor: u32,
+        recovered_floor: Option<u32>,
+    ) -> crate::Result<()> {
+        if account != self.account {
+            return Err(Error::Invalid("reward signer account"));
+        }
+        let mut finder = self.finder.lock().unwrap_or_else(|e| e.into_inner());
+        self.with_backend(|backend| {
+            let parent = WalletBackend::<C, ExtKeychain>::default_path();
+            let next = backend.current_child_index(&parent)?;
+            let invalidate_below = if next < floor {
+                let mut batch = backend.batch(self.mask.as_ref())?;
+                batch.save_child_index(&parent, floor)?;
+                batch.commit()?;
+                Some(floor)
+            } else {
+                recovered_floor
+            };
+            if finder.as_ref().is_some_and(|(_, _, reward)| {
+                reward.path.parent_path() == parent
+                    && invalidate_below
+                        .is_some_and(|floor| reward.path.to_path().last_path_index() < floor)
+            }) {
+                *finder = None;
+            }
+            Ok(())
+        })
+        .map_err(|error| crate::Error::NativeUnavailable(format!("catalogue derivation: {error}")))
+    }
+
+    fn catalogue_next_child(&self) -> crate::Result<u32> {
+        self.with_backend(|backend| {
+            Ok(backend.current_child_index(&WalletBackend::<C, ExtKeychain>::default_path())?)
+        })
+        .map_err(|error| crate::Error::NativeUnavailable(format!("catalogue derivation: {error}")))
+    }
+
+    fn reserve_reward_paths(&self, count: usize) -> crate::Result<Vec<Identifier>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let (mut path, child, indices) = self
+            .with_backend(|backend| {
+                let (parent, start) = self.require_allocation_ready(backend)?;
+                let end = start
+                    .checked_add(
+                        u32::try_from(count).map_err(|_| Error::Capacity("wallet derivation"))?,
+                    )
+                    .ok_or(Error::Invalid("wallet derivation capacity exhausted"))?;
+                let mut path = parent.to_path();
+                let child = usize::from(path.depth);
+                if child >= path.path.len() {
+                    return Err(Error::Invalid("wallet derivation path is full"));
+                }
+                path.depth += 1;
+                // Use the same default allocator as Grin's change outputs.
+                // Commit every reservation before any proof can leave the wallet.
+                let mut batch = backend.batch(self.mask.as_ref())?;
+                batch.save_child_index(&parent, end)?;
+                batch.commit()?;
+                Ok((path, child, start..end))
+            })
+            .map_err(|error| crate::Error::NativeUnavailable(format!("reward key: {error}")))?;
+        Ok(indices
+            .map(|index| {
+                path.path[child] = index.into();
+                Identifier::from_path(&path)
+            })
+            .collect())
+    }
+    pub fn reward(&self, signer: &Signer, value: u64) -> crate::Result<Reward> {
+        self.require_catalogue_ready()
+            .map_err(|error| crate::Error::NativeUnavailable(error.to_string()))?;
+        let path = self
+            .reserve_reward_paths(1)?
+            .pop()
+            .expect("one reward path");
+        signer.reward(value, path)
+    }
+    pub(crate) fn finder_reward(
+        &self,
+        signer: &Signer,
+        anchor: &crate::codec::Anchor,
+        value: u64,
+    ) -> crate::Result<Reward> {
+        if signer.account() != self.account {
+            return Err(crate::Error::Invalid("finder signer and wallet differ"));
+        }
+        let mut cached = self.finder.lock().unwrap_or_else(|e| e.into_inner());
+        self.require_child_indices_reconciled()
+            .map_err(|error| crate::Error::NativeUnavailable(error.to_string()))?;
+        if let Some((parent, amount, reward)) = cached.as_ref() {
+            if parent == anchor && *amount == value {
+                return Ok(reward.clone());
+            }
+        }
+        // Every job using this reward extends the same native parent. Only
+        // one of those sibling blocks can pay it on a given Grin chain.
+        let reward = self.reward(signer, value)?;
+        *cached = Some((anchor.clone(), value, reward.clone()));
+        Ok(reward)
+    }
+}
+
 pub(crate) struct CataloguePlan {
     pub inventory: Id,
     pub previous: Option<Vec<u8>>,
     pub bytes: Vec<u8>,
     pub objects: Vec<Object>,
     pub(crate) derivation_floor: Option<u32>,
-    pub(crate) reserved_rewards: Option<payments::RewardReservation>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -89,20 +224,13 @@ pub(crate) struct CatalogueDraft {
     stored_floor: Option<u32>,
     recovered_floor: Option<u32>,
     freshness: CatalogueFreshness,
-    work: CatalogueWork,
-}
-enum CatalogueWork {
-    Existing(Vec<u8>),
-    Generate(Box<CatalogueGeneration>),
-}
-struct CatalogueGeneration {
     previous: Option<Vec<u8>>,
     restore_pages: bool,
     pool_id: Id,
     birth: Anchor,
     revision: u64,
     inventory: Inventory,
-    pages: Vec<CouponPage>,
+    pages: Option<Vec<CouponPage>>,
     replacements: Vec<(usize, usize, u64)>,
 }
 impl CatalogueDraft {
@@ -116,45 +244,48 @@ impl CatalogueDraft {
         payments: &payments::Payments<C>,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<CataloguePlan> {
-        if signer.account != self.owner {
+        if signer.account != self.owner || payments.account != self.owner {
             return Err(Error::Invalid("registration draft owner"));
         }
         check()?;
         if let Some(floor) = self.stored_floor.max(self.recovered_floor) {
             payments.preserve_catalogue_derivation(self.owner, floor, self.recovered_floor)?;
         }
-        let generation = match self.work {
-            CatalogueWork::Existing(bytes) => {
-                let mut plan = CataloguePlan::existing(bytes)?;
-                plan.derivation_floor = self
-                    .recovered_floor
-                    .filter(|&floor| self.stored_floor.is_none_or(|previous| floor > previous));
-                if self.stored_floor.is_none() || payments.catalogue_recovery_pending() {
-                    plan.derivation_floor = Some(payments.catalogue_next_child()?);
-                    plan.reserved_rewards = Some(payments.hold_unpublished_rewards(Vec::new()));
-                }
-                return Ok(plan);
+        let Some(mut pages) = self.pages else {
+            let bytes = self.previous.ok_or(Error::View)?;
+            let mut derivation_floor = self
+                .recovered_floor
+                .filter(|&floor| self.stored_floor.is_none_or(|previous| floor > previous));
+            if self.stored_floor.is_none() || payments.catalogue_recovery_pending() {
+                derivation_floor = Some(payments.catalogue_next_child()?);
             }
-            CatalogueWork::Generate(generation) => generation,
+            return Ok(CataloguePlan {
+                inventory: decode::<WalletCatalogue>(&bytes)?.inventory,
+                previous: Some(bytes.clone()),
+                bytes,
+                objects: Vec::new(),
+                derivation_floor,
+            });
         };
-        let CatalogueGeneration {
+        let CatalogueDraft {
             previous,
             restore_pages,
             pool_id,
             birth,
             revision,
             mut inventory,
-            mut pages,
             replacements,
-        } = *generation;
-        // Grin proofs commit amounts and wallet keys. Coupon authorization
-        // binds them to the epoch only when the catalogue is assembled.
-        let amounts: Vec<_> = replacements.iter().map(|&(_, _, value)| value).collect();
-        let mut rewards =
-            payments.prepare_unpublished_rewards(signer, &amounts, &mut check)?;
-        let mut changed = std::collections::BTreeSet::new();
-        for ((page, index, value), (_, reward)) in replacements.into_iter().zip(&rewards.entries) {
-            let coupon = signer.coupon(reward, pool_id, &inventory.epoch, value)?;
+            ..
+        } = self;
+        payments
+            .require_child_indices_reconciled()
+            .map_err(|error| Error::NativeUnavailable(error.to_string()))?;
+        let paths = payments.reserve_reward_paths(replacements.len())?;
+        let mut changed = BTreeSet::new();
+        for ((page, index, value), path) in replacements.into_iter().zip(paths) {
+            check()?;
+            let reward = signer.reward(value, path)?;
+            let coupon = signer.coupon(&reward, pool_id, &inventory.epoch, value)?;
             let coupons = &mut pages[page].coupons.0;
             if index == coupons.len() {
                 coupons.push(coupon);
@@ -188,28 +319,12 @@ impl CatalogueDraft {
             objects.push(descriptor);
         }
         let next_child = payments.catalogue_next_child()?;
-        let reserved_rewards = Some(
-            payments.hold_unpublished_rewards(rewards.entries.drain(..amounts.len()).collect()),
-        );
         Ok(CataloguePlan {
             inventory: iid,
             previous,
             bytes,
             objects,
             derivation_floor: Some(next_child),
-            reserved_rewards,
-        })
-    }
-}
-impl CataloguePlan {
-    fn existing(bytes: Vec<u8>) -> Result<Self> {
-        Ok(Self {
-            inventory: decode::<WalletCatalogue>(&bytes)?.inventory,
-            previous: Some(bytes.clone()),
-            bytes,
-            objects: Vec::new(),
-            derivation_floor: None,
-            reserved_rewards: None,
         })
     }
 }
@@ -261,7 +376,7 @@ impl Signer {
         }
         if wallet_existed {
             // Verified pool history can recover a catalogue even if the local store was lost.
-            payments.wait_for_catalogue_recovery();
+            payments.pending_catalogue.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -466,52 +581,46 @@ impl Signer {
             covered_pages,
         };
         let rows = view.profile.coupon_rows();
-        let pages;
-        let inventory = if let Some(inventory) = inventory {
+        let (inventory, pages) = if let Some(inventory) = inventory {
             let same_head = previous
                 .as_ref()
                 .is_some_and(|registration| registration.birth == view.head);
             // The previous registration already refreshed every present coupon at
             // this exact native anchor. Pending transactions do not change its UTXOs.
             if same_head && previous_bytes.is_some() {
-                return Ok(CatalogueDraft {
-                    owner: self.account,
-                    stored_floor,
-                    recovered_floor,
-                    freshness,
-                    work: CatalogueWork::Existing(previous_bytes.ok_or(Error::View)?),
-                });
-            }
-            pages = inventory
-                .page_keys()
-                .map(|key| decode::<CouponPage>(&store.read(key)?))
-                .collect::<Result<Vec<_>>>()?;
-            if pages
-                .iter()
-                .any(|page| page.coupons.0.len() != usize::from(rows))
-            {
-                return Err(Error::Invalid("wallet inventory page shape"));
-            }
-            let commitments = pages
-                .iter()
-                .flat_map(|page| &page.coupons.0)
-                .map(|coupon| Ok(native::reward(coupon)?.0.commitment()))
-                .collect::<Result<Vec<_>>>()?;
-            let mut presence = view.unspent_many(&view.head, &commitments)?.into_iter();
-            for index in 0..pages.len() {
-                for row in 0..rows {
-                    if presence
-                        .next()
-                        .ok_or(Error::Invalid("wallet presence shape"))?
-                    {
-                        replacements.push((index, usize::from(row), view.profile.face(row)?));
+                (inventory, None)
+            } else {
+                let pages = inventory
+                    .page_keys()
+                    .map(|key| decode::<CouponPage>(&store.read(key)?))
+                    .collect::<Result<Vec<_>>>()?;
+                if pages
+                    .iter()
+                    .any(|page| page.coupons.0.len() != usize::from(rows))
+                {
+                    return Err(Error::Invalid("wallet inventory page shape"));
+                }
+                let commitments = pages
+                    .iter()
+                    .flat_map(|page| &page.coupons.0)
+                    .map(|coupon| Ok(native::reward(coupon)?.0.commitment()))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut presence = view.unspent_many(&view.head, &commitments)?.into_iter();
+                for index in 0..pages.len() {
+                    for row in 0..rows {
+                        if presence
+                            .next()
+                            .ok_or(Error::Invalid("wallet presence shape"))?
+                        {
+                            replacements.push((index, usize::from(row), view.profile.face(row)?));
+                        }
                     }
                 }
+                (inventory, Some(pages))
             }
-            inventory
         } else {
             let count = COUPON_LEAVES_PER_ROW;
-            pages = vec![
+            let pages = vec![
                 CouponPage {
                     coupons: List(vec![])
                 };
@@ -522,11 +631,14 @@ impl Signer {
                     replacements.push((index, usize::from(row), view.profile.face(row)?));
                 }
             }
-            Inventory {
-                owner: self.account,
-                epoch: view.head.clone(),
-                pages: [[0; 32]; COUPON_LEAVES_PER_ROW],
-            }
+            (
+                Inventory {
+                    owner: self.account,
+                    epoch: view.head.clone(),
+                    pages: [[0; 32]; COUPON_LEAVES_PER_ROW],
+                },
+                Some(pages),
+            )
         };
         if !replacements.is_empty() && previous.as_ref().is_some_and(|r| r.birth == view.head) {
             revision = revision
@@ -539,16 +651,14 @@ impl Signer {
             stored_floor,
             recovered_floor,
             freshness,
-            work: CatalogueWork::Generate(Box::new(CatalogueGeneration {
-                restore_pages: previous_bytes.is_none() && previous.is_some(),
-                previous: previous_bytes,
-                pool_id: view.profile.pool_id,
-                birth: view.head.clone(),
-                revision,
-                inventory,
-                pages,
-                replacements,
-            })),
+            restore_pages: previous_bytes.is_none() && previous.is_some(),
+            previous: previous_bytes,
+            pool_id: view.profile.pool_id,
+            birth: view.head.clone(),
+            revision,
+            inventory,
+            pages,
+            replacements,
         })
     }
 }

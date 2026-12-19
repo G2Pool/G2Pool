@@ -919,19 +919,11 @@ async fn run_services(
 
     if let Some(listener) = pool_api {
         let address = listener.local_addr()?;
-        let (cache, refresh_state, reader) = crate::api::initial_cache(&node, &status)?;
+        let service = Arc::new(crate::api::Service::new(node.clone(), status.clone())?);
         runtime.async_workers.push(handle.spawn(crate::api::serve(
             listener,
-            reader,
-            cache,
+            service,
             stop_rx.clone(),
-        )));
-        runtime.async_workers.push(handle.spawn(crate::api::refresh(
-            node.clone(),
-            status.clone(),
-            refresh_state,
-            stop_rx.clone(),
-            config.network,
         )));
         log::info!("Pool API listening on {address}");
     }
