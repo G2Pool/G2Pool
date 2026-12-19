@@ -5,8 +5,6 @@ pub mod peers;
 pub(crate) mod seeds;
 pub(crate) mod transport;
 mod wire;
-#[cfg(test)]
-mod wan_sim_tests;
 use crate::{
     codec::{decode, Anchor, Core, Id},
     consensus::EvaluationProgress,
@@ -21,8 +19,6 @@ use std::{
     sync::{atomic::AtomicBool, Arc, Mutex},
     time::{Duration, Instant},
 };
-#[cfg(test)]
-use std::thread;
 use transport::ConnectionId;
 pub(crate) use transport::{
     DEADLINE as BASE_BULK_REQUEST_TIMEOUT, MAX_BULK_TIMEOUT as BULK_REQUEST_TIMEOUT,
@@ -44,11 +40,6 @@ fn lock(node: &Arc<Mutex<Node>>) -> Result<std::sync::MutexGuard<'_, Node>> {
     node.lock()
         .map_err(|_| Error::Invalid("node sequencer poisoned"))
 }
-#[cfg(test)]
-fn chain_type(node: &Arc<Mutex<Node>>) -> Result<grin_core::global::ChainTypes> {
-    Ok(lock(node)?.profile.network)
-}
-
 fn observe_native_reorg(
     chain: &grin_chain::Chain,
     profile: &crate::native::Profile,
@@ -89,18 +80,6 @@ pub(crate) fn normalize(address: SocketAddr) -> SocketAddr {
         ip => ip,
     };
     SocketAddr::new(ip, address.port())
-}
-
-#[cfg(test)]
-pub fn start(
-    addresses: &[SocketAddr],
-    node: Arc<Mutex<Node>>,
-    stop: Arc<AtomicBool>,
-    max_sessions: usize,
-) -> Result<thread::JoinHandle<Result<()>>> {
-    let (handle, worker) = transport::start(addresses, node.clone(), stop, max_sessions)?;
-    lock(&node)?.transport = Some(handle);
-    Ok(worker)
 }
 
 pub(crate) fn start_on(
@@ -220,11 +199,6 @@ impl Client {
             heads_refresh: HeadsRefresh::Scheduled(Instant::now()),
         }
     }
-    #[cfg(test)]
-    pub fn synchronize(&mut self, node: &Arc<Mutex<Node>>, stop: &AtomicBool) -> Result<usize> {
-        self.synchronize_turns(node, stop, 256)
-    }
-
     pub(super) async fn synchronize_async(
         &mut self,
         node: &Arc<Mutex<Node>>,
@@ -237,20 +211,6 @@ impl Client {
         self.pending.retain(|old| *old != tip);
         self.pending.push_front(tip);
         self.pending.truncate(MAX_TIPS);
-    }
-
-    #[cfg(test)]
-    pub fn synchronize_turns(
-        &mut self,
-        node: &Arc<Mutex<Node>>,
-        stop: &AtomicBool,
-        turns: usize,
-    ) -> Result<usize> {
-        grin_core::global::set_local_chain_type(chain_type(node)?);
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?
-            .block_on(self.synchronize_turns_async(node, stop, turns))
     }
 
     async fn synchronize_turns_async(
@@ -317,16 +277,6 @@ impl Client {
         self.observed_selection
             .filter(|(connection, _)| self.generation == Some(*connection))
     }
-    #[cfg(test)]
-    fn verified_connection(&self, node: &Arc<Mutex<Node>>) -> Result<Option<ConnectionId>> {
-        let Some((connection, tip)) = self.current_observation() else {
-            return Ok(None);
-        };
-        Ok(match tip {
-            Some(tip) => lock(node)?.knows_head(tip).then_some(connection),
-            None => Some(connection),
-        })
-    }
     async fn verified_connection_async(
         &self,
         node: &Arc<Mutex<Node>>,
@@ -363,14 +313,6 @@ impl Client {
             .unwrap_or_else(|error| error.into_inner())
             .bulk_until = Some((connection, Instant::now() + timeout));
         Some(BulkFlight(self.progress.clone()))
-    }
-
-    #[cfg(test)]
-    fn request(&mut self, message: Message, stop: &AtomicBool) -> Result<transport::Packet> {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?
-            .block_on(self.request_async(message, stop))
     }
 
     async fn request_async(

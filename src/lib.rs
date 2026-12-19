@@ -73,19 +73,3 @@ pub fn default_data_dir() -> std::path::PathBuf {
         .map(|dirs| dirs.data_local_dir().to_owned())
         .unwrap_or_else(|| std::path::PathBuf::from(".g2pool"))
 }
-
-#[cfg(test)]
-fn watch_test_stop(
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> tokio::sync::watch::Receiver<bool> {
-    use std::{sync::atomic::Ordering, time::Duration};
-
-    let (tx, rx) = tokio::sync::watch::channel(stop.load(Ordering::Acquire));
-    tokio::spawn(async move {
-        while !stop.load(Ordering::Acquire) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let _ = tx.send(true);
-    });
-    rx
-}

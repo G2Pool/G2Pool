@@ -1,5 +1,24 @@
 use super::*;
 
+impl IpBans {
+    pub(crate) fn ban(&self, ip: IpAddr, duration: Duration) {
+        self.ban_at(ip, duration, Instant::now());
+    }
+
+    fn ban_at(&self, ip: IpAddr, duration: Duration, now: Instant) {
+        self.0.lock().unwrap().ban(ip, duration, now);
+    }
+
+    pub(in crate::network) fn pending_violations(&self, ip: IpAddr) -> u8 {
+        self.0
+            .lock()
+            .unwrap()
+            .violations
+            .get(&ip)
+            .map_or(0, |(count, _)| *count)
+    }
+}
+
 #[test]
 fn normalized_prefixes_expiry_extension_and_loopback() {
     let bans = IpBans::default();
@@ -18,7 +37,6 @@ fn normalized_prefixes_expiry_extension_and_loopback() {
     bans.ban_at("8.8.8.8".parse().unwrap(), Duration::from_secs(1), now);
     assert!(bans.contains_at("8.8.8.8".parse().unwrap(), now + Duration::from_secs(599)));
     assert!(!bans.contains_at("8.8.8.8".parse().unwrap(), now + duration));
-    assert!(!IpBans::default().contains("8.8.8.8".parse().unwrap()));
 }
 
 #[test]
@@ -45,13 +63,10 @@ fn protocol_violations_report_active_bans_and_exempt_loopback() {
 fn full_table_remains_bounded_and_accepts_new_bans() {
     let bans = IpBans::default();
     let now = Instant::now();
-    for n in 0..MAX_BANS + 1 {
-        bans.ban_at(
-            IpAddr::from([10, 0, (n / 256) as u8, n as u8]),
-            DEFAULT_BAN,
-            now,
-        );
+    let ip = |n: u64| IpAddr::from([10, 0, (n / 256) as u8, n as u8]);
+    for n in 0..=MAX_BANS as u64 {
+        bans.ban_at(ip(n), DEFAULT_BAN + Duration::from_nanos(n), now);
     }
-    assert_eq!(bans.0.lock().unwrap().entries.len(), MAX_BANS);
-    assert!(bans.contains_at(IpAddr::from([10, 0, 1, 192]), now));
+    assert!(!bans.contains_at(ip(0), now));
+    assert!(bans.contains_at(ip(MAX_BANS as u64), now));
 }

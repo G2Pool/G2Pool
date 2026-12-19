@@ -116,8 +116,6 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
     let financial = cold.plan(&parent, &view.head, 0).unwrap();
     let mut ranked = validator();
     ranked.seed(target.verified_facts(&view.head).unwrap());
-    // Force a payout walk so it must replay the ranked frame.
-    ranked.reuse_plans = false;
     let replay = ranked.plan(&parent, &view.head, 0).unwrap();
     assert_eq!(replay.record, financial.record);
     assert_eq!(ranked.dependencies().unwrap(), cold.dependencies().unwrap());
@@ -220,9 +218,13 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
     struct Interrupted<'a> {
         store: &'a Store,
         missing: std::cell::Cell<Option<Key>>,
+        staged: std::cell::RefCell<BTreeMap<Key, Arc<[u8]>>>,
     }
     impl Source for Interrupted<'_> {
         fn read(&self, key: Key) -> Result<Arc<[u8]>> {
+            if let Some(bytes) = self.staged.borrow().get(&key).cloned() {
+                return Ok(bytes);
+            }
             if self.missing.get() == Some(key) {
                 return Err(Error::Unavailable(key));
             }
@@ -238,43 +240,82 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
     let interrupted = Interrupted {
         store: &target.store,
         missing: std::cell::Cell::new(Some(missing)),
+        staged: std::cell::RefCell::new(BTreeMap::new()),
     };
-    let mut validator =
-        Validator::bounded(&interrupted, &view, target.limits.clone(), target.cancel.clone());
-    assert!(matches!(
-        validator.settlement_for(&work),
-        Err(Error::Unavailable(key)) if key == missing
-    ));
-    let inputs = validator.payout_inputs.as_ref().unwrap();
-    assert_eq!(inputs.entries.len(), rows.len());
-    assert!(!inputs.inventories.is_empty());
-    assert!(inputs.inventories.len() < inputs.entries.len());
-    validator.traces.clear();
-    interrupted.missing.set(None);
-    let settlement = validator.settlement_for(&work).unwrap();
-    assert!(validator.payout_inputs.is_none());
-    let certificate = Trace::join(validator.traces.iter().cloned());
-    let mut replay =
-        Validator::bounded(&target.store, &view, target.limits.clone(), target.cancel.clone());
-    replay.seed(&validator.facts);
-    replay.require(&certificate).unwrap();
+    let mut session = Session::new(work.id(), view.head.clone(), target.profile.pool_id);
+    let first_missing = loop {
+        match session
+            .poll(
+                &interrupted,
+                &view,
+                target.limits.clone(),
+                target.cancel.clone(),
+                1_024,
+            )
+            .unwrap()
+        {
+            EvaluationProgress::Missing(key) => break key,
+            EvaluationProgress::Pending => session.clear_native_winner(),
+            EvaluationProgress::Ready(_) => panic!("evaluated before missing dependency"),
+            EvaluationProgress::Known => panic!("unexpected known evaluation"),
+        }
+    };
+    assert_eq!(first_missing, missing);
+    let staged = crate::storage::Object::new(missing, target.store.read(missing).unwrap()).unwrap();
+    interrupted
+        .staged
+        .borrow_mut()
+        .insert(staged.key, staged.bytes);
+    let resumed = loop {
+        match session
+            .poll(
+                &interrupted,
+                &view,
+                target.limits.clone(),
+                target.cancel.clone(),
+                1_024,
+            )
+            .unwrap()
+        {
+            EvaluationProgress::Ready(result) => break result,
+            EvaluationProgress::Pending => session.clear_native_winner(),
+            EvaluationProgress::Missing(key) => panic!("unstaged dependency {key:?}"),
+            EvaluationProgress::Known => panic!("unexpected known evaluation"),
+        }
+    };
+    let mut cold_session =
+        Session::new(work.id(), view.head.clone(), target.profile.pool_id);
+    let expected = loop {
+        match cold_session
+            .poll(
+                &target.store,
+                &view,
+                target.limits.clone(),
+                target.cancel.clone(),
+                1_024,
+            )
+            .unwrap()
+        {
+            EvaluationProgress::Ready(result) => break result,
+            EvaluationProgress::Pending => cold_session.clear_native_winner(),
+            EvaluationProgress::Missing(key) => panic!("missing dependency {key:?}"),
+            EvaluationProgress::Known => panic!("unexpected known evaluation"),
+        }
+    };
+    assert_eq!(resumed.tip, expected.tip);
+    assert_eq!(resumed.anchor, expected.anchor);
+    assert_eq!(resumed.primary, expected.primary);
+    assert_eq!(resumed.required, expected.required);
+    let resumed_facts = session.facts();
+    let expected_facts = cold_session.facts();
     assert_eq!(
-        replay.dependencies().unwrap(),
-        validator.dependencies().unwrap()
+        resumed_facts
+            .financial()
+            .map(|financial| &financial.record),
+        expected_facts
+            .financial()
+            .map(|financial| &financial.record),
     );
-    let expected = financial.settle(work.job.account);
-    assert_eq!(settlement.finder, expected.finder);
-    // Grin's Output equality ignores rangeproof bytes.
-    for ((actual_output, actual_kernel), (expected_output, expected_kernel)) in
-        settlement.coupons.iter().zip(&expected.coupons)
-    {
-        assert_eq!(
-            native::native_bytes(actual_output).unwrap(),
-            native::native_bytes(expected_output).unwrap()
-        );
-        assert_eq!(actual_kernel, expected_kernel);
-    }
-    assert_eq!(settlement.coupons.len(), expected.coupons.len());
     let (tip, _) = crate::node::tests::share(&mut target, &signer, &payments);
     let view = target.view().unwrap();
     let mut warm = Validator::bounded(

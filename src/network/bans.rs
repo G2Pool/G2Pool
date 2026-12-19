@@ -51,16 +51,6 @@ impl IpBans {
         entries.contains_key(&key(ip))
     }
 
-    #[cfg(test)]
-    pub(crate) fn ban(&self, ip: IpAddr, duration: Duration) {
-        self.ban_at(ip, duration, Instant::now());
-    }
-
-    #[cfg(test)]
-    fn ban_at(&self, ip: IpAddr, duration: Duration, now: Instant) {
-        self.0.lock().unwrap().ban(ip, duration, now);
-    }
-
     pub(super) fn record_protocol_violation(&self, ip: IpAddr, reason: &str) -> bool {
         let ip = normalize(ip);
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -91,16 +81,6 @@ impl IpBans {
         }
         log::warn!("peer {ip}: {reason}; connection closed ({count}/{PROTOCOL_VIOLATION_BAN_THRESHOLD})");
         false
-    }
-
-    #[cfg(test)]
-    pub(super) fn pending_violations(&self, ip: IpAddr) -> u8 {
-        self.0
-            .lock()
-            .unwrap()
-            .violations
-            .get(&ip)
-            .map_or(0, |(count, _)| *count)
     }
 }
 

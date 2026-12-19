@@ -206,18 +206,6 @@ impl Preparation {
             native_sync: node.native_sync.clone(),
         })
     }
-    #[cfg(test)]
-    pub(crate) fn run<C: grin_wallet_libwallet::NodeClient + 'static>(
-        self,
-        wallet: &Signer,
-        payments: &crate::wallet::payments::Payments<C>,
-        select_transactions: impl FnMut(&native::View<'_>, u64, usize, bool) -> Result<Transaction>,
-    ) -> Result<Prepared> {
-        Ok(self
-            .prepare(wallet, payments, None, select_transactions)?
-            .expect("a new template was requested"))
-    }
-
     fn prepare<C: grin_wallet_libwallet::NodeClient + 'static>(
         self,
         wallet: &Signer,
@@ -301,8 +289,6 @@ impl Preparation {
                 limits: &self.limits,
                 cancel: &self.cancel,
                 facts: self.facts.as_ref(),
-                #[cfg(test)]
-                selection_cap: MAX_JOB_UNCLES,
             },
             &check_selection,
         )?;
@@ -577,11 +563,6 @@ impl Template {
             .filter(move |object| winner || object.key.kind != Kind::Transaction)
     }
 
-    #[cfg(test)]
-    pub(crate) fn native_target(&self) -> u64 {
-        self.native_target
-    }
-
     pub(crate) fn prepare_unpublished<C: grin_wallet_libwallet::NodeClient + 'static>(
         node: &std::sync::Arc<std::sync::Mutex<Node>>,
         wallet: &Signer,
@@ -609,15 +590,6 @@ impl Template {
                 .as_ref()
                 .is_some_and(|head| head.contains(key))
     }
-    #[cfg(test)]
-    pub fn pins(&self) -> BTreeSet<Key> {
-        self.parent_dependencies
-            .iter()
-            .flat_map(|head| head.keys())
-            .chain(self.dependencies.iter().copied())
-            .chain(self.share_material(&self.block.header).map(|object| object.key))
-            .collect()
-    }
 }
 #[derive(Debug)]
 pub struct Submitted {
@@ -636,8 +608,6 @@ struct UncleBudget<'a> {
     limits: &'a crate::limits::Limits,
     cancel: &'a std::sync::Arc<std::sync::atomic::AtomicBool>,
     facts: Option<&'a crate::consensus::Facts>,
-    #[cfg(test)]
-    selection_cap: usize,
 }
 
 fn uncles(
@@ -721,8 +691,6 @@ fn uncles(
         }
     }
     let cap = MAX_JOB_UNCLES;
-    #[cfg(test)]
-    let cap = cap.min(budget.selection_cap);
     for id in candidates {
         // Candidates are in canonical order. Stop once the list is full.
         if uncles.len() == cap {

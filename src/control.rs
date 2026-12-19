@@ -1,7 +1,5 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
 use std::{
     fs,
     io::{self, BufRead, BufReader, Write},
@@ -164,18 +162,6 @@ async fn serve_connection(
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
     Ok(())
-}
-
-#[cfg(test)]
-pub fn serve(
-    listener: Listener,
-    stop: Arc<AtomicBool>,
-    handler: impl Fn(Request) -> Response + Send + Sync + 'static,
-) -> Result<()> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async { serve_async(listener, crate::watch_test_stop(stop), handler).await })
 }
 
 pub(crate) async fn serve_async(

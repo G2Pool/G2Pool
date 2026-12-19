@@ -57,8 +57,12 @@ fn corrupt_serving_material_is_not_disguised_as_missing() {
 
 #[test]
 fn keyed_reply_reserves_only_the_payloads_it_can_serve() {
-    use crate::codec::{Blob, TxOnly};
-    let (mut node, _, _, _dir) = crate::node::tests::setup();
+    use crate::{
+        codec::{Blob, TxOnly},
+        storage::{StorageLimits, Store},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("pool"), [1; 32], StorageLimits::default()).unwrap();
     let transaction = |byte, len| {
         Object::content(&TxOnly {
             native: Blob(vec![byte; len]),
@@ -76,8 +80,8 @@ fn keyed_reply_reserves_only_the_payloads_it_can_serve() {
     let size = base + 2 * wire::OBJECT_LENGTH_BYTES + first.bytes.len() + small.bytes.len();
     let expected = [first.key, small.key];
     let skipped = deferred.key;
-    node.store.stage(&[first, deferred, small]).unwrap();
-    let snapshot = node.store.read_source().unwrap().open().unwrap();
+    store.stage(&[first, deferred, small]).unwrap();
+    let snapshot = store.read_source().unwrap().open().unwrap();
     let reply = serve_keyed(&snapshot, keys.clone(), size).unwrap();
     reply.validate_reply(&Message::Get(keys)).unwrap();
     assert_eq!(reply.encode().unwrap().len(), size);

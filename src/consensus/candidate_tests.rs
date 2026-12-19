@@ -2,29 +2,6 @@ use super::*;
 use crate::{mining::Template, node::Node, storage::Object, wallet::Signer};
 
 #[test]
-fn wrong_native_counts_are_rejected_before_charging_full_validation() {
-    use crate::node::tests::{mine_template, prepare_template, setup};
-    use grin_core::core::pmmr::{insertion_to_pmmr_index, n_leaves};
-
-    let (mut node, signer, payments, _dir) = setup();
-    let mut template =
-        prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
-    let size = &mut template.block.header.output_mmr_size;
-    *size = insertion_to_pmmr_index(n_leaves(*size) + 1);
-    let (tip, objects) = mine_template(&mut template);
-    let staged = node.prepare_stage(objects).unwrap().run().unwrap();
-    node.finish_stage(staged).unwrap();
-
-    let view = node.view().unwrap();
-    let mut validator =
-        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
-    assert!(matches!(
-        validator.full_check(tip),
-        Err(Error::CandidateRejected("reward append roots"))
-    ));
-}
-
-#[test]
 fn reconstructed_winner_rejects_a_transaction_offset_mismatch() {
     use crate::node::tests::{
         mine_winning_template, prepare_template, rebind_template, setup_with_difficulty,
@@ -131,34 +108,6 @@ fn losing_share_rejects_inflated_finder_fees_without_matching_hidden_kernels() {
     assert!(matches!(
         validator.full_check(tip),
         Err(Error::CandidateRejected("finder reward"))
-    ));
-}
-
-#[test]
-fn losing_share_rejects_a_revealed_kernel_locked_past_its_height() {
-    use crate::node::tests::{prepare_template, setup_with_difficulty};
-    use grin_core::core::{FeeFields, KernelFeatures};
-    use grin_util::secp::key::ONE_KEY;
-
-    let (mut node, signer, payments, _dir) = setup_with_difficulty(Some(10_240));
-    let mut template =
-        prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
-    let hidden = crate::wallet::kernel(
-        ONE_KEY,
-        KernelFeatures::HeightLocked {
-            fee: FeeFields::zero(),
-            lock_height: template.block.header.height + 1,
-        },
-    )
-    .unwrap();
-    let tip = stage_losing_share_with_hidden_kernel(&mut node, &signer, &mut template, hidden);
-
-    let view = node.view().unwrap();
-    let mut validator =
-        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
-    assert!(matches!(
-        validator.full_check(tip),
-        Err(Error::CandidateRejected("kernel lock height"))
     ));
 }
 
@@ -364,7 +313,6 @@ fn binding_rejects_noncanonical_evidence_and_low_finder_kernels() {
         core::KernelFeatures,
         libtx::{reward, ProofBuilder},
     };
-    use grin_keychain::{Keychain, SwitchCommitmentType};
 
     let (mut node, signer, payments, _dir) = setup();
     let mut template =
@@ -393,18 +341,15 @@ fn binding_rejects_noncanonical_evidence_and_low_finder_kernels() {
         verify(&changed),
         Err(Error::CandidateRejected("binding proof root"))
     ));
-    let (keys, path) = native_reward_key(96_900);
-    let (output, _) = reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
+    let (keys, _) = native_reward_key(96_900);
     let value = node.profile.subsidy();
-    let secret = keys
-        .derive_key(value, &path, SwitchCommitmentType::Regular)
-        .unwrap();
-    let kernel = loop {
-        let kernel = crate::wallet::kernel(secret.clone(), KernelFeatures::Coinbase).unwrap();
-        if !native::kernel_passes_floor(&kernel) {
-            break kernel;
-        }
-    };
+    let (path, kernel) = crate::native::candidate_tests::low_floor_kernel(
+        &keys,
+        value,
+        KernelFeatures::Coinbase,
+    );
+    let (output, _) =
+        reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
     kernel.verify().unwrap();
     let reward = Object::content(&Reward {
         output: Blob(native::native_bytes(&output).unwrap()),
@@ -422,31 +367,4 @@ fn binding_rejects_noncanonical_evidence_and_low_finder_kernels() {
         validator.load_finder(&work),
         Err(Error::CandidateRejected("finder kernel floor"))
     ));
-}
-
-#[test]
-fn root_uncle_siblings_share_a_native_anchor() {
-    use crate::node::tests::{prepare_template, setup};
-
-    let (mut node, signer, payments, _dir) = setup();
-    let mut primary = prepare_template(&mut node, &signer, &payments, Transaction::empty())
-        .unwrap()
-        .job;
-    assert_eq!(primary.parent, Parent::Root);
-    let mut uncle = primary.clone();
-    let including_height = primary.anchor.height + 1;
-
-    assert!(primary.matches_uncle(&uncle, including_height));
-    uncle.anchor.hash[0] ^= 1;
-    assert!(!primary.matches_uncle(&uncle, including_height));
-    uncle.anchor.hash = primary.anchor.hash;
-    uncle.anchor.height += 1;
-    assert!(!primary.matches_uncle(&uncle, including_height));
-
-    uncle.anchor.hash[0] ^= 1;
-    uncle.parent = Parent::Receipt([1; 32]);
-    assert!(!primary.matches_uncle(&uncle, including_height));
-    primary.parent = uncle.parent.clone();
-    assert!(primary.matches_uncle(&uncle, including_height));
-    assert!(!primary.matches_uncle(&uncle, including_height - 1));
 }

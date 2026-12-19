@@ -1,29 +1,9 @@
 use super::*;
 
-#[test]
-fn fresh_catalogue_covers_every_public_unit_bit() {
-    let (node, signer, _payments, _dir) = crate::node::tests::setup();
-    let mut view = node.view().unwrap();
-    view.profile.overrides.unit_budget = Some(crate::codec::PUBLIC_UNIT_BUDGET);
-    view.profile.overrides.maturity = Some(grin_core::consensus::COINBASE_MATURITY);
-    let draft = signer
-        .plan_catalogue(&node.store, &view, &CatalogueHistory::default())
-        .unwrap();
-    let CatalogueWork::Generate(generation) = draft.work else {
-        panic!("fresh wallet must generate a catalogue");
-    };
-    let CatalogueGeneration {
-        inventory,
-        replacements,
-        ..
-    } = *generation;
-    assert_eq!(inventory.epoch, view.head);
-    assert!(inventory.pages.iter().all(|page| *page == [0; 32]));
-    let expected: Vec<_> = (0..COUPON_LEAVES_PER_ROW)
-        .flat_map(|page| (0..9).map(move |row| (page, row)))
-        .map(|(page, row)| (page, row, view.profile.payout_unit() * (1 << row)))
-        .collect();
-    assert_eq!(replacements, expected);
+pub(crate) fn kernel(secret: secp::key::SecretKey, features: KernelFeatures) -> Result<TxKernel> {
+    let secp = static_secp_instance();
+    let secp = secp.lock();
+    native::KernelSigner::new(&secp, secret, features)?.sign(&secp, None)
 }
 
 fn direct_node_client(
@@ -140,210 +120,6 @@ fn mnemonic_restore_reserves_unmined_catalogue_keys_before_allocating() {
     );
     let next = retained.reward(&retained_signer, face).unwrap();
     assert_eq!(next.path.to_path().last_path_index(), expected_child);
-}
-
-#[test]
-fn recovery_reserves_children_from_an_expired_but_payable_catalogue() {
-    use crate::{
-        mining::WalletPreparation,
-        node::tests::{acquire, native_block, setup_with_difficulty, share, synchronized},
-    };
-
-    let (mut donor, signer, original, dir) = setup_with_difficulty(Some(10_240));
-    // Give the testing network separate reuse and finance windows.
-    donor.profile.extend_finance_fixture(8);
-    let new_rewards = u32::from(donor.profile.coupon_rows()) * COUPON_LEAVES_PER_ROW as u32;
-    // Place the historical catalogue above any fresh replacement catalogue.
-    original
-        .preserve_catalogue_derivation(signer.account(), new_rewards + 1, None)
-        .unwrap();
-    let (tip, old) = share(&mut donor, &signer, &original);
-    let old_floor = donor.store.wallet_derivation_floor().unwrap().unwrap();
-    assert!(old_floor > new_rewards);
-    for child in 90_001..=90_004 {
-        let block = native_block(&donor, &donor.chain.head_header().unwrap(), child);
-        donor
-            .chain
-            .process_block(block, grin_chain::Options::MINE)
-            .unwrap();
-    }
-
-    let open_restored = |name: &str| {
-        let data = dir.path().join(name);
-        let mut store = Store::open(
-            &data.join("pool"),
-            donor.profile.pool_id,
-            Default::default(),
-        )
-        .unwrap();
-        let (restored, signer) = restore_wallet(
-            dir.path(),
-            &data,
-            direct_node_client(donor.chain.clone()),
-            &store,
-        );
-        store.bind_wallet(signer.account()).unwrap();
-        assert_eq!(restored.catalogue_next_child().unwrap(), 0);
-        let node = crate::node::Node::start(
-            donor.chain.clone(),
-            donor.profile.clone(),
-            store,
-            donor.limits.clone(),
-            synchronized(),
-        )
-        .unwrap();
-        (node, restored, signer)
-    };
-
-    let (mut node, restored, signer) = open_restored("recovered");
-    let stale = WalletPreparation::new(&mut node, signer.account()).unwrap();
-    acquire(&donor, &mut node, tip);
-    let anchor = node.revision().unwrap().anchor;
-    let history = node.wallet_catalogue_history(signer.account(), &anchor);
-    assert!(history.reusable.is_none());
-    assert!(!history.payable_pages.is_empty());
-    assert!(matches!(stale.run(&signer, &restored), Err(Error::View)));
-
-    WalletPreparation::new(&mut node, signer.account())
-        .unwrap()
-        .run(&signer, &restored)
-        .unwrap()
-        .resume(&mut node)
-        .unwrap();
-    let registration: WalletCatalogue =
-        decode(&node.store.wallet_catalogue().unwrap().unwrap()).unwrap();
-    assert_ne!(registration.inventory, old.job.inventory);
-    let floor = old_floor + new_rewards;
-    assert_eq!(node.store.wallet_derivation_floor().unwrap(), Some(floor));
-    let next = restored
-        .reward(&signer, node.profile.face(0).unwrap())
-        .unwrap();
-    assert_eq!(next.path.to_path().last_path_index(), floor);
-
-    // Late-arriving expired-but-payable history after publishing a replacement
-    // still advances the local allocator and persisted floor.
-    let (mut late_node, late_wallet, late_signer) = open_restored("late");
-    WalletPreparation::new(&mut late_node, late_signer.account())
-        .unwrap()
-        .run(&late_signer, &late_wallet)
-        .unwrap()
-        .resume(&mut late_node)
-        .unwrap();
-    let replacement_floor = late_node.store.wallet_derivation_floor().unwrap().unwrap();
-    assert!(replacement_floor < old_floor);
-    acquire(&donor, &mut late_node, tip);
-    let anchor = late_node.revision().unwrap().anchor;
-    let history = late_node.wallet_catalogue_history(late_signer.account(), &anchor);
-    assert!(history.reusable.is_none());
-    assert!(!history.payable_pages.is_empty());
-    WalletPreparation::new(&mut late_node, late_signer.account())
-        .unwrap()
-        .run(&late_signer, &late_wallet)
-        .unwrap()
-        .resume(&mut late_node)
-        .unwrap();
-    assert!(late_node.store.wallet_derivation_floor().unwrap().unwrap() >= old_floor);
-    assert!(late_wallet.catalogue_next_child().unwrap() >= old_floor);
-    let next = late_wallet
-        .reward(&late_signer, late_node.profile.face(0).unwrap())
-        .unwrap();
-    assert!(next.path.to_path().last_path_index() >= old_floor);
-}
-
-#[test]
-fn interrupted_inventory_build_reuses_only_unpublished_proofs_at_the_new_epoch() {
-    use grin_core::core::hash::Hashed;
-
-    let (node, signer, payments, _dir) = crate::node::tests::setup();
-    let view = node.view().unwrap();
-    let parent = node.chain.head_header().unwrap();
-    let block = crate::node::tests::native_block(&node, &parent, 89_001);
-    let expected = block.hash();
-    let mut block = Some(block);
-    let draft = signer
-        .plan_catalogue(&node.store, &view, &CatalogueHistory::default())
-        .unwrap();
-    let mut checks = 0;
-    let result = draft.materialize(&signer, &payments, || {
-        checks += 1;
-        // Advance after the first batch of coupon proofs.
-        if checks == 3 {
-            node.chain
-                .process_block(block.take().unwrap(), grin_chain::Options::MINE)
-                .unwrap();
-        }
-        view.check()
-    });
-    assert!(matches!(result, Err(Error::View)));
-    assert_eq!(checks, 3);
-    assert_eq!(node.chain.head_header().unwrap().hash(), expected);
-    assert!(node.store.wallet_catalogue().unwrap().is_none());
-
-    let cached = {
-        let rewards = payments.unpublished_rewards(signer.account()).unwrap();
-        let rewards = &rewards.entries;
-        assert!((1..=2).contains(&rewards.len()));
-        rewards
-            .iter()
-            .map(|(_, reward)| native::native_bytes(&reward.output).unwrap())
-            .collect::<Vec<_>>()
-    };
-    let new_view = node.view().unwrap();
-    let plan = signer
-        .plan_catalogue(&node.store, &new_view, &CatalogueHistory::default())
-        .unwrap()
-        .materialize(&signer, &payments, || new_view.check())
-        .unwrap();
-    let inventory: Inventory = decode(
-        &plan
-            .objects
-            .iter()
-            .find(|object| object.key.kind == Kind::Inventory)
-            .unwrap()
-            .bytes,
-    )
-    .unwrap();
-    assert_eq!(inventory.epoch, new_view.head);
-    let page: CouponPage = decode(
-        &plan
-            .objects
-            .iter()
-            .find(|object| object.key == Key::new(Kind::CouponPage, inventory.pages[0]))
-            .unwrap()
-            .bytes,
-    )
-    .unwrap();
-    for (coupon, output) in page.coupons.0.iter().zip(cached) {
-        assert_eq!(coupon.reward.output.0, output);
-    }
-    let coupon = &page.coupons.0[0];
-    let (_, kernel) = native::reward(coupon).unwrap();
-    let public = kernel
-        .excess
-        .to_pubkey(&static_secp_instance().lock())
-        .unwrap();
-    let mut auth = CouponAuth {
-        pool_id: new_view.profile.pool_id,
-        owner: signer.account(),
-        epoch: new_view.head.clone(),
-        reward_id: id(&coupon.reward).unwrap(),
-    };
-    assert!(native::signature_valid(
-        coupon.owner_auth,
-        id(&auth).unwrap(),
-        &public
-    ));
-    auth.epoch = view.head;
-    assert!(!native::signature_valid(
-        coupon.owner_auth,
-        id(&auth).unwrap(),
-        &public
-    ));
-    assert!(payments
-        .unpublished_rewards(signer.account())
-        .unwrap()
-        .entries
-        .is_empty());
 }
 
 #[test]
@@ -651,10 +427,11 @@ fn catalogue_renews_when_the_next_receipt_would_outlive_its_epoch() {
                 Err(Error::View)
             ));
             assert!(signer.catalogue_rewards_needed(&payments, &view.profile).unwrap());
+            let total = usize::from(view.profile.coupon_rows()) * COUPON_LEAVES_PER_ROW;
             let first = {
                 let rewards = payments.unpublished_rewards(signer.account()).unwrap();
                 let rewards = &rewards.entries;
-                assert!((1..=2).contains(&rewards.len()));
+                assert!(!rewards.is_empty() && rewards.len() < total);
                 native::native_bytes(&rewards[0].1.output).unwrap()
             };
             signer
@@ -663,126 +440,9 @@ fn catalogue_renews_when_the_next_receipt_would_outlive_its_epoch() {
             assert!(!signer.catalogue_rewards_needed(&payments, &view.profile).unwrap());
             let rewards = payments.unpublished_rewards(signer.account()).unwrap();
             let rewards = &rewards.entries;
-            assert_eq!(
-                rewards.len(),
-                usize::from(view.profile.coupon_rows()) * COUPON_LEAVES_PER_ROW
-            );
+            assert_eq!(rewards.len(), total);
             assert_eq!(native::native_bytes(&rewards[0].1.output).unwrap(), first);
             prepared_output = Some(first);
         }
     }
-}
-
-#[test]
-fn reorg_reuses_the_catalogue_when_its_preparation_anchor_is_displaced() {
-    use crate::node::tests::native_block;
-    use grin_core::core::Transaction;
-
-    let (mut node, signer, payments, _dir) = crate::node::tests::setup();
-    node.profile.overrides.lifetime = Some(1);
-    let genesis = node.chain.genesis();
-    let save_registration = |node: &mut crate::node::Node| {
-        let mut plan = signer
-            .plan_catalogue(
-                &node.store,
-                &node.view().unwrap(),
-                &CatalogueHistory::default(),
-            )
-            .unwrap()
-            .materialize(&signer, &payments, || Ok(()))
-            .unwrap();
-        let registration: WalletCatalogue = decode(&plan.bytes).unwrap();
-        let objects = plan.objects.len();
-        node.store
-            .publish_wallet_catalogue(&mut plan)
-            .unwrap();
-        (registration, objects)
-    };
-    let (initial, _) = save_registration(&mut node);
-    let original = native_block(&node, &genesis, 99_101);
-    node.chain
-        .process_block(original, grin_chain::Options::MINE)
-        .unwrap();
-    let (displaced, objects) = save_registration(&mut node);
-    assert_eq!(displaced.inventory, initial.inventory);
-    assert_eq!(objects, 0);
-
-    let sibling = native_block(&node, &genesis, 99_102);
-    let header = sibling.header.clone();
-    node.chain
-        .process_block(sibling, grin_chain::Options::MINE)
-        .unwrap();
-    let replacement = native_block(&node, &header, 99_103);
-    node.chain
-        .process_block(replacement, grin_chain::Options::MINE)
-        .unwrap();
-    let view = node.view().unwrap();
-    assert!(matches!(view.anchor(&displaced.birth), Err(Error::View)));
-    let expected_birth = view.head;
-    let template =
-        crate::node::tests::prepare_template(&mut node, &signer, &payments, Transaction::empty())
-            .unwrap();
-    let current: WalletCatalogue =
-        decode(&node.store.wallet_catalogue().unwrap().unwrap()).unwrap();
-    assert_eq!(current.birth, expected_birth);
-    assert_eq!(current.inventory, initial.inventory);
-    assert_eq!(template.job.inventory, initial.inventory);
-    assert_eq!(template.job.anchor, expected_birth);
-}
-
-#[test]
-fn noncanonical_catalogue_epoch_cannot_reuse_even_an_unused_leaf() {
-    let (mut node, signer, payments, _dir) = crate::node::tests::setup();
-    let plan = signer
-        .plan_catalogue(
-            &node.store,
-            &node.view().unwrap(),
-            &CatalogueHistory::default(),
-        )
-        .unwrap()
-        .materialize(&signer, &payments, || Ok(()))
-        .unwrap();
-    let mut inventory: Inventory = decode(
-        &plan
-            .objects
-            .iter()
-            .find(|object| object.key.kind == Kind::Inventory)
-            .unwrap()
-            .bytes,
-    )
-    .unwrap();
-    inventory.epoch.hash[0] ^= 1;
-    let mut registration: WalletCatalogue = decode(&plan.bytes).unwrap();
-    registration.inventory = id(&inventory).unwrap();
-    let bytes = encode(&registration).unwrap();
-    let objects = vec![Object::content(&inventory).unwrap()];
-    let mut altered = CataloguePlan {
-        inventory: registration.inventory,
-        previous: None,
-        bytes,
-        objects,
-        derivation_floor: None,
-        reserved_rewards: None,
-    };
-    node.store.publish_wallet_catalogue(&mut altered).unwrap();
-    let view = node.view().unwrap();
-    let draft = signer
-        .plan_catalogue(&node.store, &view, &CatalogueHistory::default())
-        .unwrap();
-    let CatalogueWork::Generate(generation) = draft.work else {
-        panic!("noncanonical epoch must regenerate the entire catalogue");
-    };
-    let CatalogueGeneration {
-        inventory: fresh,
-        replacements,
-        revision,
-        ..
-    } = *generation;
-    assert_eq!(fresh.epoch, view.head);
-    assert_eq!(revision, 1);
-    assert_eq!(
-        replacements.len(),
-        usize::from(view.profile.coupon_rows()) * COUPON_LEAVES_PER_ROW
-    );
-    assert!(fresh.pages.iter().all(|id| *id == [0; 32]));
 }

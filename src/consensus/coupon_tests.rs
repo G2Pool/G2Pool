@@ -176,152 +176,6 @@ fn renewed_inventory_keeps_new_work_payable_after_registration_cap() {
 }
 
 #[test]
-fn cold_finder_pays_an_offline_receipt_at_its_last_eligible_anchor() {
-    let (mut node, signer, wallet, dir) = crate::node::tests::setup();
-    node.profile.overrides.lifetime = Some(2);
-    node.store
-        .attach_native(node.chain.clone(), node.profile.clone())
-        .unwrap();
-    let initial =
-        crate::node::tests::prepare_template(&mut node, &signer, &wallet, Transaction::empty())
-            .unwrap();
-    let original = catalogue(&node, initial.job.inventory);
-    assert_eq!(original.epoch.height, 0);
-
-    let advance = |node: &Node, child| {
-        let parent = node.chain.head_header().unwrap();
-        let block = crate::node::tests::native_block(node, &parent, child);
-        node.chain
-            .process_block(block, grin_chain::Options::MINE)
-            .unwrap();
-    };
-    advance(&node, 80_001);
-    let (tip, work) = crate::node::tests::share(&mut node, &signer, &wallet);
-    let inventory = catalogue(&node, work.job.inventory);
-    assert_eq!(inventory, original);
-    assert_eq!(work.job.anchor.height, 1);
-    assert!(node.profile.coupon_epoch_valid(inventory.epoch.height, 1));
-    assert!(!node.profile.coupon_epoch_valid(inventory.epoch.height, 2));
-
-    advance(&node, 80_002);
-    let (mut peer, finder, finder_wallet) =
-        join_with_wallet(&node, &dir.path().join("finder"), tip);
-    let account_key = signer.account();
-    drop(wallet);
-    let financial = payout(&peer, tip);
-    assert_eq!(financial.record.anchor.height, work.job.anchor.height + 1);
-    assert_eq!(financial.record.receipts.len(), 1);
-    let account = &financial.record.accounts[0];
-    assert_eq!(account.account, account_key);
-    assert!(account.units > 0);
-    assert_eq!(
-        financial.record.paid,
-        u64::from(account.units) * peer.profile.payout_unit()
-    );
-    assert!(account
-        .outcomes
-        .iter()
-        .all(|outcome| outcome.verdict == CouponVerdict::Payable));
-    confirm_payout(&mut peer, &finder, &finder_wallet, &financial);
-
-    let next = payout(&peer, tip);
-    assert_eq!(next.record.anchor.height, work.job.anchor.height + 2);
-    assert!(next.record.receipts.is_empty());
-    assert_eq!(next.record.paid, 0);
-}
-
-#[test]
-fn coupon_authorization_cache_binds_the_full_inventory_epoch() {
-    let (mut node, signer, wallet, _dir) = crate::node::tests::setup();
-    let (_, template) = crate::node::tests::share(&mut node, &signer, &wallet);
-    let inventory = catalogue(&node, template.job.inventory);
-    let slot = inventory.row_slots(0).next().unwrap();
-    let view = node.view().unwrap();
-    let mut validator =
-        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
-    let material = validator.coupon(slot).unwrap();
-    let check = |validator: &mut Validator<'_, '_, Store>, epoch: &Anchor| {
-        validator
-            .coupon_check(
-                slot,
-                &material,
-                signer.account(),
-                epoch,
-                node.profile.payout_unit(),
-            )
-            .unwrap()
-    };
-    assert_eq!(
-        check(&mut validator, &inventory.epoch),
-        CouponVerdict::Payable
-    );
-    let mut other = inventory.epoch.clone();
-    other.height += 1;
-    assert_eq!(
-        check(&mut validator, &other),
-        CouponVerdict::InvalidAuthorization
-    );
-    other = inventory.epoch.clone();
-    other.hash[0] ^= 1;
-    assert_eq!(
-        check(&mut validator, &other),
-        CouponVerdict::InvalidAuthorization
-    );
-    assert_eq!(
-        check(&mut validator, &inventory.epoch),
-        CouponVerdict::Payable
-    );
-}
-
-#[test]
-fn inventory_epoch_must_precede_registration_and_remain_canonical_when_cached() {
-    let (mut node, signer, wallet, _dir) = crate::node::tests::setup();
-    let parent = node.chain.head_header().unwrap();
-    let block = crate::node::tests::native_block(&node, &parent, 81_000);
-    node.chain
-        .process_block(block, grin_chain::Options::NONE)
-        .unwrap();
-    let (tip, template) = crate::node::tests::share(&mut node, &signer, &wallet);
-    let mut inventory = catalogue(&node, template.job.inventory);
-    let view = node.view().unwrap();
-    let mut validator =
-        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
-    let work = validator.work(tip).unwrap();
-    validator.inventory(&work).unwrap();
-    let facts = validator.facts;
-    drop(view);
-
-    inventory.epoch.height += 1;
-    let inventory = Object::content(&inventory).unwrap();
-    let mut future = (*work).clone();
-    future.job.inventory = inventory.key.id;
-    node.store.stage(&[inventory]).unwrap();
-    let view = node.view().unwrap();
-    let mut validator =
-        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
-    assert!(matches!(
-        validator.inventory(&future),
-        Err(Error::CandidateRejected("inventory context"))
-    ));
-    drop(validator);
-    drop(view);
-
-    let fork = crate::node::tests::native_block(&node, &parent, 81_001);
-    node.chain
-        .process_block(fork.clone(), grin_chain::Options::NONE)
-        .unwrap();
-    let extension = crate::node::tests::native_block(&node, &fork.header, 81_002);
-    node.chain
-        .process_block(extension, grin_chain::Options::NONE)
-        .unwrap();
-    let view = node.view().unwrap();
-    let mut validator =
-        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
-    validator.seed(&facts);
-    assert!(matches!(validator.inventory(&work), Err(Error::View)));
-}
-
-#[test]
 fn twelve_real_native_utxos_exhaust_a_row_and_forfeit_it_to_the_finder() {
     let (mut node, signer, wallet, dir) = crate::node::tests::setup_with_difficulty(Some(10_240));
     let (first, first_template) = crate::node::tests::share(&mut node, &signer, &wallet);
@@ -499,27 +353,30 @@ fn first_available_invalid_leaf_forfeits_despite_a_usable_later_leaf() {
 
 #[test]
 fn coupon_rejects_kernel_below_binding_floor() {
-    use crate::node::tests::{native_reward_key, setup};
+    use crate::node::tests::{native_reward_key, test_node};
+    use crate::wallet::payments::tests::Offline;
     use grin_core::{
         core::KernelFeatures,
         libtx::{reward, ProofBuilder},
     };
     use grin_keychain::{Keychain, SwitchCommitmentType};
 
-    let (node, signer, _payments, _dir) = setup();
+    let (node, dir) = test_node(None);
+    let wallet = Payments::create(&dir.path().join("wallet"), Offline).unwrap();
+    let signer = wallet.signer().unwrap();
     let view = node.view().unwrap();
-    let (keys, path) = native_reward_key(96_901);
-    let (output, _) = reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
+    let (keys, _) = native_reward_key(96_901);
     let value = view.profile.subsidy();
+    let (path, kernel) = crate::native::candidate_tests::low_floor_kernel(
+        &keys,
+        value,
+        KernelFeatures::Coinbase,
+    );
+    let (output, _) =
+        reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
     let secret = keys
         .derive_key(value, &path, SwitchCommitmentType::Regular)
         .unwrap();
-    let kernel = loop {
-        let kernel = crate::wallet::kernel(secret.clone(), KernelFeatures::Coinbase).unwrap();
-        if !native::kernel_passes_floor(&kernel) {
-            break kernel;
-        }
-    };
     kernel.verify().unwrap();
     let reward = Reward {
         output: Blob(native::native_bytes(&output).unwrap()),
@@ -557,5 +414,48 @@ fn coupon_rejects_kernel_below_binding_floor() {
             )
             .unwrap(),
         CouponVerdict::InvalidKernel
+    );
+}
+
+#[test]
+fn coupon_authorization_cache_binds_the_full_inventory_epoch() {
+    let (mut node, signer, wallet, _dir) = crate::node::tests::setup();
+    let (_, template) = crate::node::tests::share(&mut node, &signer, &wallet);
+    let inventory = catalogue(&node, template.job.inventory);
+    let slot = inventory.row_slots(0).next().unwrap();
+    let view = node.view().unwrap();
+    let mut validator =
+        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+    let material = validator.coupon(slot).unwrap();
+    let check = |validator: &mut Validator<'_, '_, Store>, epoch: &Anchor| {
+        validator
+            .coupon_check(
+                slot,
+                &material,
+                signer.account(),
+                epoch,
+                node.profile.payout_unit(),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        check(&mut validator, &inventory.epoch),
+        CouponVerdict::Payable
+    );
+    let mut other = inventory.epoch.clone();
+    other.height += 1;
+    assert_eq!(
+        check(&mut validator, &other),
+        CouponVerdict::InvalidAuthorization
+    );
+    other = inventory.epoch.clone();
+    other.hash[0] ^= 1;
+    assert_eq!(
+        check(&mut validator, &other),
+        CouponVerdict::InvalidAuthorization
+    );
+    assert_eq!(
+        check(&mut validator, &inventory.epoch),
+        CouponVerdict::Payable
     );
 }

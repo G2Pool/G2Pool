@@ -249,14 +249,6 @@ fn sync_seed(data: &Path) -> Result<()> {
 }
 
 impl<C: NodeClient + 'static> Payments<C> {
-    #[cfg(test)]
-    pub fn create(data: &Path, client: C) -> Result<Self> {
-        Self::create_with_passphrase(data, client, ZeroingString::from(""))
-    }
-    #[cfg(test)]
-    pub fn open(data: &Path, client: C) -> Result<Self> {
-        Self::open_with_passphrase(data, client, ZeroingString::from(""))
-    }
     pub fn create_with_passphrase(data: &Path, client: C, passphrase: ZeroingString) -> Result<Self> {
         Self::initialize(data, client, true, passphrase)
     }
@@ -985,13 +977,6 @@ impl<C: NodeClient + 'static> Payments<C> {
         let reward = self.reward(signer, value)?;
         *cached = Some((anchor.clone(), value, reward.clone()));
         Ok(reward)
-    }
-    #[cfg(test)]
-    pub(crate) fn forget_finder_reward(&self) {
-        self.finder_reward
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
     }
     pub(super) fn status_snapshot(
         &self,

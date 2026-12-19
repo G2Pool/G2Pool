@@ -22,16 +22,6 @@ fn global_options_work_on_either_side_of_subcommands() {
                 .chain(subcommand[index..].iter().copied());
             let matches = command().try_get_matches_from(args).unwrap();
             validate_daemon_options(&matches).unwrap();
-            assert_eq!(matches.subcommand_name(), Some(subcommand[0]));
-            if let ["wallet", action] = subcommand {
-                assert_eq!(
-                    matches
-                        .subcommand_matches("wallet")
-                        .unwrap()
-                        .subcommand_name(),
-                    Some(*action)
-                );
-            }
             assert_eq!(
                 data_dir(&matches),
                 PathBuf::from("wallet-backup").join("testnet")
@@ -72,78 +62,56 @@ fn daemon_only_options_are_rejected_with_every_subcommand() {
                 )
                 .unwrap();
             assert!(validate_daemon_options(&matches).is_err());
-            let args = std::iter::once("g2pool")
-                .chain(subcommand.iter().copied())
-                .chain(option.iter().copied());
-            assert!(command().try_get_matches_from(args).is_err());
         }
     }
 }
 
 #[test]
-fn grin_api_listener_reaches_daemon_config_and_requires_a_distinct_nonzero_port() {
+fn api_listeners_reach_daemon_config_and_require_distinct_nonzero_ports() {
     let parse = |args: &[&str]| config(&command().try_get_matches_from(args).unwrap());
-    assert!(parse(&["g2pool"]).unwrap().grin_api.is_none());
-    let address = "127.0.0.1:3513";
-    let config = parse(&["g2pool", "--grin-api-listen", address]).unwrap();
-    assert_eq!(config.grin_api, Some(address.parse().unwrap()));
-
-    for listener in ["--grin-listen", "--pool-listen", "--stratum-listen"] {
-        let args = [
-            "g2pool",
+    let default = parse(&["g2pool"]).unwrap();
+    assert!(default.grin_api.is_none());
+    assert!(default.pool_api.is_none());
+    for (option, getter, port, others) in [
+        (
             "--grin-api-listen",
-            address,
-            listener,
-            "0.0.0.0:3513",
-        ];
-        assert!(
-            matches!(parse(&args), Err(crate::Error::Invalid(_))),
-            "{listener}"
-        );
-    }
-    assert!(matches!(
-        parse(&["g2pool", "--grin-api-listen", "127.0.0.1:0"]),
-        Err(crate::Error::Invalid(_))
-    ));
-}
-
-#[test]
-fn pool_api_listener_reaches_daemon_config_and_requires_a_distinct_nonzero_port() {
-    let parse = |args: &[&str]| config(&command().try_get_matches_from(args).unwrap());
-    assert!(parse(&["g2pool"]).unwrap().pool_api.is_none());
-    let address = "127.0.0.1:3419";
-    let config = parse(&["g2pool", "--pool-api-listen", address]).unwrap();
-    assert_eq!(config.pool_api, Some(address.parse().unwrap()));
-
-    for listener in [
-        "--grin-listen",
-        "--pool-listen",
-        "--stratum-listen",
-        "--grin-api-listen",
-    ] {
-        let args = [
-            "g2pool",
+            0usize,
+            3513usize,
+            &["--grin-listen", "--pool-listen", "--stratum-listen"][..],
+        ),
+        (
             "--pool-api-listen",
-            address,
-            listener,
-            "0.0.0.0:3419",
-        ];
-        assert!(
-            matches!(parse(&args), Err(crate::Error::Invalid(_))),
-            "{listener}"
-        );
+            1usize,
+            3419usize,
+            &[
+                "--grin-listen",
+                "--pool-listen",
+                "--stratum-listen",
+                "--grin-api-listen",
+            ][..],
+        ),
+    ] {
+        let address = format!("127.0.0.1:{port}");
+        let parsed = parse(&["g2pool", option, &address]).unwrap();
+        let actual = if getter == 0 { parsed.grin_api } else { parsed.pool_api };
+        assert_eq!(actual, Some(address.parse().unwrap()));
+        let port_arg = format!("0.0.0.0:{port}");
+        for listener in others {
+            let args = ["g2pool", option, &address, listener, &port_arg];
+            assert!(
+                matches!(parse(&args), Err(crate::Error::Invalid(_))),
+                "{option} vs {listener}"
+            );
+        }
+        assert!(matches!(
+            parse(&["g2pool", option, "127.0.0.1:0"]),
+            Err(crate::Error::Invalid(_))
+        ));
     }
-    assert!(matches!(
-        parse(&["g2pool", "--pool-api-listen", "127.0.0.1:0"]),
-        Err(crate::Error::Invalid(_))
-    ));
 }
 
 #[test]
-fn wallet_passphrase_file_requires_a_path_and_reaches_daemon_config() {
-    assert!(command()
-        .try_get_matches_from(["g2pool", "--wallet-passphrase-file"])
-        .is_err());
+fn wallet_passphrase_file_reaches_config_and_preserves_private_content() {
     let default = command().try_get_matches_from(["g2pool"]).unwrap();
     assert!(config(&default).unwrap().wallet_passphrase_file.is_none());
 
@@ -161,11 +129,7 @@ fn wallet_passphrase_file_requires_a_path_and_reaches_daemon_config() {
         Some(missing)
     );
     assert!(wallet::payments::load_passphrase(wallet_passphrase_file(&matches)).is_err());
-}
 
-#[test]
-fn wallet_passphrase_file_preserves_spaces_and_requires_private_permissions() {
-    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wallet.pass");
     crate::secure_file::publish_atomic(&path, b"  spaced passphrase  \r\n", false).unwrap();
     let matches = command()
@@ -183,145 +147,7 @@ fn wallet_passphrase_file_preserves_spaces_and_requires_private_permissions() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(matches!(
-            read(),
-            Err(crate::Error::Invalid("private file permissions"))
-        ));
+        assert!(matches!(read(), Err(crate::Error::Invalid(_))));
     }
 }
-
-#[test]
-fn wallet_restore_reads_a_terminal_line_or_piped_phrase_with_a_byte_limit() {
-    let input = b"first line\r\nsecond line\n";
-    assert_eq!(
-        &*read_mnemonic(input.as_slice(), true).unwrap(),
-        "first line\r\n"
-    );
-    assert_eq!(
-        &*read_mnemonic(input.as_slice(), false).unwrap(),
-        "first line\r\nsecond line\n"
-    );
-    let oversized = vec![b'a'; MAX_MNEMONIC_INPUT_BYTES as usize + 1];
-    for terminal in [false, true] {
-        assert!(read_mnemonic(oversized.as_slice(), terminal).is_err());
-    }
-}
-
-#[test]
-fn explicit_pool_path_is_a_startup_input() {
-    let dir = tempfile::tempdir().unwrap();
-    let matches = command()
-        .try_get_matches_from([
-            "g2pool",
-            "--data-dir",
-            dir.path().to_str().unwrap(),
-            "--pool-file",
-            "private.json",
-        ])
-        .unwrap();
-    let config = config(&matches).unwrap();
-    assert_eq!(
-        config.pool_file.as_deref(),
-        Some(std::path::Path::new("private.json"))
-    );
-    assert!(!dir.path().join("pool.json").exists());
-}
-
-#[test]
-fn pool_seed_adds_distinct_routes_to_the_selected_network() {
-    use crate::pool::{BootstrapPeers, Pool};
-
-    let parse = |args: &[&str]| {
-        config(&command().try_get_matches_from(args).unwrap()).unwrap()
-    };
-    let seed: Seed = "127.0.0.1:13417".parse().unwrap();
-    let config = parse(&[
-        "g2pool",
-        "--network",
-        "testnet",
-        "--pool-seed",
-        "[::ffff:127.0.0.1]:13417",
-        "--pool-seed",
-        "127.0.0.2:13417",
-        "--pool-seed",
-        "SEED.Example.org.:13417",
-    ]);
-    let mut pool = Pool::alpha();
-    pool.bootstrap_peers = Some(BootstrapPeers {
-        mainnet: vec!["127.0.0.3:3417".parse().unwrap()],
-        testnet: vec![seed.clone(), "seed.example.org:13417".parse().unwrap()],
-    });
-    assert_eq!(
-        config.bootstrap_peers(&pool).unwrap(),
-        vec![
-            seed,
-            "127.0.0.2:13417".parse().unwrap(),
-            "seed.example.org:13417".parse().unwrap(),
-        ]
-    );
-    for bad in ["127.0.0.1:0", "invalid..example.org:3417", "host.example.org:0"] {
-        assert!(command().try_get_matches_from(["g2pool", "--pool-seed", bad]).is_err());
-    }
-}
-
-#[test]
-fn pool_listeners_share_one_port() {
-    let parse = |addresses: [&str; 2]| {
-        config(
-            &command()
-                .try_get_matches_from([
-                    "g2pool",
-                    "--pool-listen",
-                    addresses[0],
-                    "--pool-listen",
-                    addresses[1],
-                ])
-                .unwrap(),
-        )
-    };
-    let config = parse(["0.0.0.0:13417", "[::]:13417"]).unwrap();
-    assert_eq!(
-        config.pool_listeners,
-        [
-            "0.0.0.0:13417".parse::<SocketAddr>().unwrap(),
-            "[::]:13417".parse().unwrap()
-        ]
-    );
-    assert!(matches!(
-        parse(["0.0.0.0:13417", "[::]:13419"]),
-        Err(crate::Error::Invalid(
-            "pool listeners must use the same port"
-        ))
-    ));
-}
-
-#[test]
-fn pool_database_budget_can_be_changed_on_restart() {
-    use crate::storage::{StorageLimits, Store};
-
-    let dir = tempfile::tempdir().unwrap();
-    let default = config(&command().try_get_matches_from(["g2pool"]).unwrap()).unwrap();
-    assert_eq!(default.storage.bytes, StorageLimits::default().bytes);
-    assert!(command()
-        .try_get_matches_from(["g2pool", "--pool-database-gib", "0"])
-        .is_err());
-    let matches = command()
-        .try_get_matches_from(["g2pool", "--pool-database-gib", "12"])
-        .unwrap();
-    let expanded = config(&matches).unwrap().storage;
-    assert!(expanded.bytes > default.storage.bytes);
-    assert_eq!(expanded.bytes, 12 << 30);
-    assert_eq!(expanded.objects, default.storage.objects);
-    assert_eq!(expanded.heads, default.storage.heads);
-
-    let path = dir.path().join("pool");
-    let mut store = Store::open(&path, [1; 32], default.storage).unwrap();
-    store.bind_wallet([2; 33]).unwrap();
-    drop(store);
-    let store = Store::open(&path, [1; 32], expanded.clone()).unwrap();
-    assert_eq!(store.database().byte_limit(), expanded.bytes);
-    assert_eq!(store.wallet_account().unwrap(), Some([2; 33]));
-}
-

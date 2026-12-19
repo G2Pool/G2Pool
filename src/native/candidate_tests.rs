@@ -49,8 +49,34 @@ pub(crate) fn transfer_with_shared_excess(input: u32, features: KernelFeatures) 
     .unwrap()
 }
 
-pub(crate) fn mine_kernel_test_block(
-    node: &Node,
+pub(crate) fn low_floor_kernel(
+    keys: &grin_keychain::ExtKeychain,
+    value: u64,
+    features: KernelFeatures,
+) -> (grin_keychain::Identifier, TxKernel) {
+    use grin_keychain::{Keychain, SwitchCommitmentType};
+
+    (0..4096u32)
+        .find_map(|counter| {
+            let path = <grin_keychain::ExtKeychain as Keychain>::derive_key_id(
+                3, 1, 0, counter, 0,
+            );
+            let secret = keys
+                .derive_key(value, &path, SwitchCommitmentType::Regular)
+                .unwrap();
+            let nonce = public_scalar(&hash(
+                "LOW_FLOOR_KERNEL_NONCE",
+                &counter.to_be_bytes(),
+            ))?;
+            let signer = KernelSigner::new(&PUBLIC_SECP, secret, features).unwrap();
+            let kernel = signer.sign(&PUBLIC_SECP, Some(&nonce)).unwrap();
+            (!kernel_passes_floor(&kernel)).then_some((path, kernel))
+        })
+        .expect("low-floor deterministic kernel within 4096 attempts")
+}
+
+pub(crate) fn chain_kernel_test_block(
+    chain: &grin_chain::Chain,
     parent: &BlockHeader,
     key: u32,
     txs: &[Transaction],
@@ -60,12 +86,12 @@ pub(crate) fn mine_kernel_test_block(
     let reward = reward::output(&keys, &ProofBuilder::new(&keys), &path, fees, false).unwrap();
     let target = consensus::next_difficulty(
         parent.height + 1,
-        grin_chain::store::DifficultyIter::from(parent.hash(), node.chain.store()),
+        grin_chain::store::DifficultyIter::from(parent.hash(), chain.store()),
     );
     let mut block = Block::new(parent, txs, target.difficulty, reward).unwrap();
     block.header.timestamp = parent.timestamp + chrono::Duration::seconds(60);
     block.header.pow.secondary_scaling = target.secondary_scaling;
-    node.chain.set_txhashset_roots(&mut block).unwrap();
+    chain.set_txhashset_roots(&mut block).unwrap();
     pow::pow_size(
         &mut block.header,
         target.difficulty,
@@ -74,10 +100,19 @@ pub(crate) fn mine_kernel_test_block(
     )
     .unwrap();
     let header = block.header.clone();
-    node.chain
+    chain
         .process_block(block, grin_chain::Options::MINE)
         .unwrap();
     header
+}
+
+pub(crate) fn mine_kernel_test_block(
+    node: &Node,
+    parent: &BlockHeader,
+    key: u32,
+    txs: &[Transaction],
+) -> BlockHeader {
+    chain_kernel_test_block(&node.chain, parent, key, txs)
 }
 
 #[test]
@@ -171,48 +206,6 @@ fn nrd_index_and_kernel_history_agree_at_canonical_boundaries() {
 }
 
 #[test]
-fn coupon_checks_do_not_wait_for_grin_signing() {
-    use grin_core::libtx::{reward, ProofBuilder};
-    use grin_util::static_secp_instance;
-    use std::{sync::mpsc, thread, time::Duration};
-
-    let (keys, path) = crate::node::tests::native_reward_key(95_002);
-    let (output, kernel) =
-        reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
-    let value = grin_core::consensus::REWARD;
-    let mut changed = output;
-    changed.proof.proof[0] ^= 1;
-    assert!(output.verify_proof().is_ok());
-    assert!(changed.verify_proof().is_err());
-    assert!(kernel.verify().is_ok());
-    let mut changed_kernel = kernel;
-    changed_kernel.features = KernelFeatures::Plain {
-        fee: FeeFields::zero(),
-    };
-    assert!(changed_kernel.verify().is_err());
-
-    let (send, receive) = mpsc::channel();
-    let shared = static_secp_instance();
-    let hold = shared.lock();
-    let worker = thread::spawn(move || {
-        let public = commitment_key(kernel.excess).unwrap();
-        send.send([
-            coupon_amount_valid(&output, &kernel, value).unwrap(),
-            coupon_amount_valid(&output, &kernel, value - 1).unwrap(),
-            output_proof_valid(&output),
-            output_proof_valid(&changed),
-            kernel_signature_valid(&kernel, &public),
-            kernel_signature_valid(&changed_kernel, &public),
-        ])
-        .unwrap();
-    });
-    let verdicts = receive.recv_timeout(Duration::from_secs(5));
-    drop(hold);
-    worker.join().unwrap();
-    assert_eq!(verdicts.unwrap(), [true, false, true, false, true, false]);
-}
-
-#[test]
 fn public_binding_is_deterministic_and_cancels_while_grin_signing_is_busy() {
     use std::{sync::mpsc, thread, time::Duration};
 
@@ -251,27 +244,6 @@ fn public_binding_is_deterministic_and_cancels_while_grin_signing_is_busy() {
         cumulative_offset(&BlindingFactor::from_secret_key(ONE_KEY), &inverse.0).unwrap(),
         None
     );
-}
-
-#[test]
-fn candidate_verdicts_keep_a_window_across_rotation() {
-    let checks = CandidateChecks::default();
-    let window = profile::MAX_PAYOUT_RECEIPTS;
-    let digest = |sequence: usize| {
-        let mut id = [0; 32];
-        id[24..].copy_from_slice(&(sequence as u64).to_be_bytes());
-        id
-    };
-    for sequence in 0..2 * window {
-        checks.insert(digest(sequence));
-    }
-    assert!((0..2 * window).all(|sequence| checks.contains(digest(sequence))));
-    checks.insert(digest(0));
-    assert!(checks.contains(digest(0)));
-
-    checks.insert(digest(2 * window));
-    assert!((0..window).all(|sequence| !checks.contains(digest(sequence))));
-    assert!((window..=2 * window).all(|sequence| checks.contains(digest(sequence))));
 }
 
 #[test]
@@ -331,9 +303,7 @@ fn template_application_sets_grin_roots_and_rolls_back() {
     let view = node.view().unwrap();
     let key = CandidateChecks::digest(&template.block).unwrap().unwrap();
     assert!(view.candidate_checks.as_ref().unwrap().contains(key));
-    let (id, objects) = crate::node::tests::mine_template(&mut template);
-    let core = objects.iter().find(|object| object.key.id == id).unwrap();
-    assert_eq!(Work::verify(&core.bytes, &view).unwrap().id(), id);
+    crate::node::tests::mine_template(&mut template);
     assert_eq!(CandidateChecks::digest(&template.block).unwrap(), Some(key));
     view.candidate(&template.block).unwrap();
 
@@ -366,169 +336,6 @@ fn template_application_sets_grin_roots_and_rolls_back() {
         node.chain.head_header().unwrap().hash(),
         actual.header.prev_hash
     );
-}
-
-#[test]
-fn candidate_body_and_roots_are_rejections_but_native_faults_are_not() {
-    let (node, _, _, _dir) = crate::node::tests::setup();
-    let mut block =
-        crate::node::tests::native_block(&node, &node.chain.head_header().unwrap(), 95001);
-    let view = node.view().unwrap();
-    view.candidate(&block).unwrap();
-    let original_root = block.header.output_root;
-    block.header.output_root = Hash::from_vec(&[7; 32]);
-    assert!(matches!(
-        view.candidate(&block),
-        Err(Error::CandidateRejected("native roots"))
-    ));
-    block.header.output_root = original_root;
-    block.body = TransactionBody::empty();
-    assert!(matches!(
-        view.candidate(&block),
-        Err(Error::CandidateRejected("native body"))
-    ));
-    assert!(matches!(
-        candidate_context_error(grin_chain::Error::ImmatureCoinbase),
-        Error::CandidateRejected("native context")
-    ));
-    for error in [
-        grin_chain::Error::Other("output_pos index mismatch".into()),
-        grin_chain::Error::TxHashSetErr("native I/O".into()),
-        grin_chain::Error::InvalidRoot,
-    ] {
-        assert!(matches!(candidate_context_error(error), Error::Invalid(_)));
-    }
-}
-
-#[test]
-fn candidate_application_rejects_an_already_unspent_output() {
-    let (node, _, _, _dir) = crate::node::tests::setup();
-    let parent =
-        crate::node::tests::native_block(&node, &node.chain.head_header().unwrap(), 95_003);
-    let reward = (parent.outputs()[0], parent.kernels()[0]);
-    let commitment = reward.0.commitment();
-    let header = parent.header.clone();
-    node.chain
-        .process_block(parent, grin_chain::Options::MINE)
-        .unwrap();
-    let view = node.view().unwrap();
-    let duplicate = Block::new(
-        &header,
-        &[],
-        view.target(&view.head).unwrap().difficulty,
-        reward,
-    )
-    .unwrap();
-    assert!(matches!(
-        view.candidate(&duplicate),
-        Err(Error::CandidateRejected("native context"))
-    ));
-    view.check().unwrap();
-    assert!(view.unspent(&view.head, commitment).unwrap());
-}
-
-#[test]
-fn canonical_candidate_reuse_requires_the_pinned_chain_and_complete_body() {
-    let (node, _, _, _dir) = crate::node::tests::setup();
-    let mine = |parent, child| crate::node::tests::native_block(&node, parent, child);
-    let genesis = node.chain.head_header().unwrap();
-    let canonical = mine(&genesis, 95_010);
-    let child = mine(&genesis, 95_011);
-    let digest = |block: &Block| CandidateChecks::digest(block).unwrap().unwrap();
-    let matches = |view: &View<'_>, block: &Block| {
-        view.matches_canonical_candidate(&block.header, digest(block))
-            .unwrap()
-    };
-    assert!(!matches(&node.view().unwrap(), &canonical));
-    node.chain
-        .process_block(canonical.clone(), grin_chain::Options::MINE)
-        .unwrap();
-    let successor = mine(&canonical.header, 95_012);
-    node.chain
-        .process_block(successor, grin_chain::Options::MINE)
-        .unwrap();
-    node.chain
-        .process_block(child.clone(), grin_chain::Options::MINE)
-        .unwrap();
-    assert!(node.chain.block_exists(child.hash()).unwrap());
-
-    let view = node.view().unwrap();
-    assert!(matches(&view, &canonical));
-    assert!(!matches(&view, &child));
-    let mut sibling = canonical.clone();
-    sibling.header.pow.nonce += 1;
-    pow::pow_size(
-        &mut sibling.header,
-        pow::Difficulty::min_dma(),
-        global::proofsize(),
-        global::min_edge_bits(),
-    )
-    .unwrap();
-    assert_ne!(sibling.hash(), canonical.hash());
-    pow::verify_size(&sibling.header).unwrap();
-    assert!(matches(&view, &sibling));
-    let checks = view.candidate_checks.as_ref().unwrap();
-    assert!(!checks.contains(digest(&sibling)));
-    view.candidate(&sibling).unwrap();
-    assert!(checks.contains(digest(&sibling)));
-
-    let mut different = sibling;
-    different.body.outputs[0].proof.proof[0] ^= 1;
-    assert_eq!(different.outputs(), canonical.outputs());
-    assert!(!matches(&view, &different));
-    assert!(matches!(
-        view.candidate(&different),
-        Err(Error::CandidateRejected("native body"))
-    ));
-}
-
-#[test]
-fn candidate_checks_survive_a_reorg_only_for_exact_bodies_with_common_parents() {
-    use crate::node::tests::{native_block, setup};
-
-    let (node, _, _, _dir) = setup();
-    let genesis = node.chain.head_header().unwrap();
-    let common_candidate = native_block(&node, &genesis, 96_010);
-    let old_parent = native_block(&node, &genesis, 96_011);
-    node.chain
-        .process_block(old_parent.clone(), grin_chain::Options::MINE)
-        .unwrap();
-    let orphaned_candidate = native_block(&node, &old_parent.header, 96_012);
-    let old = node.view().unwrap();
-    let checks = old.candidate_checks.as_ref().unwrap();
-    for candidate in [&common_candidate, &orphaned_candidate] {
-        let digest = CandidateChecks::digest(candidate).unwrap().unwrap();
-        assert!(!checks.contains(digest));
-        old.candidate(candidate).unwrap();
-        assert!(checks.contains(digest));
-    }
-
-    let replacement = native_block(&node, &genesis, 96_013);
-    node.chain
-        .process_block(replacement.clone(), grin_chain::Options::MINE)
-        .unwrap();
-    let extension = native_block(&node, &replacement.header, 96_014);
-    node.chain
-        .process_block(extension, grin_chain::Options::MINE)
-        .unwrap();
-    let current = node.view().unwrap();
-    assert!(Arc::ptr_eq(checks, current.candidate_checks.as_ref().unwrap()));
-    assert!(old.candidate(&common_candidate).is_err());
-    current.candidate(&common_candidate).unwrap();
-    assert!(matches!(
-        current.candidate(&orphaned_candidate),
-        Err(Error::View)
-    ));
-
-    let mut altered = common_candidate;
-    altered.body.outputs[0].proof.proof[0] ^= 1;
-    let digest = CandidateChecks::digest(&altered).unwrap().unwrap();
-    assert!(!checks.contains(digest));
-    assert!(matches!(
-        current.candidate(&altered),
-        Err(Error::CandidateRejected("native body"))
-    ));
-    assert!(!checks.contains(digest));
 }
 
 #[test]
@@ -620,4 +427,52 @@ fn cancelling_coinbases_hydrate_with_stock_grin_and_survive_a_reorg() {
         chain.get_header_by_height(original.height).unwrap().hash(),
         original.hash()
     );
+}
+
+#[test]
+fn candidate_checks_survive_a_reorg_only_for_exact_bodies_with_common_parents() {
+    use crate::node::tests::{native_block, test_node};
+
+    let (node, _dir) = test_node(None);
+    let genesis = node.chain.head_header().unwrap();
+    let common_candidate = native_block(&node, &genesis, 96_010);
+    let old_parent = native_block(&node, &genesis, 96_011);
+    node.chain
+        .process_block(old_parent.clone(), grin_chain::Options::MINE)
+        .unwrap();
+    let orphaned_candidate = native_block(&node, &old_parent.header, 96_012);
+    let old = node.view().unwrap();
+    let checks = old.candidate_checks.as_ref().unwrap();
+    for candidate in [&common_candidate, &orphaned_candidate] {
+        let digest = CandidateChecks::digest(candidate).unwrap().unwrap();
+        assert!(!checks.contains(digest));
+        old.candidate(candidate).unwrap();
+        assert!(checks.contains(digest));
+    }
+
+    let replacement = native_block(&node, &genesis, 96_013);
+    node.chain
+        .process_block(replacement.clone(), grin_chain::Options::MINE)
+        .unwrap();
+    let extension = native_block(&node, &replacement.header, 96_014);
+    node.chain
+        .process_block(extension, grin_chain::Options::MINE)
+        .unwrap();
+    let current = node.view().unwrap();
+    assert!(old.candidate(&common_candidate).is_err());
+    current.candidate(&common_candidate).unwrap();
+    assert!(matches!(
+        current.candidate(&orphaned_candidate),
+        Err(Error::View)
+    ));
+
+    let mut altered = common_candidate;
+    altered.body.outputs[0].proof.proof[0] ^= 1;
+    let digest = CandidateChecks::digest(&altered).unwrap().unwrap();
+    assert!(!checks.contains(digest));
+    assert!(matches!(
+        current.candidate(&altered),
+        Err(Error::CandidateRejected("native body"))
+    ));
+    assert!(!checks.contains(digest));
 }

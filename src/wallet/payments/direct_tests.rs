@@ -1,21 +1,20 @@
 use super::*;
-use crate::node::tests::{native_block, setup};
+use crate::node::tests::{chain_block, test_chain};
 use grin_servers::common::adapters::{PoolToChainAdapter, PoolToNetAdapter};
 
 #[test]
-fn wallet_scans_wait_for_validated_bodies_and_return_sdk_positions() {
-    let (node, _signer, _payments, _dir) = setup();
-    let chain = &node.chain;
+fn wallet_scans_wait_for_validated_bodies_and_page_through_pmmr_outputs() {
+    let (chain, _profile, _dir) = test_chain(None);
     let pool = Arc::new(grin_util::RwLock::new(grin_pool::TransactionPool::new(
         Default::default(),
         Arc::new(PoolToChainAdapter::new()),
         Arc::new(PoolToNetAdapter::new(Default::default())),
     )));
-    let mut client = DirectNodeClient::new(chain.clone(), pool, Arc::default());
-    let block = native_block(&node, &chain.head_header().unwrap(), 62_701);
+    let mut client = DirectNodeClient::new(chain.clone(), pool.clone(), Arc::default());
+    let block = chain_block(&chain, &chain.head_header().unwrap(), 62_701);
     let commitment = block.outputs()[0].commitment();
     let excess = block.kernels()[0].excess;
-    assert!(with_wallet_head(chain, || {
+    assert!(with_wallet_head(&chain, || {
         chain
             .process_block_header(&block.header, grin_chain::Options::NONE)
             .unwrap();
@@ -37,27 +36,17 @@ fn wallet_scans_wait_for_validated_bodies_and_return_sdk_positions() {
         client.get_kernel(&excess, None, None).unwrap().unwrap().1,
         1
     );
-}
 
-#[test]
-fn wallet_scan_recovers_every_output_across_pmmr_pages() {
-    let (node, _signer, _payments, _dir) = setup();
-    let chain = &node.chain;
-    let pool = Arc::new(grin_util::RwLock::new(grin_pool::TransactionPool::new(
-        Default::default(),
-        Arc::new(PoolToChainAdapter::new()),
-        Arc::new(PoolToNetAdapter::new(Default::default())),
-    )));
     let client = DirectNodeClient::new(chain.clone(), pool, Arc::default());
     let mut expected = Vec::new();
     for child in 62_710..62_714 {
-        let block = native_block(&node, &chain.head_header().unwrap(), child);
+        let block = chain_block(&chain, &chain.head_header().unwrap(), child);
         expected.push(block.outputs()[0].commitment());
         chain
             .process_block(block, grin_chain::Options::MINE)
             .unwrap();
     }
-    let (mut start, end) = client.height_range_to_pmmr_indices(1, Some(4)).unwrap();
+    let (mut start, end) = client.height_range_to_pmmr_indices(2, Some(5)).unwrap();
     let mut recovered = Vec::new();
     let mut pages = 0;
     loop {

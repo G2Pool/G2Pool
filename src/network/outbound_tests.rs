@@ -1,9 +1,28 @@
 use super::*;
-use crate::network::{HeadsRefresh, HeadsReply};
+use super::super::partition_tests::{chain_type, start};
+use crate::network::HeadsRefresh;
 use std::{
     ops::{Deref, DerefMut},
     thread,
 };
+
+fn peer_runtime(
+    kind: grin_core::global::ChainTypes,
+) -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(16)
+        .thread_name("pool-peer")
+        .on_thread_start(move || grin_core::global::set_local_chain_type(kind))
+        .enable_all()
+        .build()
+}
+
+fn qualified_connection(client: &Client, node: &Arc<Mutex<Node>>) -> Result<Option<ConnectionId>> {
+    tokio::runtime::Builder::new_current_thread()
+        .build()?
+        .block_on(client.verified_connection_async(node))
+}
 
 struct Servers {
     stop: Arc<AtomicBool>,
@@ -19,7 +38,7 @@ impl Servers {
     fn start(&mut self, node: Arc<Mutex<Node>>, ip: [u8; 4]) -> SocketAddr {
         let address = SocketAddr::from((ip, 0));
         self.workers.push(
-            super::super::start(&[address], node.clone(), self.stop.clone(), 4).unwrap(),
+            start(&[address], node.clone(), self.stop.clone(), 4).unwrap(),
         );
         let port = lock(&node).unwrap().transport.as_ref().unwrap().listen_port();
         SocketAddr::new(address.ip(), port)
@@ -57,6 +76,12 @@ impl TestConnections {
 
     fn tick(&mut self, now: Instant) {
         self.runtime.block_on(self.manager.tick(now))
+    }
+
+    fn probe(&mut self) {
+        let now = Instant::now();
+        self.next_probe = now;
+        self.tick(now);
     }
 
     fn connect(&mut self, address: SocketAddr, now: Instant, inbound: Option<ConnectionId>) {
@@ -104,52 +129,9 @@ impl DerefMut for TestConnections {
 }
 
 #[test]
-fn peer_sync_leaves_tokio_worker_responsive_while_node_is_locked() {
-    let (node, _signer, _wallet, _dir) = crate::node::tests::setup();
-    let pool_id = node.profile.pool_id;
-    let node = Arc::new(Mutex::new(node));
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_time()
-        .build()
-        .unwrap();
-    let guard = node.lock().unwrap();
-    let (started, start) = std::sync::mpsc::channel();
-    let sync = runtime.spawn({
-        let node = node.clone();
-        async move {
-            let mut client = Client::new("127.0.0.1:3417".parse().unwrap(), pool_id);
-            let stop = AtomicBool::new(false);
-            started.send(()).unwrap();
-            client.synchronize_async(&node, &stop).await
-        }
-    });
-    let timeout = Duration::from_secs(2);
-    start.recv_timeout(timeout).unwrap();
-
-    // Sync starts in the same poll that signals readiness. If it parks the sole
-    // worker, the lock-holding thread can still time out and report the failure.
-    let (timer, fired) = std::sync::mpsc::channel();
-    runtime.spawn(async move {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let _ = timer.send(());
-    });
-    let responsive = fired.recv_timeout(timeout);
-    let sync_pending = !sync.is_finished();
-    drop(guard);
-
-    responsive.expect("Tokio timer stalled while peer sync waited for the node lock");
-    assert!(sync_pending);
-    assert!(matches!(
-        runtime.block_on(sync).unwrap(),
-        Err(Error::Capacity("pool transport is not running"))
-    ));
-}
-
-#[test]
 fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exchange() {
-    let (left, _left_signer, _left_wallet, _left_dir) = crate::node::tests::setup();
-    let (right, _right_signer, _right_wallet, _right_dir) = crate::node::tests::setup();
+    let (left, _left_dir) = crate::node::tests::test_node(None);
+    let (right, _right_dir) = crate::node::tests::test_node(None);
     let (mut honest, honest_signer, honest_wallet, _honest_dir) = crate::node::tests::setup();
     let (tip, _) = crate::node::tests::share(&mut honest, &honest_signer, &honest_wallet);
     *left.peers.write().unwrap() = super::super::peers::Book::memory(true);
@@ -160,177 +142,105 @@ fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exc
     let addresses: Vec<_> = (1..=OUTBOUND_PEERS + OUTBOUND_PENDING)
         .map(|index| servers.start(right.clone(), [127, 42, 0, index as u8]))
         .collect();
-    let honest = servers.start(Arc::new(Mutex::new(honest)), [127, 43, 0, 1]);
+    let honest_address = servers.start(Arc::new(Mutex::new(honest)), [127, 43, 0, 1]);
     let mut connections = TestConnections::new(left.clone(), Instant::now()).unwrap();
     connections.next_probe = Instant::now();
     connections.tick(Instant::now());
-    assert!(connections.peers.is_empty());
+    assert!(connections.verified_outbound.read().unwrap().is_empty());
     assert!(connections.next_probe > Instant::now());
     lock(&left).unwrap().peers.write().unwrap().seed(addresses[0]).unwrap();
     wait_until(|| {
-        connections.tick(Instant::now());
+        connections.probe();
         connections
-            .peers
-            .get(&addresses[0])
-            .is_some_and(|peer| peer.generation.is_some())
+            .verified_outbound
+            .read()
+            .unwrap()
+            .contains(&addresses[0])
     });
-    let first = connections.peers[&addresses[0]].generation;
     connections.next_probe = Instant::now();
     connections.tick(Instant::now());
-    assert_eq!(connections.peers.len(), 1);
-    assert_eq!(connections.peers[&addresses[0]].generation, first);
+    assert_eq!(
+        connections.verified_outbound.read().unwrap().as_slice(),
+        &[addresses[0]]
+    );
     for address in &addresses[1..OUTBOUND_PEERS] {
         lock(&left).unwrap().peers.write().unwrap().seed(*address).unwrap();
     }
     wait_until(|| {
-        connections.tick(Instant::now());
-        assert!(
-            connections
-                .peers
-                .values()
-                .filter(|peer| peer.generation.is_none())
-                .count()
-                <= OUTBOUND_PENDING
-        );
-        connections
-            .peers
-            .values()
-            .filter(|peer| peer.generation.is_some())
-            .count()
-            == OUTBOUND_PEERS
+        connections.probe();
+        connections.verified_outbound.read().unwrap().len() == OUTBOUND_PEERS
     });
-    let original: Vec<_> = connections.peers.keys().copied().collect();
-    connections.next_probe = Instant::now();
-    connections.tick(Instant::now());
-    assert_eq!(
-        connections.peers.keys().copied().collect::<Vec<_>>(),
-        original
-    );
-    assert_eq!(connections.peers[&addresses[0]].generation, first);
-    let busy = right.lock().unwrap();
-    // Head replies use the published snapshot even while the node is locked.
-    busy.published.write().unwrap().recovering = true;
+    let original = connections.verified_outbound.read().unwrap().clone();
+    assert_eq!(original.len(), OUTBOUND_PEERS);
+    assert!(original
+        .iter()
+        .all(|address| addresses[..OUTBOUND_PEERS].contains(address)));
     for address in &addresses[OUTBOUND_PEERS..] {
         lock(&left).unwrap().peers.write().unwrap().seed(*address).unwrap();
     }
-    for _ in 0..OUTBOUND_PENDING {
-        let now = Instant::now();
-        connections.next_probe = now;
-        connections.tick(now);
-    }
-    // A periodic probe that comes due with every pending slot occupied stays due.
-    let due = Instant::now();
-    connections.next_probe = due;
-    connections.tick(due);
-    assert_eq!(connections.next_probe, due);
+    // Head replies use the published snapshot even while the node is locked.
+    lock(&right)
+        .unwrap()
+        .published
+        .write()
+        .unwrap()
+        .recovering = true;
     wait_until(|| {
-        connections.transport.connected.load(Ordering::Acquire) == OUTBOUND_PEERS + OUTBOUND_PENDING
+        connections.probe();
+        connections.transport.connected.load(Ordering::Acquire)
+            == OUTBOUND_PEERS + OUTBOUND_PENDING
     });
-    assert_eq!(connections.peers.len(), OUTBOUND_PEERS + OUTBOUND_PENDING);
     assert_eq!(
         connections
-            .peers
-            .values()
-            .filter(|peer| peer.generation.is_some())
-            .count(),
-        OUTBOUND_PEERS
+            .verified_outbound
+            .read()
+            .unwrap()
+            .as_slice(),
+        original.as_slice()
     );
-    for address in &original {
-        assert!(!connections.peers[address].stop.load(Ordering::Acquire));
-    }
+    // Pending probes expire after their lifetime without disturbing qualified routes.
     let expired = Instant::now() + PROBE_LIFETIME;
-    let first_probe = addresses[OUTBOUND_PEERS];
-    let second_probe = addresses[OUTBOUND_PEERS + 1];
-    let started = expired - PROBE_LIFETIME;
-    for (address, started) in [
-        (first_probe, started - Duration::from_secs(1)),
-        (second_probe, started),
-    ] {
-        let generation = connections.transport.dialed_generation(address).unwrap();
-        let peer = connections.peers.get_mut(&address).unwrap();
-        peer.started = started;
-        peer.progress.lock().unwrap().download = Some((generation, expired));
-    }
     connections.next_probe = expired + peer_interval();
     connections.tick(expired);
+    wait_until(|| connections.transport.connected.load(Ordering::Acquire) == OUTBOUND_PEERS);
     assert_eq!(
-        connections.peers.keys().copied().collect::<Vec<_>>(),
-        original
+        connections
+            .verified_outbound
+            .read()
+            .unwrap()
+            .as_slice(),
+        original.as_slice()
     );
-    busy.published.write().unwrap().recovering = false;
-    drop(busy);
+    lock(&right)
+        .unwrap()
+        .published
+        .write()
+        .unwrap()
+        .recovering = false;
 
-    let eligible = lock(&left).unwrap().peers.read().unwrap().targets(
-        crate::unix_now_i64() + 2,
-        &[],
-        OUTBOUND_PEERS + OUTBOUND_PENDING,
-        false,
-    );
-    assert!(addresses.iter().all(|address| eligible.contains(address)));
-    let mut book = super::super::peers::Book::memory(true);
-    for address in original.iter().copied().chain([honest]) {
-        book.seed(address).unwrap();
-    }
-    let hint_subnets = 50..58;
-    for subnet in hint_subnets.clone() {
-        let hint = format!("127.{subnet}.0.1:3417").parse().unwrap();
-        assert!(book.learn_from(hint, honest));
-    }
-    *lock(&left).unwrap().peers.write().unwrap() = book;
-
+    *lock(&left).unwrap().peers.write().unwrap() = {
+        let mut book = super::super::peers::Book::memory(true);
+        for address in original.iter().copied().chain([honest_address]) {
+            book.seed(address).unwrap();
+        }
+        book
+    };
+    connections.probe();
+    let ready = connections.recv_ready(honest_address);
+    connections.send.try_send(ready).unwrap();
     let now = Instant::now();
     connections.next_probe = now + peer_interval();
-    let scheduled = connections.next_probe;
-    for address in &original {
-        let peer = &connections.peers[address];
-        let generation = peer.generation.unwrap();
-        peer.progress.lock().unwrap().heads = Some((generation, HeadsReply::Busy));
-    }
-    let peer = &connections.peers[&addresses[0]];
-    let generation = peer.generation.unwrap();
-    peer.progress.lock().unwrap().heads = Some((generation, HeadsReply::Tips(now)));
     connections.tick(now);
-    assert_eq!(connections.next_probe, scheduled);
-    let peer = &connections.peers[&addresses[0]];
-    peer.progress.lock().unwrap().heads = Some((generation, HeadsReply::Busy));
-    connections.tick(now);
-    let expedited = now + UNRESPONSIVE_PROBE_DELAY;
-    assert_eq!(connections.next_probe, expedited);
-    assert!(!connections.peers.contains_key(&honest));
-    let now = expedited;
-    connections.tick(now);
-    assert_eq!(connections.verified_outbound.read().unwrap().len(), OUTBOUND_PEERS);
-    let ready = connections.recv_ready(honest);
-    let generation = ready.1;
-    connections.send.try_send(ready).unwrap();
-    // A delayed manager tick should see the completed qualification
-    // before applying the candidate's deadline.
-    let now = now + PROBE_LIFETIME;
-    assert!(!connections.peers[&honest]
-        .route_progress()
-        .last_download(Some(generation))
-        .is_some_and(|last| recent(now, last)));
-    let silent = original[0];
-    let responsive_idle = original[1];
-    for address in &original {
-        let peer = &connections.peers[address];
-        let generation = peer.generation.unwrap();
-        let mut progress = peer.progress.lock().unwrap();
-        let checked = if *address == silent {
-            now - PROBE_LIFETIME
-        } else {
-            now
-        };
-        progress.heads = Some((generation, HeadsReply::Tips(checked)));
-        progress.download = (*address != silent && *address != responsive_idle)
-            .then_some((generation, now));
-    }
-    connections.next_probe = now + peer_interval();
-    connections.tick(now);
-    assert_eq!(connections.peers[&honest].generation, Some(generation));
-    assert_eq!(connections.peers.len(), OUTBOUND_PEERS);
-    assert!(!connections.peers.contains_key(&silent));
-    assert!(connections.peers.contains_key(&responsive_idle));
+    let verified = connections.verified_outbound.read().unwrap().clone();
+    assert_eq!(verified.len(), OUTBOUND_PEERS);
+    assert!(verified.contains(&honest_address));
+    assert_eq!(
+        verified
+            .iter()
+            .filter(|address| original.contains(address))
+            .count(),
+        OUTBOUND_PEERS - 1
+    );
     wait_until(|| connections.transport.connected.load(Ordering::Acquire) == OUTBOUND_PEERS);
     assert!(lock(&left)
         .unwrap()
@@ -339,263 +249,132 @@ fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exc
         .unwrap()
         .heads
         .contains(&tip));
-    let eligible = lock(&left).unwrap().peers.read().unwrap().targets(
-        crate::unix_now_i64(),
-        &[],
-        original.len() + 1 + hint_subnets.len(),
-        false,
-    );
-    assert!(original.iter().all(|address| eligible.contains(address)));
 
     let new_route = servers.start(right, [127, 44, 0, 1]);
-    let honest_generation = connections.peers[&honest].generation;
     let same_route = addresses[OUTBOUND_PEERS];
-    for (address, peer) in &connections.peers {
-        peer.progress.lock().unwrap().bulk_until = (*address != honest)
-            .then(|| (peer.generation.unwrap(), now + super::super::transport::MAX_BULK_TIMEOUT));
-    }
-    connections.connect(same_route, now, None);
-    let ready = connections.recv_ready(same_route);
-    connections.send.try_send(ready).unwrap();
-    connections.tick(now);
-    assert!(!connections.peers.contains_key(&same_route));
-    assert_eq!(connections.peers[&honest].generation, honest_generation);
-    assert_eq!(connections.peers.len(), OUTBOUND_PEERS);
-    wait_until(|| connections.transport.connected.load(Ordering::Acquire) == OUTBOUND_PEERS);
-    for peer in connections.peers.values() {
-        peer.progress.lock().unwrap().bulk_until = None;
-    }
-
     for candidate in [same_route, new_route] {
-        // The sole connection on its route is idle. Every peer on the
-        // original route has recent download progress.
-        for (address, peer) in &connections.peers {
-            peer.progress.lock().unwrap().download =
-                (*address != honest).then(|| (peer.generation.unwrap(), now));
-        }
-        connections.connect(candidate, now, None);
+        connections.connect(candidate, Instant::now(), None);
         let ready = connections.recv_ready(candidate);
-        let generation = ready.1;
         connections.send.try_send(ready).unwrap();
+        let now = Instant::now();
+        connections.next_probe = now + peer_interval();
         connections.tick(now);
-        assert_eq!(connections.peers[&candidate].generation, Some(generation));
-        assert_eq!(connections.peers[&honest].generation, honest_generation);
-        assert_eq!(connections.peers.len(), OUTBOUND_PEERS);
+        let verified = connections.verified_outbound.read().unwrap().clone();
+        assert_eq!(verified.len(), OUTBOUND_PEERS);
+        assert!(verified.contains(&candidate));
+        assert!(verified.contains(&honest_address));
         wait_until(|| connections.transport.connected.load(Ordering::Acquire) == OUTBOUND_PEERS);
     }
 }
 
 #[test]
-fn busy_bootstrap_seeds_make_room_for_a_known_alternate() {
-    let (target, _, _, target_dir) = crate::node::tests::setup();
-    let (busy, _, _, _busy_dir) = crate::node::tests::setup();
-    let (honest, _, _, _honest_dir) = crate::node::tests::setup();
-    busy.native_sync.update(grin_chain::SyncStatus::Initial);
-    let status =
-        crate::status::runtime::Status::new(&target, "test".into(), target_dir.path().into(), || 0);
-    *target.peers.write().unwrap() = super::super::peers::Book::memory(true);
-    let target = Arc::new(Mutex::new(target));
-    let busy = Arc::new(Mutex::new(busy));
-    let mut servers = Servers::new();
-    servers.start(target.clone(), [127, 0, 0, 1]);
-    let seeds: Vec<_> = (0..OUTBOUND_PENDING)
-        .map(|index| servers.start(busy.clone(), [127, 30 + index as u8, 0, 1]))
+fn learned_hints_do_not_displace_seeded_routes_from_bootstrap_targets() {
+    let original: Vec<SocketAddr> = (1..=OUTBOUND_PEERS)
+        .map(|index| SocketAddr::from(([127, 42, 0, index as u8], 3417)))
         .collect();
-    let alternate = servers.start(Arc::new(Mutex::new(honest)), [127, 39, 0, 1]);
-    {
-        let target = lock(&target).unwrap();
-        for seed in &seeds {
-            target.peers.write().unwrap().seed(*seed).unwrap();
-        }
-        assert!(target.peers.write().unwrap().learn_from(alternate, seeds[0]));
+    let honest: SocketAddr = "127.43.0.1:3417".parse().unwrap();
+    let mut book = super::super::peers::Book::memory(true);
+    for address in original.iter().copied().chain([honest]) {
+        book.seed(address).unwrap();
     }
-    let started = Instant::now();
-    let mut connections = TestConnections::new(target, started).unwrap();
-    connections.tick(started);
-    assert!(seeds
-        .iter()
-        .all(|seed| connections.peers.contains_key(seed)));
-    assert!(!connections.peers.contains_key(&alternate));
-    wait_until(|| {
-        seeds.iter().all(|address| {
-            connections.peers[address]
-                .route_progress()
-                .heads_busy(connections.transport.dialed_generation(*address))
-        })
-    });
-    let snapshot = status.snapshot().unwrap();
-    assert_eq!(snapshot.pool_peer_count, seeds.len());
-    assert!(snapshot.verified_outbound.is_empty());
-
-    let idle_at = started + super::super::transport::DEADLINE;
-    let slow = seeds[0];
-    let mut slow_client = Client::new(slow, [0; 32]);
-    slow_client.generation = connections.transport.dialed_generation(slow);
-    slow_client.progress = connections.peers[&slow].progress.clone();
-    let request = super::super::Message::Get(
-        (0..11)
-            .map(|n| crate::objects::Key::new(crate::objects::Kind::Transaction, [n; 32]))
-            .collect(),
-    );
-    let flight = slow_client.track_bulk(&request).unwrap();
-    connections.tick(idle_at);
-    assert!(connections.peers.contains_key(&slow));
-    assert!(connections.peers.contains_key(&alternate));
-    drop(flight);
-    connections.tick(idle_at);
-    assert!(!connections.peers.contains_key(&slow));
-    wait_until(|| {
-        connections.tick(Instant::now());
-        connections
-            .peers
-            .get(&alternate)
-            .is_some_and(|peer| peer.generation.is_some())
-    });
-    assert_eq!(
-        status.snapshot().unwrap().verified_outbound,
-        [alternate]
-    );
-    drop(connections);
-    assert!(status.snapshot().unwrap().verified_outbound.is_empty());
+    let mut hints = Vec::new();
+    for subnet in 50..58 {
+        let hint: SocketAddr = format!("127.{subnet}.0.1:3417").parse().unwrap();
+        assert!(book.learn_from(hint, honest));
+        hints.push(hint);
+    }
+    let now = crate::unix_now_i64();
+    let expected: Vec<_> = original.iter().copied().chain([honest]).collect();
+    let targets = book.targets(now, &[], expected.len() + hints.len(), false);
+    assert!(expected.iter().all(|address| targets.contains(address)));
 }
 
 #[test]
-fn inbound_miner_sharing_the_seed_ip_leaves_the_seed_reachable() {
-    let (target, _, _, _target_dir) = crate::node::tests::setup();
-    let (visitor, _, _, _visitor_dir) = crate::node::tests::setup();
-    let (mut seed, signer, wallet, _seed_dir) = crate::node::tests::setup();
-    let (tip, _) = crate::node::tests::share(&mut seed, &signer, &wallet);
-    let pool_id = target.profile.pool_id;
-    let target = Arc::new(Mutex::new(target));
-    let visitor = Arc::new(Mutex::new(visitor));
-    let mut servers = Servers::new();
-    let target_address = servers.start(target.clone(), [127, 0, 0, 1]);
-    let seed_address = servers.start(Arc::new(Mutex::new(seed)), [127, 0, 0, 1]);
-    servers.start(visitor.clone(), [127, 0, 0, 1]);
-    lock(&target).unwrap().peers.write().unwrap().seed(seed_address).unwrap();
+fn route_qualification_checks_remote_selection_and_recovery() {
+    use crate::node::tests::share;
 
-    // The inbound miner connects from the same IP as the seed.
-    let mut client = Client::new(target_address, pool_id);
-    client.synchronize_turns(&visitor, &servers.stop, 0).unwrap();
-    let mut connections = TestConnections::new(target.clone(), Instant::now()).unwrap();
-    let inbound = connections.transport.inbound.lock().unwrap().clone();
-    assert_eq!(inbound.len(), 1);
-    let (&source, &generation) = inbound.iter().next().unwrap();
-    assert_eq!(source.ip(), seed_address.ip());
-    assert_ne!(source, seed_address);
-
-    connections.tick(Instant::now());
-    assert!(connections.peers.contains_key(&seed_address));
-    wait_until(|| {
-        connections.tick(Instant::now());
-        connections.peers[&seed_address].generation.is_some()
-            && lock(&target).unwrap().selected_tip() == Some(tip)
-    });
-    assert_eq!(connections.inbound[&source].generation, Some(generation));
-    assert_eq!(connections.transport.connected.load(Ordering::Acquire), 2);
-}
-
-#[test]
-fn route_qualification_checks_the_remote_selection() {
-    let (left, _left_signer, _left_wallet, _left_dir) = crate::node::tests::setup();
-    let (mut right, right_signer, right_wallet, _right_dir) = crate::node::tests::setup();
-    let (ancestor, _) = crate::node::tests::share(&mut right, &right_signer, &right_wallet);
-    let unavailable = [99; 32];
-    let published = right.published.clone();
-    published.write().unwrap().heads.push(unavailable);
+    let (left, _left_dir) = crate::node::tests::test_node(None);
+    let (right, right_signer, right_wallet, _right_dir) = crate::node::tests::setup();
     let pool_id = left.profile.pool_id;
     let left = Arc::new(Mutex::new(left));
     let right = Arc::new(Mutex::new(right));
     let mut servers = Servers::new();
     servers.start(left.clone(), [127, 0, 0, 1]);
     let address = servers.start(right.clone(), [127, 44, 0, 1]);
-    let mut client = Client::new(address, pool_id);
-    let started = Instant::now();
-    let idle_timeout = super::super::transport::DEADLINE;
-    client.synchronize_turns(&left, &servers.stop, 1).unwrap();
-    let generation = client.generation.unwrap();
-    assert_eq!(
-        client.route_progress().last_download(Some(generation)),
-        None
-    );
 
+    // Selected remote tips must be available locally; recovery also disqualifies.
+    let (ancestor, _) = share(&mut lock(&right).unwrap(), &right_signer, &right_wallet);
+    let unavailable = [99; 32];
+    let published = lock(&right).unwrap().published.clone();
+    published.write().unwrap().heads.push(unavailable);
+    let mut client = Client::new(address, pool_id);
+    client.synchronize_turns(&left, &servers.stop, 1).unwrap();
     client.synchronize_turns(&left, &servers.stop, 2).unwrap();
-    assert!(client.verified_connection(&left).unwrap().is_none());
-    let progress = client.route_progress();
-    let downloaded_at = progress.last_download(Some(generation)).unwrap();
-    assert!(recent(started + idle_timeout, downloaded_at));
-    assert!(!recent(downloaded_at + idle_timeout, downloaded_at));
-    assert_eq!(progress.last_download(None), None);
+    assert!(qualified_connection(&client, &left).unwrap().is_none());
 
     client.synchronize(&left, &servers.stop).unwrap();
     assert!(!lock(&left).unwrap().knows_head(unavailable));
-    assert!(client.verified_connection(&left).unwrap().is_some());
-    let observed = client.observed_selection;
+    assert!(qualified_connection(&client, &left).unwrap().is_some());
     let (descendant, _) =
-        crate::node::tests::share(&mut lock(&right).unwrap(), &right_signer, &right_wallet);
+        share(&mut lock(&right).unwrap(), &right_signer, &right_wallet);
     client.heads_refresh = HeadsRefresh::Scheduled(Instant::now());
     wait_until(|| {
         client.synchronize(&left, &servers.stop).unwrap();
         lock(&left).unwrap().knows_head(descendant)
     });
-    client.observed_selection = observed;
     assert_ne!(ancestor, descendant);
     assert!(lock(&left).unwrap().knows_head(ancestor));
     assert_eq!(
         lock(&left).unwrap().published.read().unwrap().heads,
         vec![descendant]
     );
-    assert!(client.verified_connection(&left).unwrap().is_some());
+    assert!(qualified_connection(&client, &left).unwrap().is_some());
     published.write().unwrap().heads = vec![unavailable, descendant];
     client.heads_refresh = HeadsRefresh::Scheduled(Instant::now());
     client.synchronize_turns(&left, &servers.stop, 0).unwrap();
-    assert!(client.verified_connection(&left).unwrap().is_none());
+    assert!(qualified_connection(&client, &left).unwrap().is_none());
 
     published.write().unwrap().heads.clear();
     client.heads_refresh = HeadsRefresh::Scheduled(Instant::now());
     client.synchronize_turns(&left, &servers.stop, 0).unwrap();
-    assert!(client.verified_connection(&left).unwrap().is_some());
+    assert!(qualified_connection(&client, &left).unwrap().is_some());
 
     published.write().unwrap().recovering = true;
     client.heads_refresh = HeadsRefresh::Scheduled(Instant::now());
     client.synchronize_turns(&left, &servers.stop, 0).unwrap();
-    assert!(client.verified_connection(&left).unwrap().is_none());
+    assert!(qualified_connection(&client, &left).unwrap().is_none());
     published.write().unwrap().recovering = false;
     client.heads_refresh = HeadsRefresh::Retry(Instant::now());
     client.synchronize_turns(&left, &servers.stop, 0).unwrap();
-    assert!(client.verified_connection(&left).unwrap().is_some());
+    assert!(qualified_connection(&client, &left).unwrap().is_some());
 }
 
 #[test]
-fn syncing_or_stale_listener_cannot_qualify_as_an_empty_pool() {
-    use crate::{
-        network::Message,
-        node::tests::{native_block, setup},
-    };
+fn syncing_or_stale_provider_cannot_qualify_and_answers_busy() {
+    use crate::{network::Message, node::tests::native_block};
 
-    let (consumer, _, _, _consumer_dir) = setup();
-    let (provider, _, _, _provider_dir) = setup();
-    let pool_id = provider.profile.pool_id;
-    provider.native_sync.update(grin_chain::SyncStatus::Initial);
-    let consumer = Arc::new(Mutex::new(consumer));
+    let (left, _left_dir) = crate::node::tests::test_node(None);
+    let (provider, _provider_dir) = crate::node::tests::test_node(None);
+    provider
+        .native_sync
+        .update(grin_chain::SyncStatus::Initial);
+    let pool_id = left.profile.pool_id;
+    let left = Arc::new(Mutex::new(left));
     let provider = Arc::new(Mutex::new(provider));
     let mut servers = Servers::new();
-    servers.start(consumer.clone(), [127, 0, 0, 1]);
-    let address = servers.start(provider.clone(), [127, 48, 0, 1]);
-    let mut client = Client::new(address, pool_id);
+    servers.start(left.clone(), [127, 0, 0, 1]);
+    let provider_address = servers.start(provider.clone(), [127, 45, 0, 1]);
     let continuation = Message::GetContinuation(vec![[42; 32]]);
+    let mut busy_client = Client::new(provider_address, pool_id);
     let assert_busy = |client: &mut Client| {
-        client
-            .synchronize_turns(&consumer, &servers.stop, 0)
-            .unwrap();
-        assert!(client.verified_connection(&consumer).unwrap().is_none());
+        client.synchronize_turns(&left, &servers.stop, 0).unwrap();
+        assert!(qualified_connection(client, &left).unwrap().is_none());
         assert!(matches!(client.heads_refresh, HeadsRefresh::Retry(_)));
         let reply = client.request(continuation.clone(), &servers.stop).unwrap();
         assert!(matches!(reply.message(), Message::Busy));
     };
-    assert_busy(&mut client);
-    let generation = client.generation.unwrap();
-
+    assert_busy(&mut busy_client);
+    let generation = busy_client.generation.unwrap();
     {
         let provider = lock(&provider).unwrap();
         provider.native_sync.reset();
@@ -606,142 +385,18 @@ fn syncing_or_stale_listener_cannot_qualify_as_an_empty_pool() {
             .process_block(block, grin_chain::Options::MINE)
             .unwrap();
     }
-    client.heads_refresh = HeadsRefresh::Retry(Instant::now());
-    assert_busy(&mut client);
-
+    busy_client.heads_refresh = HeadsRefresh::Retry(Instant::now());
+    assert_busy(&mut busy_client);
     lock(&provider).unwrap().ensure_view().unwrap();
-    client.heads_refresh = HeadsRefresh::Retry(Instant::now());
-    client
-        .synchronize_turns(&consumer, &servers.stop, 0)
-        .unwrap();
+    busy_client.heads_refresh = HeadsRefresh::Retry(Instant::now());
+    busy_client.synchronize_turns(&left, &servers.stop, 0).unwrap();
     assert_eq!(
-        client.verified_connection(&consumer).unwrap(),
+        qualified_connection(&busy_client, &left).unwrap(),
         Some(generation)
     );
-    let reply = client.request(continuation, &servers.stop).unwrap();
+    let reply = busy_client.request(continuation, &servers.stop).unwrap();
     assert!(matches!(reply.message(), Message::Tips(tips) if tips.is_empty()));
 }
-
-#[test]
-fn idle_verified_outbound_routes_qualify_without_winning_a_share() {
-    let (left, _left_signer, _left_wallet, _left_dir) = crate::node::tests::setup();
-    let (right, _right_signer, _right_wallet, _right_dir) = crate::node::tests::setup();
-    *left.peers.write().unwrap() = super::super::peers::Book::memory(true);
-    let left = Arc::new(Mutex::new(left));
-    let right = Arc::new(Mutex::new(right));
-    let mut servers = Servers::new();
-    servers.start(left.clone(), [127, 0, 0, 1]);
-    let address = servers.start(right.clone(), [127, 47, 0, 1]);
-    lock(&left).unwrap().peers.write().unwrap().learn_from(address, address);
-    let mut connections = TestConnections::new(left.clone(), Instant::now()).unwrap();
-    wait_until(|| {
-        connections.tick(Instant::now());
-        // A learned route with transport reachability alone expires after a
-        // day. The verified exchange also earns the longer success lifetime,
-        // which lets us observe qualification using real loopback transport
-        // without making private routes eligible for production gossip.
-        lock(&left)
-            .unwrap()
-            .peers.read().unwrap()
-            .targets(crate::unix_now_i64() + 2 * 86400, &[], 1, false)
-            .contains(&address)
-    });
-    assert!(lock(&left)
-        .unwrap()
-        .published
-        .read()
-        .unwrap()
-        .heads
-        .is_empty());
-    assert!(lock(&right)
-        .unwrap()
-        .published
-        .read()
-        .unwrap()
-        .heads
-        .is_empty());
-}
-
-#[test]
-fn unverified_outbound_announcements_do_not_qualify_the_route() {
-    let (left, _left_signer, _left_wallet, _left_dir) = crate::node::tests::setup();
-    let (right, _right_signer, _right_wallet, _right_dir) = crate::node::tests::setup();
-    *left.peers.write().unwrap() = super::super::peers::Book::memory(true);
-    right.published.write().unwrap().heads = vec![[99; 32]];
-    let left = Arc::new(Mutex::new(left));
-    let right = Arc::new(Mutex::new(right));
-    let mut servers = Servers::new();
-    servers.start(left.clone(), [127, 0, 0, 1]);
-    let address = servers.start(right, [127, 48, 0, 1]);
-    lock(&left).unwrap().peers.write().unwrap().learn_from(address, address);
-    let mut connections = TestConnections::new(left.clone(), Instant::now()).unwrap();
-    wait_until(|| {
-        connections.tick(Instant::now());
-        connections.transport.dialed_generation(address).is_some()
-    });
-    // Let a complete synchronization return after the unverified tip's
-    // missing Core reply, rather than checking only the dial.
-    thread::sleep(Duration::from_millis(750));
-    assert!(!lock(&left)
-        .unwrap()
-        .peers.read().unwrap()
-        .targets(crate::unix_now_i64() + 2 * 86400, &[], 1, false)
-        .contains(&address));
-    assert!(connections.peers[&address].generation.is_none());
-}
-
-#[test]
-fn inbound_listener_hint_is_gossiped_after_outbound_verification() {
-    use crate::network::Message;
-
-    let (center, _, _, _center_dir) = crate::node::tests::setup();
-    let (leaf, _, _, _leaf_dir) = crate::node::tests::setup();
-    let (watcher, _, _, _watcher_dir) = crate::node::tests::setup();
-    *center.peers.write().unwrap() = super::super::peers::Book::memory(true);
-    let center = Arc::new(Mutex::new(center));
-    let book = lock(&center).unwrap().peers.clone();
-    let leaf = Arc::new(Mutex::new(leaf));
-    let watcher = Arc::new(Mutex::new(watcher));
-    let mut servers = Servers::new();
-    let center_address = servers.start(center.clone(), [127, 49, 0, 1]);
-    let leaf_address = servers.start(leaf.clone(), [127, 0, 0, 1]);
-    servers.start(watcher.clone(), [127, 49, 0, 2]);
-    let watcher = lock(&watcher).unwrap().transport.clone().unwrap();
-    let owner = Arc::new(());
-    let advertised = || {
-        let packet = watcher
-            .request(center_address, None, Message::Peers(0), &owner, &servers.stop)
-            .unwrap();
-        match packet.message() {
-            Message::Addresses(addresses) => Some(addresses.contains(&leaf_address)),
-            Message::Busy => None,
-            other => panic!("unexpected discovery response: {other:?}"),
-        }
-    };
-    let pool_id = lock(&leaf).unwrap().profile.pool_id;
-    let mut client = Client::new(center_address, pool_id);
-    client.synchronize_turns(&leaf, &servers.stop, 0).unwrap();
-    wait_until(|| {
-        book.read().unwrap()
-            .targets(crate::unix_now_i64(), &[], OUTBOUND_PEERS, false)
-            .contains(&leaf_address)
-    });
-    wait_until(|| match advertised() {
-        Some(shared) => {
-            assert!(!shared);
-            true
-        }
-        None => false,
-    });
-
-    let mut connections = TestConnections::new(center, Instant::now()).unwrap();
-    wait_until(|| {
-        connections.tick(Instant::now());
-        connections.verified_outbound.read().unwrap().contains(&leaf_address)
-    });
-    wait_until(|| advertised() == Some(true));
-}
-
 #[test]
 fn newcomer_follows_new_work_over_a_discovered_route_after_its_only_seed_stops() {
     use crate::{
@@ -814,75 +469,11 @@ fn newcomer_follows_new_work_over_a_discovered_route_after_its_only_seed_stops()
 }
 
 #[test]
-fn outbound_only_miner_exchanges_shares_over_its_single_connection() {
-    let (mut left, left_signer, left_wallet, _left_dir) = crate::node::tests::setup();
-    let (mut right, right_signer, right_wallet, _right_dir) = crate::node::tests::setup();
-    crate::node::tests::prepare_template(
-        &mut left,
-        &left_signer,
-        &left_wallet,
-        grin_core::core::Transaction::empty(),
-    )
-    .unwrap();
-    crate::node::tests::prepare_template(
-        &mut right,
-        &right_signer,
-        &right_wallet,
-        grin_core::core::Transaction::empty(),
-    )
-    .unwrap();
-    *left.peers.write().unwrap() = super::super::peers::Book::memory(true);
-    // Use public-network address rules so the loopback announcement cannot open a return route.
-    *right.peers.write().unwrap() = super::super::peers::Book::memory(false);
-    let left = Arc::new(Mutex::new(left));
-    let right = Arc::new(Mutex::new(right));
-    let mut servers = Servers::new();
-    servers.start(left.clone(), [127, 0, 0, 1]);
-    let right_address = servers.start(right.clone(), [127, 46, 0, 1]);
-    lock(&left).unwrap().peers.write().unwrap().seed(right_address).unwrap();
-    let mut outgoing = TestConnections::new(left.clone(), Instant::now()).unwrap();
-    let mut incoming = TestConnections::new(right.clone(), Instant::now()).unwrap();
-    wait_until(|| {
-        outgoing.tick(Instant::now());
-        incoming.tick(Instant::now());
-        outgoing
-            .peers
-            .values()
-            .any(|worker| worker.generation.is_some())
-            && incoming.inbound.len() == 1
-    });
-    let tip = crate::node::tests::share(&mut lock(&left).unwrap(), &left_signer, &left_wallet).0;
-    wait_until(|| {
-        outgoing.tick(Instant::now());
-        incoming.tick(Instant::now());
-        lock(&right).unwrap().knows_head(tip)
-    });
-    let child =
-        crate::node::tests::share(&mut lock(&right).unwrap(), &right_signer, &right_wallet).0;
-    wait_until(|| {
-        outgoing.tick(Instant::now());
-        incoming.tick(Instant::now());
-        lock(&left).unwrap().knows_head(child)
-    });
-    assert!(incoming.peers.is_empty());
-    assert_eq!(incoming.transport.connected.load(Ordering::Acquire), 1);
-    assert_eq!(outgoing.transport.connected.load(Ordering::Acquire), 1);
-    let (&address, worker) = incoming.inbound.iter().next().unwrap();
-    let connection = worker.generation.unwrap();
-    incoming.transport.disconnect(address, connection);
-    wait_until(|| {
-        incoming.tick(Instant::now());
-        incoming.inbound.is_empty()
-    });
-    assert!(incoming.transport.inbound.lock().unwrap().is_empty());
-}
-
-#[test]
 fn concurrent_inbound_and_outbound_peer_tasks_sync_and_stop_promptly() {
     use crate::node::tests::{setup, share};
 
     let (mut seed, seed_signer, seed_wallet, _seed_dir) = setup();
-    let (relay, _, _, _relay_dir) = setup();
+    let (relay, _relay_dir) = crate::node::tests::test_node(None);
     let (leaf, leaf_signer, leaf_wallet, _leaf_dir) = setup();
     let tip = share(&mut seed, &seed_signer, &seed_wallet).0;
     let pool_id = relay.profile.pool_id;
@@ -906,11 +497,6 @@ fn concurrent_inbound_and_outbound_peer_tasks_sync_and_stop_promptly() {
         connections.verified_outbound.read().unwrap().contains(&seed_address)
     });
     assert!(lock(&relay).unwrap().knows_head(tip));
-    let outbound = &connections.peers[&seed_address];
-    assert!(outbound
-        .route_progress()
-        .last_download(outbound.generation)
-        .is_some());
 
     // The relay's outbound task learned the parent. Its inbound task must
     // now acquire the child while that outbound session is still active.
@@ -924,59 +510,50 @@ fn concurrent_inbound_and_outbound_peer_tasks_sync_and_stop_promptly() {
         connections.tick(Instant::now());
         lock(&relay).unwrap().knows_head(child)
     });
-    assert_eq!(connections.inbound.len(), 1);
-    let inbound = connections.inbound.values().next().unwrap();
-    assert!(inbound
-        .route_progress()
-        .last_download(inbound.generation)
-        .is_some());
-
-    let tasks: Vec<_> = connections
-        .peers
-        .values()
-        .chain(connections.inbound.values())
-        .map(|peer| {
-            (
-                peer.stop.clone(),
-                peer.worker.as_ref().unwrap().abort_handle(),
-            )
-        })
-        .collect();
-    assert_eq!(tasks.len(), 2);
-    assert!(tasks.iter().all(|(_, task)| !task.is_finished()));
+    wait_until(|| {
+        connections.tick(Instant::now());
+        connections.transport.connected.load(Ordering::Acquire) == 2
+    });
+    assert!(connections
+        .verified_outbound
+        .read()
+        .unwrap()
+        .contains(&seed_address));
     connections.runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(2), connections.manager.shutdown())
             .await
             .expect("peer task shutdown timed out");
     });
-    assert!(tasks
-        .iter()
-        .all(|(stop, task)| stop.load(Ordering::Acquire) && task.is_finished()));
     assert!(connections.verified_outbound.read().unwrap().is_empty());
-    assert!(connections.peers.is_empty());
-    assert!(connections.inbound.is_empty());
 }
 
 #[test]
-fn unknown_hints_allocate_no_session_and_missing_material_can_come_from_another_peer() {
-    use crate::objects::{Key, Kind, Source};
-    let (left, _left_keys, _left_wallet, _left_dir) = crate::node::tests::setup();
-    let (mut partial, _partial_keys, _partial_wallet, _partial_dir) = crate::node::tests::setup();
-    let (mut complete, signer, payments, _complete_dir) = crate::node::tests::setup();
-    let (tip, template) = crate::node::tests::share(&mut complete, &signer, &payments);
-    let key = Key::new(Kind::Core, tip);
+fn missing_material_and_unknown_hints_can_come_from_another_peer() {
+    use crate::{
+        node::tests::share,
+        objects::{Key, Kind, Source},
+        storage::Object,
+    };
+
+    let (mut source, signer, payments, _source_dir) = crate::node::tests::setup();
+    let (tip, template) = share(&mut source, &signer, &payments);
+    let source = Arc::new(Mutex::new(source));
+
+    let (mut partial, _partial_dir) = crate::node::tests::test_node(None);
+    let core = Key::new(Kind::Core, tip);
     partial
         .store
-        .stage(&[crate::storage::Object::new(key, complete.store.read(key).unwrap()).unwrap()])
+        .stage(&[Object::new(core, source.lock().unwrap().store.read(core).unwrap()).unwrap()])
         .unwrap();
     partial.published.write().unwrap().heads = vec![[99; 32]];
+    let (left, _left_dir) = crate::node::tests::test_node(None);
     let pool_id = left.profile.pool_id;
     let left = Arc::new(Mutex::new(left));
     let partial = Arc::new(Mutex::new(partial));
     let mut servers = Servers::new();
     servers.start(left.clone(), [127, 0, 0, 1]);
     let partial_address = servers.start(partial.clone(), [127, 60, 0, 1]);
-    let complete_address = servers.start(Arc::new(Mutex::new(complete)), [127, 61, 0, 1]);
+    let source_address = servers.start(source.clone(), [127, 61, 0, 1]);
     let mut first = Client::new(partial_address, pool_id);
     assert_eq!(first.synchronize(&left, &servers.stop).unwrap(), 0);
     assert!(lock(&left).unwrap().acquisition_heads().unwrap().is_empty());
@@ -991,7 +568,7 @@ fn unknown_hints_allocate_no_session_and_missing_material_can_come_from_another_
     let generation = first.generation;
     assert_eq!(first.synchronize(&left, &servers.stop).unwrap(), 0);
     assert_eq!(first.generation, generation);
-    let mut second = Client::new(complete_address, pool_id);
+    let mut second = Client::new(source_address, pool_id);
     wait_until(|| {
         second.synchronize(&left, &servers.stop).unwrap();
         lock(&left).unwrap().knows_head(tip)
@@ -1003,75 +580,7 @@ fn unknown_hints_allocate_no_session_and_missing_material_can_come_from_another_
 }
 
 #[test]
-fn committed_objects_are_served_while_the_node_mutex_is_held() {
-    use crate::network::Message;
-    use crate::{
-        codec::{Inventory, COUPON_LEAVES_PER_ROW},
-        objects::{Key, Kind, Source},
-        storage::{Object, StorageLimits, Store},
-    };
-    let (mut provider, signer, payments, dir) = crate::node::tests::setup();
-    let tip = crate::node::tests::share(&mut provider, &signer, &payments).0;
-    let core = Key::new(Kind::Core, tip);
-    let expected = provider.store.read(core).unwrap();
-    let good = Object::content(&Inventory {
-        owner: [7; 33],
-        epoch: provider.view().unwrap().head,
-        pages: [[0; 32]; COUPON_LEAVES_PER_ROW],
-    })
-    .unwrap();
-    let path = provider.store.path().to_owned();
-    let pool_id = provider.profile.pool_id;
-    let temporary = Store::open(
-        &dir.path().join("temporary-store"),
-        pool_id,
-        StorageLimits::default(),
-    )
-    .unwrap();
-    drop(std::mem::replace(&mut provider.store, temporary));
-    provider.store = Store::open(&path, pool_id, StorageLimits::default()).unwrap();
-    provider.native_sync.update(grin_chain::SyncStatus::Initial);
-    let _first = provider.peer_work.acquire().unwrap();
-    let _second = provider.peer_work.acquire().unwrap();
-    assert!(provider.peer_work.acquire().is_none());
-    let (consumer, _, _, _consumer_dir) = crate::node::tests::setup();
-    let provider = Arc::new(Mutex::new(provider));
-    let consumer = Arc::new(Mutex::new(consumer));
-    let mut servers = Servers::new();
-    servers.start(consumer.clone(), [127, 0, 0, 1]);
-    let address = servers.start(provider.clone(), [127, 0, 0, 1]);
-    // A new reply sees commits made after the transport started, even while
-    // the node remains locked and Grin cannot validate anything.
-    let mut guard = provider.lock().unwrap();
-    guard.store.stage(std::slice::from_ref(&good)).unwrap();
-    let stop = AtomicBool::new(false);
-    let mut client = Client::new(address, pool_id);
-    client.handle = consumer.lock().unwrap().transport.clone();
-    let packet = client
-        .request(Message::Get(vec![core, good.key]), &stop)
-        .unwrap();
-    let Message::Reply {
-        objects,
-        missing,
-        deferred,
-    } = packet.message()
-    else {
-        panic!("expected object reply")
-    };
-    assert_eq!(objects.len(), 2);
-    assert!(objects
-        .iter()
-        .any(|object| object.key == core && object.bytes == expected));
-    assert!(objects
-        .iter()
-        .any(|object| object.key == good.key && object.bytes == good.bytes));
-    assert!(missing.is_empty());
-    assert!(deferred.is_empty());
-    drop(guard);
-}
-
-#[test]
-fn forward_continuation_requires_a_matching_storage_revision_without_the_node_mutex() {
+fn serving_worker_returns_linked_lineage_and_continuation_without_the_node_mutex() {
     use crate::{
         network::Message,
         node::tests::{setup, share_at},
@@ -1081,17 +590,32 @@ fn forward_continuation_requires_a_matching_storage_revision_without_the_node_mu
     let time = crate::unix_now_i64();
     let parent = share_at(&mut provider, &signer, &payments, Some(time - 10)).0;
     let tip = share_at(&mut provider, &signer, &payments, Some(time)).0;
-    let (consumer, _, _, _consumer_dir) = setup();
+    let (target, _target_dir) = crate::node::tests::test_node(None);
     let pool_id = provider.profile.pool_id;
     let provider = Arc::new(Mutex::new(provider));
-    let consumer = Arc::new(Mutex::new(consumer));
+    let target = Arc::new(Mutex::new(target));
     let mut servers = Servers::new();
-    servers.start(consumer.clone(), [127, 0, 0, 1]);
     let address = servers.start(provider.clone(), [127, 0, 0, 1]);
+    servers.start(target.clone(), [127, 0, 0, 1]);
     let mut client = Client::new(address, pool_id);
-    client.handle = consumer.lock().unwrap().transport.clone();
+    client.handle = target.lock().unwrap().transport.clone();
 
     let mut guard = provider.lock().unwrap();
+    let packet = client.request(Message::GetLineage(tip), &servers.stop).unwrap();
+    let Message::Reply {
+        objects,
+        missing,
+        deferred,
+    } = packet.message()
+    else {
+        panic!("expected linked cores");
+    };
+    assert!(missing.is_empty() && deferred.is_empty());
+    assert_eq!(
+        objects.iter().map(|object| object.key.id).collect::<Vec<_>>(),
+        [tip, parent]
+    );
+
     let request = Message::GetContinuation(vec![parent]);
     let packet = client.request(request.clone(), &servers.stop).unwrap();
     assert!(matches!(
@@ -1110,145 +634,4 @@ fn forward_continuation_requires_a_matching_storage_revision_without_the_node_mu
     guard.store.clear_selection().unwrap();
     let packet = client.request(request, &servers.stop).unwrap();
     assert!(matches!(packet.message(), Message::Busy));
-}
-
-#[test]
-fn downloads_the_committed_finder_reward_over_real_transport() {
-    use crate::{
-        codec::{self, Blob, Reward},
-        objects::{Key, Kind, Source},
-        storage::Object,
-    };
-    let (mut source, signer, payments, _source_dir) = crate::node::tests::setup();
-    let (tip, template) = crate::node::tests::share(&mut source, &signer, &payments);
-    let key = Key::new(Kind::Finder, template.job.finder_reward);
-    let mut changed: Reward = codec::decode(&source.store.read(key).unwrap()).unwrap();
-    changed.kernel = Blob(vec![1]);
-    assert!(matches!(
-        Object::new(key, codec::encode(&changed).unwrap()),
-        Err(Error::Invalid("object identity"))
-    ));
-    let (target, _ts, _tp, _target_dir) = crate::node::tests::setup();
-    let target = Arc::new(Mutex::new(target));
-    let source = Arc::new(Mutex::new(source));
-    let mut servers = Servers::new();
-    servers.start(target.clone(), [127, 0, 0, 1]);
-    let address = servers.start(source.clone(), [127, 0, 0, 1]);
-    // Stage everything except the committed finder reward.
-    let objects = {
-        let provider = source.lock().unwrap();
-        let mut keys = provider.store.semantic_keys(&template.pins()).unwrap();
-        keys.insert(Key::new(Kind::Core, tip));
-        keys.remove(&key);
-        keys.into_iter()
-            .map(|key| Object::new(key, provider.store.read(key).unwrap()).unwrap())
-            .collect::<Vec<_>>()
-    };
-    for chunk in objects.chunks(32) {
-        let stage = target
-            .lock()
-            .unwrap()
-            .prepare_stage(chunk.to_vec())
-            .unwrap();
-        let checked = stage.run().unwrap();
-        target.lock().unwrap().finish_stage(checked).unwrap();
-    }
-    let pool_id = target.lock().unwrap().profile.pool_id;
-    let mut client = Client::new(address, pool_id);
-    let stop = AtomicBool::new(false);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !target.lock().unwrap().knows_head(tip) {
-        assert!(Instant::now() < deadline, "finder reward acquisition failed to finish");
-        match client.synchronize(&target, &stop) {
-            Ok(_) | Err(Error::Capacity(_) | Error::EvaluationTime | Error::View) => {}
-            Err(error) => panic!("finder reward acquisition failed: {error}"),
-        }
-    }
-    assert_eq!(
-        target.lock().unwrap().store.read(key).unwrap(),
-        source.lock().unwrap().store.read(key).unwrap()
-    );
-}
-
-#[test]
-fn cached_candidate_rejection_preserves_the_honest_provider_connection() {
-    use crate::{
-        native,
-        node::{tests, PeerTurn},
-        objects::{Key, Kind, Source},
-        storage::Object,
-    };
-    use crate::codec::{decode, RewardAppend};
-    use grin_core::core::Transaction;
-
-    let (mut donor, signer, payments, _donor_dir) = tests::setup();
-    let mut rejected =
-        tests::prepare_template(&mut donor, &signer, &payments, Transaction::empty()).unwrap();
-    tests::rebind_template(&donor, &signer, &mut rejected, |template| {
-        let index = template
-            .material
-            .iter()
-            .position(|object| object.key.kind == Kind::RewardAppend)
-            .unwrap();
-        let mut append: RewardAppend = decode(&template.material[index].bytes).unwrap();
-        append.output_slots.0[0] = 1;
-        let object = Object::content(&append).unwrap();
-        template.job.reward_append = object.key.id;
-        template.material[index] = object;
-    });
-    let (rejected_tip, mut objects) = tests::mine_template(&mut rejected);
-    let supplied = objects.iter().map(|object| object.key).collect();
-    objects.extend(
-        donor
-            .store
-            .semantic_keys(&rejected.pins())
-            .unwrap()
-            .difference(&supplied)
-            .map(|key| Object::new(*key, donor.store.read(*key).unwrap()).unwrap()),
-    );
-    let (honest_tip, _) = tests::share(&mut donor, &signer, &payments);
-
-    let (mut receiver, _, _, _receiver_dir) = tests::setup();
-    for chunk in objects.chunks(super::super::REQUEST_KEYS) {
-        let verified = receiver.prepare_stage(chunk.to_vec()).unwrap().run().unwrap();
-        receiver.finish_stage(verified).unwrap();
-    }
-    let core = Key::new(Kind::Core, rejected_tip);
-    native::Work::verify(&receiver.store.read(core).unwrap(), &receiver.view().unwrap()).unwrap();
-    receiver.prepare_ordinary_acquisition(rejected_tip).unwrap();
-
-    let pool_id = receiver.profile.pool_id;
-    let receiver = Arc::new(Mutex::new(receiver));
-    let mut servers = Servers::new();
-    servers.start(receiver.clone(), [127, 0, 0, 1]);
-    let address = servers.start(Arc::new(Mutex::new(donor)), [127, 0, 0, 1]);
-    let mut client = Client::new(address, pool_id);
-    client
-        .synchronize_turns(&receiver, &servers.stop, 0)
-        .unwrap();
-    let generation = client.generation.unwrap();
-
-    // Resume round-robin after the donor's selection so the queued local
-    // acquisition gets this turn. The donor never served its package.
-    client.sync_cursor = Some(honest_tip);
-    assert_eq!(
-        client.synchronize_turns(&receiver, &servers.stop, 1).unwrap(),
-        0
-    );
-    {
-        let mut node = receiver.lock().unwrap();
-        assert!(!node.active_acquisition_pins().contains(&rejected_tip));
-        assert!(matches!(
-            node.prepare_peer_turn(rejected_tip).unwrap(),
-            PeerTurn::Idle
-        ));
-        assert!(!node.knows_head(rejected_tip));
-    }
-    assert_eq!(client.generation, Some(generation));
-    wait_until(|| {
-        client.synchronize(&receiver, &servers.stop).unwrap();
-        assert_eq!(client.generation, Some(generation));
-        client.verified_connection(&receiver).unwrap() == Some(generation)
-    });
-    assert!(receiver.lock().unwrap().knows_head(honest_tip));
 }

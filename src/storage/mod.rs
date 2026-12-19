@@ -16,8 +16,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-#[cfg(test)]
-use std::collections::BTreeSet;
 mod auxiliary;
 mod pins;
 pub(crate) use pins::PinGuard;
@@ -170,16 +168,6 @@ pub(crate) struct ReadSource {
     pinned: Option<(Arc<RuntimeSnapshot>, std::time::Instant)>,
 }
 impl ReadSource {
-    #[cfg(test)]
-    pub(crate) fn snapshot_probe(&self) -> std::sync::Weak<RuntimeSnapshot> {
-        Arc::downgrade(&self.pinned.as_ref().expect("pinned reader").0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn expire(&mut self) {
-        self.pinned.as_mut().expect("pinned reader").1 = std::time::Instant::now();
-    }
-
     pub(crate) fn open(&self) -> Result<Store> {
         let now = std::time::Instant::now();
         let (snapshot, deadline) = match &self.pinned {
@@ -418,10 +406,6 @@ impl Store {
     }
     pub(crate) fn rollback_tip(&self) -> Result<Option<Id>> {
         self.snapshot()?.rollback_tip().map_err(runtime_error)
-    }
-    #[cfg(test)]
-    pub fn fence(&mut self, anchor: &Anchor) -> Result<Revision> {
-        self.fence_for_native_view(anchor, false)
     }
     pub(crate) fn fence_for_native_view(
         &mut self,
@@ -727,28 +711,6 @@ impl Store {
             .map(Some)
             .ok_or(Error::View)
     }
-    #[cfg(test)]
-    pub(crate) fn retained_head_keys(&self, tip: Id) -> Result<BTreeSet<Key>> {
-        self.snapshot()?
-            .head_keys(tip)
-            .map_err(runtime_error)?
-            .ok_or(Error::Invalid("missing retained head"))?
-            .into_iter()
-            .map(route_key)
-            .collect()
-    }
-    #[cfg(test)]
-    pub(crate) fn semantic_head_keys(&self, tip: Id) -> Result<BTreeSet<Key>> {
-        self.semantic_keys(&self.retained_head_keys(tip)?)
-    }
-    #[cfg(test)]
-    pub(crate) fn semantic_keys(&self, keys: &BTreeSet<Key>) -> Result<BTreeSet<Key>> {
-        let mut closure = keys.clone();
-        for &key in keys.iter().filter(|key| key.kind == Kind::Inventory) {
-            closure.extend(decode::<Inventory>(&self.read(key)?)?.page_keys());
-        }
-        Ok(closure)
-    }
     pub fn retire(&mut self, tip: Id) -> Result<()> {
         self.check_writer()?;
         let expected = self.snapshot()?.revision().map_err(runtime_error)?;
@@ -758,11 +720,6 @@ impl Store {
         self.runtime
             .retire_head(crate::unix_now(), expected, tip)
             .map_err(runtime_error)
-    }
-    #[cfg(test)]
-    pub fn collect(&mut self, keep: &BTreeSet<Key>, older_than: i64) -> Result<usize> {
-        self.collect_stats(&|key| keep.contains(&key), older_than)
-            .map(|stats| stats.removed)
     }
     pub(crate) fn collect_stats(
         &mut self,

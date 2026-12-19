@@ -96,10 +96,6 @@ impl Node {
             result => result,
         }
     }
-    #[cfg(test)]
-    pub(crate) fn prepare_stage(&self, objects: Vec<Object>) -> Result<Stage> {
-        self.prepare_peer_stage(objects, false, PeerTipPriority::Ordinary)
-    }
     pub(crate) fn prepare_push_stage(
         &self,
         core: Object,
@@ -153,7 +149,7 @@ impl Node {
         }
         Ok(())
     }
-    fn prepare_peer_stage(
+    pub(super) fn prepare_peer_stage(
         &self,
         objects: Vec<Object>,
         probe: bool,

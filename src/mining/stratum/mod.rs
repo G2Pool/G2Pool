@@ -13,8 +13,6 @@ use crate::{
 use grin_core::pow::Proof;
 use serde::Deserialize;
 use serde_json::{json, Value};
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     net::TcpListener,
@@ -459,7 +457,7 @@ impl Vardiff {
     }
 }
 
-struct ConnectionState<'a> {
+pub(crate) struct ConnectionState<'a> {
     telemetry: ConnectionTelemetry<'a>,
     vardiff: Vardiff,
     advertised: VecDeque<AdvertisedJob>,
@@ -665,15 +663,15 @@ impl Submission {
         })
     }
 }
-struct AdmittedSubmission {
+pub(crate) struct AdmittedSubmission {
     template: Arc<Template>,
     nonce: u64,
     proof: Proof,
 }
 
-struct SubmitReply {
-    submitted: Submitted,
-    block_found: bool,
+pub(crate) struct SubmitReply {
+    pub(crate) submitted: Submitted,
+    pub(crate) block_found: bool,
     accepted_at: Option<(u64, u64)>,
 }
 
@@ -965,13 +963,7 @@ impl Mining {
         );
         Ok(move |key| templates.iter().any(|job| job.pins_key(key)))
     }
-    #[cfg(test)]
-    fn admit_submission(&self, request: &Value) -> Result<AdmittedSubmission> {
-        self.admit_submission_for(request, None)
-            .map(|(admitted, _)| admitted)
-    }
-
-    fn admit_submission_for(
+    pub(crate) fn admit_submission_for(
         &self,
         request: &Value,
         state: Option<&ConnectionState<'_>>,
@@ -1022,18 +1014,7 @@ impl Mining {
             advertised_difficulty,
         ))
     }
-    #[cfg(test)]
-    fn submit(&self, submission: AdmittedSubmission) -> Result<Value> {
-        let reply = self.submit_for(submission, None, None)?;
-        Ok(json!({
-            "work_id": hex(&reply.submitted.work_id),
-            "block": reply.block_found,
-            "pool": reply.submitted.pool_accepted,
-            "block_hash": hex(&reply.submitted.block_hash),
-        }))
-    }
-
-    fn submit_for(
+    pub(crate) fn submit_for(
         &self,
         submission: AdmittedSubmission,
         rig: Option<&str>,
@@ -1099,30 +1080,6 @@ impl Mining {
         })()
         .inspect_err(|error| self.telemetry.failed_for(rig, error))
     }
-    #[cfg(test)]
-    pub(crate) fn handle(&self, request: &Value) -> Result<Value> {
-        match request_method(request)? {
-            "login" => Ok(json!("ok")),
-            "keepalive" => Ok(json!("ok")),
-            "getjobtemplate" => {
-                let (id, template, difficulty, _) =
-                    self.usable_job(self.current_template()?, None)?;
-                Ok(job_message(id, &template, difficulty))
-            }
-            "status" => {
-                let (height, difficulty) = self.miner_status_work(None);
-                let totals = self.telemetry.totals();
-                Ok(
-                    json!({"id":env!("CARGO_PKG_NAME"),"height":height,"difficulty":difficulty,
-                    "accepted":totals.shares.accepted_pool.saturating_add(totals.shares.accepted_local),
-                    "rejected":totals.shares.rejected,"stale":totals.shares.stale}),
-                )
-            }
-            "submit" => self.submit(self.admit_submission(request)?),
-            _ => Err(Error::Invalid("unknown Stratum method")),
-        }
-    }
-
     fn miner_status_work(&self, target: Option<u64>) -> (u64, u64) {
         self.current_template()
             .and_then(|current| self.usable_job(current, target))
@@ -1131,26 +1088,6 @@ impl Mining {
             })
     }
 }
-#[cfg(test)]
-pub(crate) fn serve(
-    listener: TcpListener,
-    mining: Arc<Mining>,
-    stop: Arc<AtomicBool>,
-    max_connections: usize,
-) -> Result<()> {
-    grin_core::global::set_local_chain_type(mining.network);
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            let result =
-                serve_async(listener, mining, crate::watch_test_stop(stop.clone()), max_connections)
-                    .await;
-            stop.store(true, Ordering::Release);
-            result
-        })
-}
-
 pub(crate) async fn serve_async(
     listener: TcpListener,
     mining: Arc<Mining>,
@@ -1212,31 +1149,6 @@ fn job_message(id: u64, template: &Template, difficulty: u64) -> Value {
         "pre_pow": template.pre_pow(),
     })
 }
-#[cfg(test)]
-async fn send_job(
-    writer: &mut (impl AsyncWrite + Unpin),
-    mining: &Mining,
-    updates: &mut watch::Receiver<()>,
-    last_job: &mut Option<u64>,
-) -> Result<()> {
-    updates.borrow_and_update();
-    let current = mining.current_template()?;
-    if current.as_ref().map(|job| job.id) == *last_job {
-        return Ok(());
-    }
-    let Ok((id, template, difficulty, _)) = mining.usable_job(current, None) else {
-        return Ok(());
-    };
-    let job = job_message(id, &template, difficulty);
-    write_message(
-        writer,
-        &json!({"id":"Stratum","jsonrpc":"2.0","method":"job","params":job}),
-    )
-    .await?;
-    *last_job = Some(id);
-    Ok(())
-}
-
 async fn send_job_for(
     writer: &mut (impl AsyncWrite + Unpin),
     mining: &Mining,

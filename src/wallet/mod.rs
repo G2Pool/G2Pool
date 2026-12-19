@@ -225,12 +225,6 @@ pub fn sign(secret: &secp::key::SecretKey, message: Id) -> Result<Sig> {
         .try_into()
         .map_err(|_| Error::Invalid("signature width"))
 }
-#[cfg(test)]
-pub(crate) fn kernel(secret: secp::key::SecretKey, features: KernelFeatures) -> Result<TxKernel> {
-    let secp = static_secp_instance();
-    let secp = secp.lock();
-    native::KernelSigner::new(&secp, secret, features)?.sign(&secp, None)
-}
 impl Signer {
     pub(crate) fn resume_catalogue_allocator<C: grin_wallet_libwallet::NodeClient + 'static>(
         &self,
@@ -588,3 +582,6 @@ impl Signer {
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::kernel;

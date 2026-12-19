@@ -95,13 +95,6 @@ impl PinRegistry {
     pub(crate) fn contains(&self, key: Key) -> bool {
         self.lock().refs.contains_key(&key)
     }
-
-    #[cfg(test)]
-    pub(crate) fn tips(&self) -> Vec<Id> {
-        let mut tips: Vec<_> = self.lock().owners.keys().copied().collect();
-        tips.sort_unstable();
-        tips
-    }
 }
 
 pub(crate) struct PinGuard {
@@ -115,11 +108,6 @@ impl PinGuard {
         state.check_replacing(self.tip, keys, max_keys, &[])?;
         state.extend(self.tip, keys);
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn contains(&self, key: &Key) -> bool {
-        self.registry.lock().owners[&self.tip].contains(key)
     }
 }
 

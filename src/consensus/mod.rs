@@ -146,10 +146,6 @@ impl Facts {
     pub(crate) fn zero_fee_plan(&self) -> Option<&Financial> {
         self.payout.as_ref().map(|state| &state.financial)
     }
-    #[cfg(test)]
-    pub(crate) fn zero_fee_payout(&self) -> Option<&PayoutRecord> {
-        self.zero_fee_plan().map(|plan| &plan.record)
-    }
     pub(crate) fn catalogue_history(
         &self,
         owner: Point,
@@ -225,18 +221,6 @@ impl Facts {
     }
     pub(crate) fn pins(&self) -> BTreeSet<Key> {
         self.loaded.keys().copied().collect()
-    }
-    #[cfg(test)]
-    pub(crate) fn replay_pins(&self) -> BTreeSet<Key> {
-        self.leaves
-            .keys()
-            .copied()
-            .chain(
-                self.catalogues
-                    .values()
-                    .flat_map(|catalogue| catalogue.inventory.page_keys()),
-            )
-            .collect()
     }
     fn drop_payloads(&mut self, kind: Kind, keep: Option<Key>) {
         let keys: Vec<_> = self
@@ -401,12 +385,6 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
     fn object<T: StoredObject>(&mut self, id: Id) -> Result<T> {
         let bytes = self.read(Key::new(T::KIND, id))?;
         decode(&bytes).map_err(native::candidate_data_error)
-    }
-    #[cfg(test)]
-    pub(crate) fn share_difficulty(&mut self, parent: &Parent, anchor: &Anchor) -> Result<u64> {
-        let target = self.view.target(anchor)?.difficulty.to_num();
-        self.share_difficulty_at(parent, anchor.height, target)
-            .map(|(difficulty, _)| difficulty)
     }
     fn share_difficulty_at(
         &mut self,
@@ -605,16 +583,6 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
         self.traces.push(trace.clone());
         Ok(())
     }
-    #[cfg(test)]
-    pub fn evaluate(self, tip: Id) -> Result<Evaluation> {
-        self.evaluate_with_facts(tip)
-            .map(|(evaluation, _)| evaluation)
-    }
-    #[cfg(test)]
-    pub(crate) fn evaluate_with_facts(mut self, tip: Id) -> Result<(Evaluation, Facts)> {
-        let result = self.evaluate_candidate(tip)?;
-        Ok((result, self.facts))
-    }
     pub(crate) fn check_budget(&self) -> Result<()> {
         self.budget.check()
     }
@@ -644,19 +612,6 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
         let required = self.retention_keys().collect();
         self.required.clear();
         Ok(Some(required))
-    }
-    #[cfg(test)]
-    pub(crate) fn evaluate_candidate(&mut self, tip: Id) -> Result<Evaluation> {
-        self.reset_dependencies();
-        let mut session = Session::new(tip, self.view.head.clone(), self.view.profile.pool_id);
-        loop {
-            if let Some(result) = session.advance(self, usize::MAX)? {
-                // The returned result now owns this closure. Do not keep a
-                // duplicate set alive beside externally retained results.
-                self.required.clear();
-                return Ok(result);
-            }
-        }
     }
 }
 

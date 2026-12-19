@@ -3,8 +3,6 @@ use super::{
     RouteProgress, INBOUND_PEERS, OUTBOUND_PEERS, OUTBOUND_PENDING,
 };
 use crate::{codec::Anchor, native::Profile, node::Node, Error, Result};
-#[cfg(test)]
-use super::chain_type;
 use super::transport::ConnectionId;
 use std::{
     collections::BTreeMap,
@@ -493,24 +491,6 @@ fn retryable(error: &Error) -> bool {
             | Error::Cancelled
             | Error::PoolRpcTimeout
     )
-}
-
-#[cfg(test)]
-fn peer_runtime(kind: grin_core::global::ChainTypes) -> std::io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(16)
-        .thread_name("pool-peer")
-        .on_thread_start(move || grin_core::global::set_local_chain_type(kind))
-        .enable_all()
-        .build()
-}
-
-#[cfg(test)]
-pub(crate) fn maintain(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>) -> Result<()> {
-    let kind = chain_type(&node)?;
-    grin_core::global::set_local_chain_type(kind);
-    peer_runtime(kind)?.block_on(maintain_async(node, stop))
 }
 
 pub(crate) async fn maintain_async(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>) -> Result<()> {

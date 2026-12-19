@@ -1,7 +1,5 @@
 mod acquisition;
 mod maintenance;
-#[cfg(test)]
-mod native_budget_tests;
 mod staging;
 pub(crate) use acquisition::PeerTurn;
 use acquisition::{Acquisition, Running};
@@ -599,24 +597,6 @@ impl Node {
             })
             .min()
             .map(|(_, Reverse(tip))| tip)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn compare_verified_branches(
-        &self,
-        native_height: u64,
-        left: Id,
-        left_facts: &Facts,
-        right: Id,
-        right_facts: &Facts,
-    ) -> Result<ForkComparison> {
-        let low = self.profile.work_low(native_height);
-        let a = left_facts.branch().ok_or(Error::View)?;
-        let b = right_facts.branch().ok_or(Error::View)?;
-        let a_score = ForkScore::new(a, left_facts, &self.profile, native_height, 0)?;
-        let b_score = ForkScore::new(b, right_facts, &self.profile, native_height, 0)?;
-        assert_eq!((a_score.tip, b_score.tip), (left, right));
-        a_score.compare(a, &b_score, b, low)
     }
 
     pub(crate) fn verified_facts(&self, anchor: &Anchor) -> Option<&Facts> {

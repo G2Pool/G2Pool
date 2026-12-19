@@ -1,6 +1,21 @@
 use super::*;
 use tempfile::tempdir;
 
+impl SharechainDb {
+    pub(crate) fn auxiliary_write(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.auxiliary_transaction(|tx, db| {
+            db.put(tx, key, value)?;
+            Ok(())
+        })
+    }
+    pub(crate) fn auxiliary_delete(&self, key: &[u8]) -> Result<()> {
+        self.auxiliary_transaction(|tx, db| {
+            db.delete(tx, key)?;
+            Ok(())
+        })
+    }
+}
+
 #[test]
 fn routing_namespace_updates_are_atomic_and_isolated() {
     let dir = tempdir().unwrap();
