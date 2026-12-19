@@ -190,7 +190,7 @@ fn idle_recovery_tip_below_half_the_incumbent_target_is_admitted() {
     // Every native block remains available in these test chains.
     for node in [&mut donor, &mut receiver] {
         node.profile.extend_finance_fixture(20);
-        node.profile.share_divisor = 4;
+        node.profile.overrides.share_divisor = Some(4);
         node.store
             .attach_native(node.chain.clone(), node.profile.clone())
             .unwrap();
@@ -236,7 +236,7 @@ fn idle_adjusted_admission_prioritizes_low_target_tips_separately() {
     .unwrap();
     for node in [&mut donor, &mut receiver] {
         node.profile.extend_finance_fixture(20);
-        node.profile.share_divisor = 4;
+        node.profile.overrides.share_divisor = Some(4);
         node.store
             .attach_native(node.chain.clone(), node.profile.clone())
             .unwrap();
@@ -261,7 +261,7 @@ fn idle_adjusted_admission_prioritizes_low_target_tips_separately() {
         donor.profile.network,
         &crate::pool::Pool::alpha(),
     );
-    spam.share_divisor = 64;
+    spam.overrides.share_divisor = Some(64);
     let spam_node_dir = dir.path().join("idle-spam-donor");
     let mut spammer = Node::start(
         donor.chain.clone(),

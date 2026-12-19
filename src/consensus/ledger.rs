@@ -256,7 +256,7 @@ impl<S: Source> Validator<'_, '_, S> {
             parent,
             trace: Trace::join(self.traces.iter().cloned()),
             checked_at: self.view.now,
-            uncle_depth: self.view.profile.uncle_depth,
+            uncle_depth: self.view.profile.uncle_depth(),
         }))
     }
 }

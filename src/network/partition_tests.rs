@@ -275,8 +275,8 @@ fn cold_join_losing_shares_without_transaction_objects() {
             fee: FeeFields::new(0, fee).unwrap(),
         },
         &[
-            build::coinbase_input(profile.subsidy, input),
-            build::output(profile.subsidy - fee, output),
+            build::coinbase_input(profile.subsidy(), input),
+            build::output(profile.subsidy() - fee, output),
         ],
         &keys,
         &ProofBuilder::new(&keys),

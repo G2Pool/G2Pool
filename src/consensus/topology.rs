@@ -18,16 +18,13 @@ impl<S: Source> Validator<'_, '_, S> {
         if core.job.uncles.0.is_empty() {
             return Ok(vec![]);
         }
-        if core.job.uncles.0.len() > usize::from(self.view.profile.max_uncles) {
-            return Err(Error::CandidateRejected("too many uncles"));
-        }
         if let Some(frame) = self
             .facts
             .branch()
             .and_then(|branch| branch.frame(&core.id))
             .filter(|frame| {
                 frame.checked_at <= self.view.now
-                    && frame.uncle_depth == self.view.profile.uncle_depth
+                    && frame.uncle_depth == self.view.profile.uncle_depth()
             })
             .cloned()
         {
@@ -47,7 +44,7 @@ impl<S: Source> Validator<'_, '_, S> {
         let mut ancestors = Vec::new();
         let mut cursor = self.parent(core)?;
         let mut ids = BTreeSet::new();
-        let depth = usize::from(self.view.profile.uncle_depth);
+        let depth = usize::from(self.view.profile.uncle_depth());
         for _ in 0..depth {
             let ancestor = match cursor {
                 Some(a) => a,

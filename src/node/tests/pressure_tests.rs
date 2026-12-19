@@ -324,7 +324,7 @@ fn storage_pressure_catches_up_on_a_competing_branch_across_batches() {
 #[test]
 fn storage_pressure_continues_from_the_common_receipt_window_boundary() {
     let (mut donor, signer, payments, dir) = setup_with_difficulty(Some(1_024));
-    donor.profile.fixture_score_receipts = Some(donor.profile.receipt_window());
+    donor.profile.overrides.score_receipts = Some(donor.profile.receipt_window());
     let object_limit = 500;
     let store = Store::open(
         &dir.path().join("pressure-boundary"),

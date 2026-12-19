@@ -378,7 +378,7 @@ impl Sim {
             );
             // Keep finance history available for the 12-block idle fixture.
             node.profile.extend_finance_fixture(24);
-            node.profile.share_divisor = share_divisor;
+            node.profile.overrides.share_divisor = Some(share_divisor);
             node.store
                 .attach_native(node.chain.clone(), node.profile.clone())
                 .unwrap();
@@ -947,7 +947,7 @@ fn wan_idle_collapse_recovery_and_native_winner_race() {
     let miner = &sim.miners[0];
     let (chain, solutions, mut template) = {
         let mut node = lock(&miner.node).unwrap();
-        let subsidy = node.profile.subsidy;
+        let subsidy = node.profile.subsidy();
         let (keys, input) = tests::native_reward_key(funding);
         let (_, output) = tests::native_reward_key(funding + 100);
         let fee = tx_fee(1, 1, 1);

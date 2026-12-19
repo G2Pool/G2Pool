@@ -4,8 +4,8 @@ use super::*;
 fn fresh_catalogue_covers_every_public_unit_bit() {
     let (node, signer, _payments, _dir) = crate::node::tests::setup();
     let mut view = node.view().unwrap();
-    view.profile.network = grin_core::global::ChainTypes::Mainnet;
-    view.profile.unit_budget = 511;
+    view.profile.overrides.unit_budget = Some(crate::codec::PUBLIC_UNIT_BUDGET);
+    view.profile.overrides.maturity = Some(grin_core::consensus::COINBASE_MATURITY);
     let draft = signer
         .plan_catalogue(&node.store, &view, &CatalogueHistory::default())
         .unwrap();
@@ -351,7 +351,7 @@ fn native_payment_refreshes_only_used_coupon_leaves() {
     use crate::node::tests::{acquire, prepare_template, setup, share, synchronized};
 
     let (mut node, signer, payments, dir) = setup();
-    node.profile.lifetime = 2;
+    node.profile.overrides.lifetime = Some(2);
     node.store
         .attach_native(node.chain.clone(), node.profile.clone())
         .unwrap();
@@ -364,7 +364,7 @@ fn native_payment_refreshes_only_used_coupon_leaves() {
     )
     .unwrap();
     assert_eq!(own.block.outputs().len(), 1);
-    crate::node::tests::assert_finder_amount(&own, node.profile.subsidy);
+    crate::node::tests::assert_finder_amount(&own, node.profile.subsidy());
 
     let finder_data = dir.path().join("finder");
     let finder = payments::Payments::create(&finder_data, payments::tests::Offline).unwrap();
@@ -522,7 +522,7 @@ fn native_payment_refreshes_only_used_coupon_leaves() {
 #[test]
 fn catalogue_renews_when_the_next_receipt_would_outlive_its_epoch() {
     let (mut node, signer, payments, _dir) = crate::node::tests::setup();
-    node.profile.lifetime = 2;
+    node.profile.overrides.lifetime = Some(2);
     let mut plan = signer
         .plan_catalogue(
             &node.store,
@@ -679,7 +679,7 @@ fn reorg_reuses_the_catalogue_when_its_preparation_anchor_is_displaced() {
     use grin_core::core::Transaction;
 
     let (mut node, signer, payments, _dir) = crate::node::tests::setup();
-    node.profile.lifetime = 1;
+    node.profile.overrides.lifetime = Some(1);
     let genesis = node.chain.genesis();
     let save_registration = |node: &mut crate::node::Node| {
         let mut plan = signer

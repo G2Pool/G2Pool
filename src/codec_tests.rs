@@ -35,7 +35,7 @@ fn signed_core_ceiling_covers_each_native_share_profile() {
         global::set_local_chain_type(network);
         let profile = crate::native::Profile::new([0; 32], network, &crate::pool::Pool::alpha());
         let mut header = BlockHeader::default();
-        header.pow.proof.edge_bits = profile.edge_bits;
+        header.pow.proof.edge_bits = profile.edge_bits();
         let bytes = crate::native::native_bytes(&header).unwrap();
         assert!(bytes.len() <= MAX_SHARE_HEADER_BYTES);
         if matches!(network, ChainTypes::Mainnet | ChainTypes::Testnet) {

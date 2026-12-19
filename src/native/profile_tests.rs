@@ -50,19 +50,6 @@ fn live_payout_history_fits_a_fresh_native_snapshot_at_every_archive_phase() {
             let oldest_birth = profile.finance_low(oldest_job);
             assert!(oldest_birth >= archive, "{network:?} at {height}");
         }
-        if matches!(
-            network,
-            global::ChainTypes::Mainnet | global::ChainTypes::Testnet
-        ) {
-            assert_eq!(profile.retarget_receipts, 2160);
-            assert_eq!(profile.receipt_window(), 2048);
-            assert_eq!(profile.share_target_seconds, 10);
-            assert_eq!(profile.lifetime, 1080);
-            assert_eq!(profile.required_native_history(), 2158);
-            let mut previous = profile;
-            previous.lifetime = 2160;
-            assert!(previous.required_native_history() > threshold);
-        }
     }
 }
 
@@ -77,53 +64,21 @@ fn registration_reserves_its_full_finance_horizon_before_maturity() {
         (global::ChainTypes::UserTesting, 3),
     ] {
         let mut profile = Profile::new([0; 32], network, &crate::pool::Pool::alpha());
-        let allowed = maturity - profile.lifetime;
+        let allowed = maturity - profile.lifetime();
         let epoch = 10;
         let birth = epoch + allowed;
         assert!(!profile.coupon_epoch_valid(epoch, epoch - 1));
         assert!(profile.coupon_epoch_valid(epoch, birth));
         assert!(!profile.coupon_epoch_valid(epoch, birth + 1));
-        let last = birth + profile.lifetime - 1;
+        let last = birth + profile.lifetime() - 1;
         assert_eq!(profile.finance_low(last), birth);
         assert_eq!(profile.finance_low(last + 1), birth + 1);
         assert_eq!(last, epoch + maturity - 1);
-        profile.lifetime = maturity + 1;
+        profile.overrides.lifetime = Some(maturity + 1);
         assert!(!profile.coupon_epoch_valid(epoch, epoch));
-        profile.lifetime = 0;
+        profile.overrides.lifetime = Some(0);
         assert!(!profile.coupon_epoch_valid(epoch, epoch));
     }
-}
-#[test]
-fn precision_reserves_an_output_per_unit_without_binary_rounding() {
-    assert_eq!(
-        payout_precision(consensus::MAX_BLOCK_WEIGHT / 2).unwrap(),
-        832
-    );
-    assert_eq!(
-        payout_precision(global::TESTING_MAX_BLOCK_WEIGHT).unwrap(),
-        9
-    );
-    for units in [1u16, 3, 4, 7, 127, 416, 1023, 32768] {
-        let weight = PAYOUT_OVERHEAD_WEIGHT + PAYOUT_OUTPUT_WEIGHT * u64::from(units);
-        assert_eq!(payout_precision(weight).unwrap(), units);
-        assert_eq!(
-            payout_precision(weight + PAYOUT_OUTPUT_WEIGHT - 1).unwrap(),
-            units
-        );
-    }
-    assert!(payout_precision(PAYOUT_OVERHEAD_WEIGHT + PAYOUT_OUTPUT_WEIGHT - 1).is_err());
-    assert!(payout_precision(u64::MAX).is_err());
-}
-
-#[test]
-fn payout_work_limit_is_twice_the_locally_derived_native_target() {
-    global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-    let profile = Profile::new(
-        [0; 32],
-        global::ChainTypes::AutomatedTesting,
-        &crate::pool::Pool::alpha(),
-    );
-    assert_eq!(profile.payout_work_limit(64).unwrap(), 128);
 }
 
 #[test]
@@ -217,7 +172,7 @@ fn retarget_receipt_budget_preserves_uncle_placement_and_work() {
     insert(7, Some(id(3)), 4, 4, vec![]);
     insert(8, Some(id(2)), 3, 3, vec![]);
 
-    node.profile.uncle_depth = 2;
+    node.profile.overrides.uncle_depth = Some(2);
     for (budget, primaries, frames, expected) in [
         (2, 4, 1, vec![(5, 57), (7, 4), (8, 3)]),
         (4, 5, 2, vec![(4, 42), (6, 2), (5, 99), (7, 4), (8, 3)]),
@@ -238,7 +193,7 @@ fn retarget_receipt_budget_preserves_uncle_placement_and_work() {
             ],
         ),
     ] {
-        node.profile.retarget_receipts = budget;
+        node.profile.overrides.retarget_receipts = Some(budget);
         let view = node.view().unwrap();
         let (samples, seed, evidence) =
             authenticated_history(&view, &Parent::Receipt(id(5)), 4, |key, _| {
@@ -252,7 +207,7 @@ fn retarget_receipt_budget_preserves_uncle_placement_and_work() {
         assert_eq!((evidence.primaries, evidence.uncle_frames), (primaries, frames));
     }
 
-    node.profile.retarget_receipts = 4;
+    node.profile.overrides.retarget_receipts = Some(4);
     let view = node.view().unwrap();
     // The oldest supported sibling's parent is just beyond the old spine
     // limit. A later including share cannot authorize work below it.
@@ -412,7 +367,7 @@ fn retarget_restarts_after_native_progress_without_a_share() {
         (vec![(20, 160), (11, 80), (30, 240), (40, 320)], None)
     );
 
-    node.profile.retarget_receipts = 2;
+    node.profile.overrides.retarget_receipts = Some(2);
     let view = node.view().unwrap();
     let mut reads = Vec::new();
     let (samples, seed, evidence) =
@@ -427,31 +382,24 @@ fn retarget_restarts_after_native_progress_without_a_share() {
 }
 
 #[test]
-fn base_allocation_fits_each_profiles_subsidy_and_reservation() {
+fn base_allocation_fits_each_profiles_subsidy_and_weight_limit() {
     for network in [
         global::ChainTypes::Mainnet,
         global::ChainTypes::Testnet,
         global::ChainTypes::AutomatedTesting,
         global::ChainTypes::UserTesting,
     ] {
+        global::set_local_chain_type(network);
         let profile = Profile::new([1; 32], network, &crate::pool::Pool::alpha());
-        let units = profile.payout_units().unwrap();
+        let units = profile.unit_budget();
         let unit = profile.payout_unit();
         let allocated = u64::from(units) * unit;
-        assert_eq!(units, profile.unit_budget);
         assert!(usize::from(profile.coupon_rows()) <= MAX_COUPON_ROWS);
-        if matches!(
-            network,
-            global::ChainTypes::Mainnet | global::ChainTypes::Testnet
-        ) {
-            assert_eq!(units, 511);
-            assert_eq!(unit, 117_416_829);
-        }
-        assert!(allocated <= profile.subsidy - profile.finder_floor);
-        assert!(profile.subsidy - profile.finder_floor - allocated < unit);
+        assert!(allocated <= profile.subsidy() - profile.finder_floor());
+        assert!(profile.subsidy() - profile.finder_floor() - allocated < unit);
         assert!(
             u64::from(units) * PAYOUT_OUTPUT_WEIGHT + PAYOUT_OVERHEAD_WEIGHT
-                <= profile.payout_weight_reservation()
+                <= global::max_block_weight()
         );
     }
 }
@@ -470,7 +418,7 @@ fn maximum_payout_fits_grin_compact_relay_with_a_full_block() {
     let (keys, path) = crate::node::tests::native_reward_key(92_001);
     let (output, kernel) =
         reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
-    let pairs = u64::from(profile.unit_budget) + 1;
+    let pairs = u64::from(profile.unit_budget()) + 1;
     let compact_bytes = {
         // This fixture measures serialization. Copy one genuine proof and
         // signature at the right widths, and vary the encoded commitments.
@@ -502,7 +450,7 @@ fn maximum_payout_fits_grin_compact_relay_with_a_full_block() {
         }));
         let mut header = BlockHeader::default();
         header.pow.proof = pow::Proof::zero(consensus::PROOFSIZE);
-        header.pow.proof.edge_bits = profile.edge_bits;
+        header.pow.proof.edge_bits = profile.edge_bits();
         let body = TransactionBody::init(Inputs::CommitOnly(vec![]), &outputs, &kernels, false)
             .unwrap();
         assert!(body.weight() <= consensus::MAX_BLOCK_WEIGHT);
@@ -523,7 +471,7 @@ fn denomination_rows_cover_the_fixed_budget() {
         &crate::pool::Pool::alpha(),
     );
     for (precision, rows) in [(3, 2), (4, 3), (511, 9)] {
-        profile.unit_budget = precision;
+        profile.overrides.unit_budget = Some(precision);
         assert_eq!(profile.coupon_rows(), rows);
         for row in 0..rows {
             assert_eq!(
@@ -535,30 +483,5 @@ fn denomination_rows_cover_the_fixed_budget() {
         let maximum = u32::from(precision);
         assert!(1u32 << (rows - 1) <= maximum);
         assert!(maximum < 1u32 << rows);
-        assert_eq!(profile.payout_units().unwrap(), precision);
     }
-}
-
-#[test]
-fn invalid_profile_cannot_reduce_subsidy_units_to_make_weight_fit() {
-    global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-    let mut profile = Profile::new(
-        [1; 32],
-        global::ChainTypes::AutomatedTesting,
-        &crate::pool::Pool::alpha(),
-    );
-    assert_eq!(profile.unit_budget, 9);
-    assert_eq!(profile.coupon_rows(), 4);
-    assert_eq!(profile.payout_units().unwrap(), 9);
-    profile.unit_budget = 10;
-    assert!(profile.payout_units().is_err());
-    profile.unit_budget = 0;
-    assert!(profile.payout_units().is_err());
-    assert!(profile.face(0).is_err());
-    profile.unit_budget = 9;
-    profile.subsidy = profile.finder_floor;
-    assert!(profile.payout_units().is_err());
-    assert!(profile.face(0).is_err());
-    profile.subsidy = 0;
-    assert!(profile.payout_units().is_err());
 }

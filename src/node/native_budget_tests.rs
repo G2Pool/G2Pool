@@ -68,7 +68,7 @@ fn cold_validation_of_losing_shares_reads_reward_appends_without_native_writes()
     }
     let (keys, input) = tests::native_reward_key(funding);
     let (_, output) = tests::native_reward_key(funding + 10);
-    let value = node.profile.subsidy;
+    let value = node.profile.subsidy();
     let fee = libtx::tx_fee(1, 1, 1);
     let body = build::transaction(
         KernelFeatures::Plain {

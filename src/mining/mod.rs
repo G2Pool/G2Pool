@@ -301,6 +301,8 @@ impl Preparation {
                 limits: &self.limits,
                 cancel: &self.cancel,
                 facts: self.facts.as_ref(),
+                #[cfg(test)]
+                selection_cap: MAX_JOB_UNCLES,
             },
             &check_selection,
         )?;
@@ -485,8 +487,8 @@ impl Preparation {
                         secondary_scaling: target.secondary_scaling,
                         nonce: 0,
                         proof: Proof {
-                            edge_bits: profile.edge_bits,
-                            nonces: vec![0; profile.proof_size as usize],
+                            edge_bits: profile.edge_bits(),
+                            nonces: vec![0; profile.proof_size() as usize],
                         },
                     },
                     ..BlockHeader::default()
@@ -634,6 +636,8 @@ struct UncleBudget<'a> {
     limits: &'a crate::limits::Limits,
     cancel: &'a std::sync::Arc<std::sync::atomic::AtomicBool>,
     facts: Option<&'a crate::consensus::Facts>,
+    #[cfg(test)]
+    selection_cap: usize,
 }
 
 fn uncles(
@@ -665,7 +669,7 @@ fn uncles(
     let mut cursor = Some(*tip);
     let mut ancestors = Vec::new();
     let mut forbidden = BTreeSet::new();
-    let depth = usize::from(view.profile.uncle_depth);
+    let depth = usize::from(view.profile.uncle_depth());
     for _ in 0..depth {
         let Some(id) = cursor else { break };
         let work = match validator.authenticated(id) {
@@ -716,9 +720,12 @@ fn uncles(
             };
         }
     }
+    let cap = MAX_JOB_UNCLES;
+    #[cfg(test)]
+    let cap = cap.min(budget.selection_cap);
     for id in candidates {
         // Candidates are in canonical order. Stop once the list is full.
-        if uncles.len() == usize::from(view.profile.max_uncles) {
+        if uncles.len() == cap {
             break;
         }
         check_selection()?;
@@ -730,7 +737,6 @@ fn uncles(
         }
         let required = match validator.uncle_dependencies(id, |job| {
             job.anchor.height >= view.profile.finance_low(view.head.height)
-                && job.uncles.0.len() <= usize::from(view.profile.max_uncles)
                 && ancestors
                     .iter()
                     .any(|ancestor| ancestor.job().matches_uncle(job, view.head.height))

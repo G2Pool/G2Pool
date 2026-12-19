@@ -84,7 +84,7 @@ fn losing_share_rejects_inflated_finder_fees_without_matching_hidden_kernels() {
     .unwrap();
     let bitmap = Hash::from_vec(&original_proof.bitmap_root);
     let (_, key) = native_reward_key(96_500);
-    let inflated_value = node.profile.subsidy + 1_000;
+    let inflated_value = node.profile.subsidy() + 1_000;
     let inflated = signer.reward(inflated_value, key).unwrap();
     let finder_obj = Object::content(&Reward {
         output: Blob(native::native_bytes(&inflated.output).unwrap()),
@@ -309,7 +309,7 @@ fn mined_template_preserves_grin_kernels_with_shared_excess() {
             .process_block(block, grin_chain::Options::MINE)
             .unwrap();
     }
-    let subsidy = node.profile.subsidy;
+    let subsidy = node.profile.subsidy();
     let spend = |index| {
         let (keys, input) = native_reward_key(funding + index);
         let (_, output) = native_reward_key(funding + 10 + index);
@@ -395,7 +395,7 @@ fn binding_rejects_noncanonical_evidence_and_low_finder_kernels() {
     ));
     let (keys, path) = native_reward_key(96_900);
     let (output, _) = reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
-    let value = node.profile.subsidy;
+    let value = node.profile.subsidy();
     let secret = keys
         .derive_key(value, &path, SwitchCommitmentType::Regular)
         .unwrap();

@@ -112,7 +112,7 @@ impl WindowMetrics {
         }
         let receipts = record.receipts.len();
         let rates = WindowRates::calculate(record, profile, store, chain);
-        let total_units = profile.unit_budget;
+        let total_units = profile.unit_budget();
         let mut accounts = record
             .accounts
             .iter()
@@ -123,7 +123,7 @@ impl WindowMetrics {
                     shares: shares.get(&row.account).copied().unwrap_or(0),
                     units: row.units,
                     window_pct: percent(row.units.into(), total_units.into()),
-                    payable_pct: percent(payable as f64, profile.subsidy as f64),
+                    payable_pct: percent(payable as f64, profile.subsidy() as f64),
                     payable,
                     estimated_gps: rates
                         .as_ref()
@@ -203,7 +203,7 @@ impl WindowRates {
                 continue;
             }
             *samples.entry(receipt.account).or_default() +=
-                receipt.difficulty as f64 / weight as f64 * f64::from(profile.proof_size);
+                receipt.difficulty as f64 / weight as f64 * f64::from(profile.proof_size());
             measured += 1;
         }
         if earliest >= latest {
@@ -380,21 +380,21 @@ impl Refresher {
             }
         }
         let weight = head
-            .map(|head| graph_weight(head.height.saturating_add(1), profile.edge_bits))
+            .map(|head| graph_weight(head.height.saturating_add(1), profile.edge_bits()))
             .filter(|&weight| weight > 0);
         let share_difficulty = metrics.map(|metrics| metrics.share_difficulty);
         let share_graphs = share_difficulty.zip(weight).map(|(assigned, weight)| {
-            assigned as f64 / weight as f64 * f64::from(profile.proof_size)
+            assigned as f64 / weight as f64 * f64::from(profile.proof_size())
         });
         let grin_gps = next_target.zip(weight).map(|(native, weight)| {
-            f64::from(profile.proof_size) * (native as f64 / weight as f64) / BLOCK_TIME_SEC as f64
+            f64::from(profile.proof_size()) * (native as f64 / weight as f64) / BLOCK_TIME_SEC as f64
         });
         let pool_gps = metrics.and_then(|metrics| metrics.pool_gps);
         let pool = Pool {
             name: status.pool_name,
             pool_id: status.pool_id,
             network: network_name(profile.network),
-            subsidy: profile.subsidy,
+            subsidy: profile.subsidy(),
             tip_id: selected_tip.map(|tip| hex(&tip)),
             share_difficulty,
             share_graphs,
@@ -548,7 +548,7 @@ pub(super) fn payouts(reader: &Reader, id: Id) -> Result<Option<Payouts>> {
         _ => return Ok(None),
     };
 
-    let Some(total_reward) = reader.profile.subsidy.checked_add(known_fees) else {
+    let Some(total_reward) = reader.profile.subsidy().checked_add(known_fees) else {
         return Ok(None);
     };
     let mut payouts = vec![PayoutRow {

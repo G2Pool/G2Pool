@@ -224,7 +224,7 @@ fn local_reporting_accepts_only_verified_proofs_and_keeps_pool_threshold() {
     };
 
     let (mut node, signer, payments, _dir) = setup_with_difficulty(Some(256));
-    node.profile.share_divisor = 4;
+    node.profile.overrides.share_divisor = Some(4);
     node.store
         .attach_native(node.chain.clone(), node.profile.clone())
         .unwrap();
@@ -716,7 +716,7 @@ async fn slow_partial_request_cannot_extend_its_deadline() {
 #[tokio::test(start_paused = true)]
 async fn keepalives_do_not_delay_share_decay_and_silent_connections_close() {
     let (mut node, signer, payments, _dir) = crate::node::tests::setup_with_difficulty(Some(512));
-    node.profile.share_divisor = 4;
+    node.profile.overrides.share_divisor = Some(4);
     node.store
         .attach_native(node.chain.clone(), node.profile.clone())
         .unwrap();
@@ -1271,7 +1271,7 @@ async fn per_connection_vardiff_and_worker_telemetry_isolate_fast_and_slow_rigs(
     };
 
     let (mut node, signer, payments, _dir) = setup_with_difficulty(Some(512));
-    node.profile.share_divisor = 4;
+    node.profile.overrides.share_divisor = Some(4);
     node.store
         .attach_native(node.chain.clone(), node.profile.clone())
         .unwrap();

@@ -426,7 +426,7 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
                 .checked_add(1)
                 .ok_or(Error::Invalid("height overflow"))?,
             &history,
-            u64::from(view.profile.share_target_seconds),
+            u64::from(view.profile.share_target_seconds()),
             starting_target,
         )?;
         Ok((difficulty, evidence))
@@ -503,7 +503,7 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
                 > self
                     .view
                     .now
-                    .saturating_add(i64::from(self.view.profile.future_seconds))
+                    .saturating_add(i64::from(self.view.profile.future_seconds()))
             {
                 return Err(Error::Future);
             }

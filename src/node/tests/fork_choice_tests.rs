@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn lower_target_tip_can_win_after_ordinary_sync() {
     let (mut candidate, signer, payments, dir) = setup_with_difficulty(Some(1_024));
-    candidate.profile.share_divisor = 16;
+    candidate.profile.overrides.share_divisor = Some(16);
     candidate
         .store
         .attach_native(candidate.chain.clone(), candidate.profile.clone())
@@ -64,7 +64,7 @@ fn disconnected_branch_can_return_when_its_newest_receipt_is_trimmed() {
     let (mut returning, signer, wallet, dir) = setup_with_difficulty(Some(1_024));
     returning.profile.extend_finance_fixture(10);
     returning.profile.set_receipt_windows(11);
-    returning.profile.fixture_score_receipts = Some(11);
+    returning.profile.overrides.score_receipts = Some(11);
     returning
         .store
         .attach_native(returning.chain.clone(), returning.profile.clone())
@@ -148,7 +148,7 @@ fn disconnected_undecided_forks_converge_after_their_boundaries_age_out() {
         setup_with_limits(Some(1_024), StorageLimits::default());
     left.profile.extend_finance_fixture(4);
     left.profile.set_receipt_windows(4);
-    left.profile.fixture_score_receipts = Some(4);
+    left.profile.overrides.score_receipts = Some(4);
     left.store
         .attach_native(left.chain.clone(), left.profile.clone())
         .unwrap();
@@ -554,7 +554,7 @@ fn disconnected_branches_compare_certified_work_at_different_cadences() {
         )
         .unwrap();
         let mut tip = [0; 32];
-        for i in 0..=profile.retarget_receipts as i64 {
+        for i in 0..=profile.retarget_receipts() as i64 {
             let timestamp = anchor_time + start + i * interval;
             tip = share_at(&mut branch, &signer, &payments, Some(timestamp)).0;
         }
@@ -592,7 +592,7 @@ fn mined_branch_recovers_after_six_native_blocks_without_a_share() {
     source.profile.set_receipt_windows(8);
     // Put the fixture's initial target above the graph floor without making
     // its six real Grin blocks more expensive to mine.
-    source.profile.share_divisor = 16;
+    source.profile.overrides.share_divisor = Some(16);
     source
         .store
         .attach_native(source.chain.clone(), source.profile.clone())

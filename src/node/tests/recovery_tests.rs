@@ -229,7 +229,7 @@ fn pruned_branch_bootstraps_across_native_extension_and_restart() {
     profile.extend_finance_fixture(8);
     // All of the pre-join work uses one anchor. Use a small evidence cap so
     // the receiver has to bootstrap after the original core is collected.
-    profile.fixture_score_receipts = Some(profile.receipt_window());
+    profile.overrides.score_receipts = Some(profile.receipt_window());
 
     let chain = source.chain.clone();
     drop(source);
@@ -247,8 +247,8 @@ fn pruned_branch_bootstraps_across_native_extension_and_restart() {
     let mut origin = None;
     let mut tip = [0; 32];
     let window = source.profile.receipt_window();
-    let shares = 4 * (window + usize::from(source.profile.uncle_depth));
-    let growth = 2 * (window + usize::from(source.profile.uncle_depth));
+    let shares = 4 * (window + usize::from(source.profile.uncle_depth()));
+    let growth = 2 * (window + usize::from(source.profile.uncle_depth()));
     let start = crate::unix_now_i64() - (shares + growth) as i64 * 10;
     for i in 0..shares {
         tip = share_at(&mut source, &signer, &payments, Some(start + i as i64 * 10)).0;
@@ -994,7 +994,7 @@ fn incumbent_first_refresh_then_expires_dormant_roots() {
     acquire(&right, &mut target, b);
     let selected = target.store.revision().unwrap().unwrap().tip.unwrap();
     let dormant = if selected == a { b } else { a };
-    let lifetime = target.profile.lifetime;
+    let lifetime = target.profile.lifetime();
     for round in 1..=lifetime {
         let before = target.store.revision().unwrap().unwrap().tip.unwrap();
         let block = native_block(
