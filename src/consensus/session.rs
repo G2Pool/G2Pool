@@ -119,26 +119,8 @@ impl Session {
     pub(crate) fn facts(&self) -> Facts {
         self.facts.clone()
     }
-    pub(crate) fn ranked_facts(&self, anchor: &Anchor) -> Option<&Facts> {
-        (self.ranked && &self.anchor == anchor && self.native_winner.is_none()).then_some(&self.facts)
-    }
-    pub(crate) fn unseeded_cursor(&self, anchor: &Anchor) -> Option<Id> {
-        (!self.incremental && &self.anchor == anchor && self.acquiring_lineage())
-            .then_some(self.cursor)
-            .flatten()
-    }
-    pub(crate) fn restart_with_seed(&mut self, mut seeded: Self) {
-        // Keep the acquisition's budget and progress when restarting from
-        // a verified prefix.
-        seeded.budget = self.budget.take();
-        seeded.progress = self.progress;
-        *self = seeded;
-    }
     pub(crate) fn tip_anchor(&self) -> Option<&Anchor> {
         self.facts.work(self.tip).map(|work| &work.job().anchor)
-    }
-    pub(crate) fn tip_has_assigned_target(&self) -> bool {
-        self.facts.targets.contains_key(&self.tip)
     }
     pub(crate) fn acquiring_lineage(&self) -> bool {
         !self.ranked && self.tip_anchor().is_some() && self.missing_uncle_frame.is_none()
@@ -237,9 +219,7 @@ impl Session {
         missing: Key,
         jobs: usize,
     ) -> Option<impl Iterator<Item = Key> + '_> {
-        let keys = |id| {
-            Some(self.facts.work(id)?.job().ordinary_dependencies())
-        };
+        let keys = |id| Some(self.facts.work(id)?.job().ordinary_dependencies());
         let checks = self.body_checks();
         let active = keys(checks.clone().next()?)?;
         let batch_jobs = match (active.contains(&missing), missing.kind) {
@@ -284,11 +264,12 @@ impl Session {
     pub(crate) fn progress(&self) -> u64 {
         self.progress
     }
-    pub(crate) fn native_winner(&self) -> Option<&NativeWinner> {
-        self.native_winner.as_ref()
+    pub(crate) fn take_native_winner(&mut self) -> Option<NativeWinner> {
+        self.native_winner.take()
     }
+    #[cfg(test)]
     pub(crate) fn clear_native_winner(&mut self) {
-        self.native_winner = None;
+        self.take_native_winner();
     }
     pub fn poll<S: Source>(
         &mut self,
@@ -515,9 +496,8 @@ impl Session {
                             self.reuse_index = Some(previous);
                             continue;
                         }
-                        let mut joined = Arc::unwrap_or_clone(
-                            v.facts.topology.take().expect("reuse ledger"),
-                        );
+                        let mut joined =
+                            Arc::unwrap_or_clone(v.facts.topology.take().expect("reuse ledger"));
                         for frame in self.ledger.frames.iter().rev() {
                             joined.prepend(frame.clone())?;
                         }

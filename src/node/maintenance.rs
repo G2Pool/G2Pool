@@ -1,20 +1,4 @@
 use super::*;
-use std::time::Duration;
-
-pub(crate) fn collection_due(elapsed: Duration, pressure: bool) -> bool {
-    elapsed >= collection_interval(pressure)
-}
-
-pub(crate) fn collection_interval(pressure: bool) -> Duration {
-    Duration::from_secs(if pressure { 1 } else { 60 })
-}
-
-pub(crate) fn collection_followup_delay(turn: Duration) -> Duration {
-    // While a sweep is pending, leave at least four times the last turn's
-    // cost available to the rest of the daemon. Cheap turns can run again
-    // on the next main-loop tick.
-    turn.saturating_mul(4).max(Duration::from_millis(100))
-}
 
 impl Node {
     /// Expiry uses the stored evaluation anchor as a conservative upper bound
@@ -24,130 +8,100 @@ impl Node {
         if self.native_sync.is_syncing() {
             return Ok(0);
         }
-        let (anchor, candidates) = {
-            let view = match self.view() {
-                Ok(view) => view,
-                Err(Error::View | Error::NativeUnavailable(_)) => return Ok(0),
-                Err(error) => return Err(error),
-            };
-            if self.revision()?.anchor != view.head {
-                return Ok(0);
-            }
-            let low = self.profile.finance_low(view.head.height);
-            let mut candidates = Vec::new();
-            for head in self.store.heads()? {
-                let waiting_recovery = self.recovery.contains(&(head.tip, head.tip))
-                    && self.tasks.get(&head.tip).is_some_and(|task| {
-                        task.waiting.is_some() && task.session.native_winner().is_none()
-                    });
-                if head.anchor.height >= low
-                    || self.best == Some(head.tip)
-                    || self.tasks.contains_key(&head.tip) && !waiting_recovery
-                    || self.running.contains_key(&head.tip)
-                {
-                    continue;
-                }
-                candidates.push(head.tip);
-            }
-            match view.check() {
-                Ok(()) => {}
-                Err(Error::View | Error::NativeUnavailable(_)) => return Ok(0),
-                Err(error) => return Err(error),
-            }
-            (view.head.clone(), candidates)
+        let view = match self.view() {
+            Ok(view) => view,
+            Err(Error::View | Error::NativeUnavailable(_)) => return Ok(0),
+            Err(error) => return Err(error),
         };
-        let mut retired = 0;
-        for tip in candidates {
-            if self.native_sync.is_syncing() {
-                break;
-            }
-            let view = match self.view() {
-                Ok(view) if view.head == anchor => view,
-                Ok(_) | Err(Error::View | Error::NativeUnavailable(_)) => break,
-                Err(error) => return Err(error),
-            };
-            match view.check() {
-                Ok(()) => {}
-                Err(Error::View | Error::NativeUnavailable(_)) => break,
-                Err(error) => return Err(error),
-            }
-            if self.revision()?.anchor != anchor {
-                break;
-            }
-            self.remove_task(tip);
-            self.store.retire(tip)?;
-            self.validated.remove(&tip);
-            self.retained_scores.remove(&tip);
-            self.recovery.retain(|(origin, _)| *origin != tip);
-            retired += 1;
+        if self.revision()?.anchor != view.head {
+            return Ok(0);
         }
-        Ok(retired)
-    }
-
-    /// Reclaim unowned objects even when the native chain is syncing.
-    pub(crate) fn collect_turn(
-        &mut self,
-        older_than: i64,
-        pinned_by_job: &dyn Fn(Key) -> bool,
-    ) -> Result<crate::storage::sharechain::RuntimeGc> {
-        if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(Error::Cancelled);
-        }
-        self.release_abandoned();
-        // Enqueue expiry releases before the bounded collector turn so its
-        // returned backlog includes the work produced by this duty.
-        match self.expire_dormant_heads() {
-            Ok(0) => {}
-            Ok(_) => self.publish_snapshot()?,
-            Err(error) => log::warn!("dormant head expiry deferred: {error}"),
-        }
-        let keep = self.collection_keep()?;
-        let stats = self
-            .store
-            .collect_stats(&|key| keep.contains(&key) || pinned_by_job(key), older_than)?;
-        // Give ordinary reclamation a complete pass first. Optional heads
-        // can otherwise keep the store under pressure until native expiry.
-        if !stats.pending()
-            && self.store.under_pressure()?
-            && !self.store.drop_rollback_checkpoint()?
-            && self.pressure_release_at.is_none_or(|at| at < older_than)
-        {
-            self.release_alternative_at_pressure()?;
-        }
-        Ok(stats)
-    }
-
-    fn release_alternative_at_pressure(&mut self) -> Result<()> {
-        let Some(best) = self.best else {
-            return Ok(());
-        };
-        if self.native_sync.is_syncing() {
-            return Ok(());
-        }
-        let view = self.view()?;
-        let revision = self.revision()?;
-        if revision.tip != Some(best) || revision.anchor != view.head {
-            return Ok(());
-        }
-        let candidate = self
+        let low = self.profile.finance_low(view.head.height);
+        let candidates: Vec<_> = self
             .store
             .heads()?
             .into_iter()
             .filter(|head| {
-                head.tip != best
-                    && !self.tasks.contains_key(&head.tip)
-                    && !self.running.contains_key(&head.tip)
-                    && !self.recovery.iter().any(|(origin, _)| *origin == head.tip)
+                if head.anchor.height >= low || self.best == Some(head.tip) {
+                    return false;
+                }
+                let Some(task) = self.tasks.get(&head.tip) else {
+                    return true;
+                };
+                !task.in_flight
+                    && (task.waiting.is_some() || task.native_retry_at.is_some())
+                    && self.pending_heads.contains(&(head.tip, head.tip))
             })
-            .min_by_key(|head| (head.anchor == view.head, head.anchor.height, head.tip));
-        if let Some(head) = candidate {
-            view.check()?;
-            self.store.retire(head.tip)?;
-            // Retiring starts the ordinary serving grace. Give that release
-            // time to reclaim space before removing another alternative.
-            self.pressure_release_at = Some(crate::unix_now_i64());
+            .map(|head| head.tip)
+            .collect();
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        match view.check() {
+            Ok(()) => {}
+            Err(Error::View | Error::NativeUnavailable(_)) => return Ok(0),
+            Err(error) => return Err(error),
+        }
+        let retired = self.store.retire_batch(&candidates)?;
+        for tip in candidates {
+            self.tasks.remove(&tip);
+            self.validated.remove(&tip);
+            self.retained_scores.remove(&tip);
+            self.pending_heads.retain(|(origin, _)| *origin != tip);
+        }
+        Ok(retired)
+    }
+
+    fn trim_oldest_head_if_full(&mut self) -> Result<bool> {
+        if !self.store.above_collection_threshold()? {
+            return Ok(false);
+        }
+        let heads = self.store.heads()?;
+        if self.best.is_none() && heads.len() <= 1 {
+            return Ok(false);
+        }
+        let selected = self.store.revision()?.and_then(|revision| revision.tip);
+        let Some(victim) = heads
+            .into_iter()
+            .filter(|head| {
+                Some(head.tip) != self.best
+                    && Some(head.tip) != selected
+                    && !self.tasks.contains_key(&head.tip)
+            })
+            .min_by_key(|head| (head.anchor.height, head.tip))
+        else {
+            return Ok(false);
+        };
+        self.store.retire_batch(&[victim.tip])?;
+        self.validated.remove(&victim.tip);
+        self.retained_scores.remove(&victim.tip);
+        self.pending_heads
+            .retain(|(origin, _)| *origin != victim.tip);
+        Ok(true)
+    }
+
+    /// Reclaim unowned objects even when the native chain is syncing.
+    pub(crate) fn collect_turn(&mut self, now: u64, job_roots: &BTreeSet<Key>) -> Result<usize> {
+        if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        self.release_abandoned();
+        let mut published = match self.expire_dormant_heads() {
+            Ok(count) => count > 0,
+            Err(error) => {
+                log::warn!("dormant head expiry deferred: {error}");
+                false
+            }
+        };
+        let mut keep = self.collection_keep()?;
+        keep.extend(job_roots.iter().copied());
+        let removed = self.store.collect(&keep, now)?;
+        if self.trim_oldest_head_if_full()? {
+            published = true;
+        }
+        if published {
             self.publish_snapshot()?;
         }
-        Ok(())
+        Ok(removed)
     }
 }

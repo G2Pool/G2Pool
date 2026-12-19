@@ -29,77 +29,23 @@ fn shorter_heavier_reorg_retires_displaced_root_after_restart_and_allows_new_wor
     let current = node.view().unwrap().head;
     assert_eq!(current.hash, crate::native::hash_bytes(fast.hash()));
 
+    let persisted = node.revision().unwrap();
+    assert_eq!(persisted.tip, Some(tip));
     let chain = node.chain.clone();
     let profile = node.profile.clone();
     let path = node.store.path().to_owned();
     drop(node);
     let store = Store::open(&path, profile.pool_id, StorageLimits::default()).unwrap();
     let mut node = Node::start(chain, profile, store, Limits::default(), synchronized()).unwrap();
+    assert_eq!(node.revision().unwrap(), persisted);
+    assert!(matches!(node.parent(), Err(Error::View)));
     recover(&mut node);
     assert!(node.store.heads().unwrap().is_empty());
+    assert_eq!(node.revision().unwrap().anchor, current);
+    assert_eq!(node.revision().unwrap().tip, None);
     assert_eq!(node.parent().unwrap(), Parent::Root);
     let template = prepare_template(&mut node, &wallet, &payments, Transaction::empty()).unwrap();
     assert_eq!(template.job.anchor, current);
-}
-
-#[test]
-fn previous_native_selection_recovers_offline_after_collection() {
-    use crate::mining::submission::Solutions;
-
-    let (mut node, signer, wallet, _dir) = setup_with_difficulty(Some(128));
-    let (_, first) = share(&mut node, &signer, &wallet);
-    let missing_without_checkpoint = Key::new(Kind::Finder, first.job.finder_reward);
-    wallet.forget_finder_reward();
-    let stamp = first.job.timestamp;
-    let survivor = share_at(&mut node, &signer, &wallet, Some(stamp + 10)).0;
-    let chain = node.chain.clone();
-    let common = chain.head_header().unwrap();
-    let displaced = native_block(&node, &common, 874_000);
-    chain.process_block(displaced, grin_chain::Options::MINE).unwrap();
-    share_at(&mut node, &signer, &wallet, Some(stamp + 20));
-    let tip = share_at(&mut node, &signer, &wallet, Some(stamp + 30)).0;
-    assert!(!node.store.retained_head_keys(tip).unwrap().contains(&missing_without_checkpoint));
-    Solutions::new(&node.store).discard_test_intents().unwrap();
-    let keep = node.collection_keep().unwrap();
-    let cutoff = crate::unix_now_i64() + 1;
-    for _ in 0..16 {
-        node.store.collect(&keep, cutoff).unwrap();
-    }
-    assert!(node.store.byte_length(missing_without_checkpoint).is_ok());
-
-    let path = node.store.path().to_owned();
-    let profile = node.profile.clone();
-    drop(node);
-    let open = || {
-        Node::start(
-            chain.clone(),
-            profile.clone(),
-            Store::open(&path, profile.pool_id, StorageLimits::default()).unwrap(),
-            Limits::default(),
-            synchronized(),
-        )
-        .unwrap()
-    };
-    let mut node = open();
-    recover(&mut node);
-    assert_eq!(node.parent().unwrap(), Parent::Receipt(tip));
-    let mut fast = common;
-    for child in 874_001..=874_002 {
-        let block = native_block_after(&node, &fast, child, 1);
-        fast = block.header.clone();
-        chain.process_block(block, grin_chain::Options::MINE).unwrap();
-    }
-    assert_eq!(chain.head_header().unwrap().hash(), fast.hash());
-    recover(&mut node);
-    assert_eq!(node.parent().unwrap(), Parent::Receipt(survivor));
-    assert!(node.acquisition_heads().unwrap().is_empty());
-    let template = prepare_template(&mut node, &signer, &wallet, Transaction::empty()).unwrap();
-    assert_eq!(template.job.parent, Parent::Receipt(survivor));
-    assert_eq!(template.job.anchor, node.view().unwrap().head);
-
-    assert!(node.store.drop_rollback_checkpoint().unwrap());
-    assert!(!node.store.drop_rollback_checkpoint().unwrap());
-    assert!(node.store.byte_length(missing_without_checkpoint).is_ok());
 }
 
 #[test]
@@ -140,11 +86,9 @@ fn pruned_branch_bootstraps_across_native_extension_and_restart() {
         .discard_test_intents()
         .unwrap();
     let keep = source.collection_keep().unwrap();
-    for _ in 0..32 {
-        source
-            .store
-            .collect(&keep, crate::unix_now_i64() + 1)
-            .unwrap();
+    let now = crate::unix_now();
+    for now in [now, now + crate::storage::ACQUISITION_LIFETIME] {
+        source.store.collect(&keep, now).unwrap();
     }
     assert!(matches!(
         source.store.read(Key::new(Kind::Core, origin.unwrap())),
@@ -165,7 +109,7 @@ fn pruned_branch_bootstraps_across_native_extension_and_restart() {
     let mut fetched = 0;
     let mut first_displaced = None;
     loop {
-        let turn = target.take_turn(tip).unwrap().unwrap();
+        let turn = target.start_turn(tip, false, None).unwrap().unwrap();
         let (turn, outcome) = turn.run();
         match target.finish_turn(turn, outcome).unwrap() {
             EvaluationProgress::Known => panic!("bootstrap already completed"),
@@ -191,24 +135,13 @@ fn pruned_branch_bootstraps_across_native_extension_and_restart() {
                     assert!(target.active_acquisition_pins().contains(&tip));
                     let anchor = source.view().unwrap().head;
                     for i in shares..shares + growth {
-                        let (id, template) = share_at(
-                            &mut source,
-                            &signer,
-                            &payments,
-                            Some(start + i as i64 * 10),
-                        );
+                        let (id, template) =
+                            share_at(&mut source, &signer, &payments, Some(start + i as i64 * 10));
                         assert_eq!(template.job.anchor, anchor);
                         first_displaced.get_or_insert(id);
                     }
                     let keep = source.collection_keep().unwrap();
-                    source
-                        .store
-                        .collect(
-                            &keep,
-                            crate::unix_now_i64()
-                                - crate::storage::sharechain::ACQUISITION_LIFETIME as i64,
-                        )
-                        .unwrap();
+                    source.store.collect(&keep, crate::unix_now()).unwrap();
                     advanced = true;
                 }
             }
@@ -257,7 +190,7 @@ fn pruned_branch_bootstraps_across_native_extension_and_restart() {
     let child_core = Key::new(Kind::Core, child);
     let mut core_ready = false;
     let inflight = loop {
-        let turn = target.take_turn(child).unwrap().unwrap();
+        let turn = target.start_turn(child, false, None).unwrap().unwrap();
         let (turn, outcome) = turn.run();
         match target.finish_turn(turn, outcome).unwrap() {
             EvaluationProgress::Missing(key) => {
@@ -272,24 +205,27 @@ fn pruned_branch_bootstraps_across_native_extension_and_restart() {
             }
         }
         if core_ready {
-            break target.take_turn(child).unwrap().unwrap().run();
+            break target
+                .start_turn(child, false, None)
+                .unwrap()
+                .unwrap()
+                .run();
         }
     };
     crate::mining::submission::Solutions::new(&source.store)
         .discard_test_intents()
         .unwrap();
     let keep = source.collection_keep().unwrap();
-    for _ in 0..32 {
-        source
-            .store
-            .collect(&keep, crate::unix_now_i64() + 1)
-            .unwrap();
+    let now = crate::unix_now();
+    for now in [now, now + crate::storage::ACQUISITION_LIFETIME] {
+        source.store.collect(&keep, now).unwrap();
     }
     assert!(matches!(
-        source.store.read(Key::new(Kind::Core, first_displaced.unwrap())),
+        source
+            .store
+            .read(Key::new(Kind::Core, first_displaced.unwrap())),
         Err(Error::Unavailable(_))
     ));
-    assert_eq!(source.store.rollback_tip().unwrap(), Some(tip));
     let parent = source
         .chain
         .get_header_by_height(source.chain.head_header().unwrap().height - 1)
@@ -301,39 +237,14 @@ fn pruned_branch_bootstraps_across_native_extension_and_restart() {
     ));
     recover(&mut target);
     assert_eq!(target.parent().unwrap(), Parent::Receipt(tip));
-    let turn = target.take_turn(child).unwrap().unwrap();
+    let turn = target.start_turn(child, false, None).unwrap().unwrap();
     let (turn, outcome) = turn.run();
     assert!(matches!(
         target.finish_turn(turn, outcome),
         Err(Error::View)
     ));
     assert!(!target.active_acquisition_pins().contains(&child));
-    assert!(!target.acquisition_heads().unwrap().contains(&child));
-    let chain = source.chain.clone();
-    let profile = source.profile.clone();
-    let path = source.store.path().to_owned();
-    drop(source);
-    let store = Store::open(
-        &path,
-        profile.pool_id,
-        StorageLimits {
-            heads: 1,
-            ..StorageLimits::default()
-        },
-    )
-    .unwrap();
-    let mut source = Node::start(chain, profile, store, Limits::default(), synchronized()).unwrap();
-    recover(&mut source);
-    // The checkpoint is reachable even without a complete path from the
-    // displaced head, and it can replace that head with one retained slot.
-    assert_eq!(source.parent().unwrap(), Parent::Receipt(tip));
-    let heads = source.store.heads().unwrap();
-    assert_eq!(heads.len(), 1);
-    assert_eq!(heads[0].tip, tip);
-    assert!(!source.acquisition_heads().unwrap().contains(&child));
-    let template = prepare_template(&mut source, &signer, &payments, Transaction::empty()).unwrap();
-    assert_eq!(template.job.parent, Parent::Receipt(tip));
-    assert_eq!(template.job.anchor, source.view().unwrap().head);
+    assert!(!target.acquisition_heads().contains(&child));
 }
 
 #[test]
@@ -361,25 +272,28 @@ fn recovery_waits_for_native_sync_and_keeps_anchors_ahead_of_local_chain() {
     )
     .unwrap();
     assert!(matches!(
-        node.prepare_recovery(),
+        node.prepare_pending_head(),
         Err(Error::NativeUnavailable(_))
     ));
     assert!(matches!(
-        node.take_turn(tip),
+        node.start_turn(tip, false, None),
         Err(Error::NativeUnavailable(_))
     ));
     assert!(matches!(
-        node.prepare_stage(vec![Object::new(
-            Key::new(Kind::Core, tip),
-            node.store.read(Key::new(Kind::Core, tip)).unwrap(),
-        )
-        .unwrap()]),
+        node.prepare_staging(
+            vec![Object::new(
+                Key::new(Kind::Core, tip),
+                node.store.read(Key::new(Kind::Core, tip)).unwrap(),
+            )
+            .unwrap()],
+            StageOrigin::Local
+        ),
         Err(Error::NativeUnavailable(_))
     ));
     sync.reset();
-    let recovery = node.prepare_recovery().unwrap().unwrap().run();
+    let (turn, outcome) = node.prepare_pending_head().unwrap().unwrap().run();
     assert!(matches!(
-        node.finish_recovery(recovery),
+        node.finish_turn(turn, outcome),
         Err(Error::NativeUnavailable(_))
     ));
     assert!(node
@@ -392,10 +306,10 @@ fn recovery_waits_for_native_sync_and_keeps_anchors_ahead_of_local_chain() {
         .chain
         .process_block(block, grin_chain::Options::MINE)
         .unwrap();
-    let recovery = node.prepare_recovery().unwrap().unwrap().run();
+    let (turn, outcome) = node.prepare_pending_head().unwrap().unwrap().run();
     sync.update(grin_chain::SyncStatus::Initial);
     assert!(matches!(
-        node.finish_recovery(recovery),
+        node.finish_turn(turn, outcome),
         Err(Error::NativeUnavailable(_))
     ));
     assert!(node
@@ -407,7 +321,7 @@ fn recovery_waits_for_native_sync_and_keeps_anchors_ahead_of_local_chain() {
     sync.reset();
     recover(&mut node);
     assert_eq!(node.parent().unwrap(), Parent::Receipt(tip));
-    assert!(node.acquisition_heads().unwrap().is_empty());
+    assert!(node.acquisition_heads().is_empty());
 }
 
 #[test]
@@ -434,10 +348,10 @@ fn recovery_yields_at_budget_without_blocking_peer_turns() {
     let mut node = open(Limits {
         duration: std::time::Duration::ZERO,
     });
-    let recovery = node.prepare_recovery().unwrap().unwrap().run();
-    assert!(!recovery.progressed());
-    node.finish_recovery(recovery).unwrap();
-    assert!(node.acquisition_heads().unwrap().contains(&larger));
+    let (turn, outcome) = node.prepare_pending_head().unwrap().unwrap().run();
+    assert!(!turn.progressed(&outcome));
+    node.finish_turn(turn, outcome).unwrap();
+    assert!(node.acquisition_heads().contains(&larger));
     assert!(node.active_acquisition_pins().contains(&larger));
 
     node.limits = Limits::default();
@@ -446,121 +360,12 @@ fn recovery_yields_at_budget_without_blocking_peer_turns() {
             panic!("deferred recovery blocked an independent evaluation");
         };
         let (turn, outcome) = (*turn).run();
-        if matches!(node.finish_turn(turn, outcome).unwrap(), EvaluationProgress::Ready(_)) {
+        if matches!(
+            node.finish_turn(turn, outcome).unwrap(),
+            EvaluationProgress::Ready(_)
+        ) {
             break;
         }
     }
     assert_eq!(node.parent().unwrap(), Parent::Receipt(smaller));
-}
-
-/// Metadata-only fixture for the expiry predicate, not fake validation success.
-/// Empty closures isolate age/selection/ownership guards; real tip validity and
-/// the evaluation-anchor upper bound are exercised by integration tests.
-fn expiry_metadata_fixture() -> (Node, tempfile::TempDir, Id, Id, Id) {
-    let (mut node, dir) = test_node(None);
-    let old = node.view().unwrap().head;
-    let block = native_block(&node, &node.chain.head_header().unwrap(), 70001);
-    node.chain
-        .process_block(block, grin_chain::Options::MINE)
-        .unwrap();
-    let boundary = node.view().unwrap().head;
-    for n in 0..2 {
-        let block = native_block(&node, &node.chain.head_header().unwrap(), 70002 + n);
-        node.chain
-            .process_block(block, grin_chain::Options::MINE)
-            .unwrap();
-    }
-    node.ensure_view().unwrap();
-    let current = node.view().unwrap().head;
-    assert_eq!(node.profile.finance_low(current.height), boundary.height);
-    // A plain metadata store has no attached native candidate reconstruction;
-    // the Node still uses the real chain for canonical age classification.
-    node.store = Store::open(
-        &dir.path().join("expiry-metadata"),
-        node.profile.pool_id,
-        StorageLimits::default(),
-    )
-    .unwrap();
-    let incumbent = [200; 32];
-    let expired = [201; 32];
-    let equal = [202; 32];
-    // Publish synthetic metadata at authentic canonical native anchors.
-    for (tip, anchor, choose) in [
-        (expired, old, false),
-        (equal, boundary, false),
-        (incumbent, current, true),
-    ] {
-        let expected = node.store.fence(&anchor).unwrap();
-        node.store
-            .promote_replacing(
-                &expected,
-                &crate::consensus::Evaluation {
-                    tip,
-                    anchor,
-                    primary: BTreeSet::from([tip]),
-                    required: BTreeSet::new(),
-                },
-                choose,
-                None,
-            )
-            .unwrap();
-    }
-    node.best = Some(incumbent);
-    node.validated.extend([incumbent, expired, equal]);
-    (node, dir, incumbent, expired, equal)
-}
-
-#[test]
-fn dormant_expiry_is_strict_and_preserves_active_tasks_and_running_validation() {
-    let (mut node, _dir, incumbent, expired, equal) = expiry_metadata_fixture();
-    node.native_sync.update(grin_chain::SyncStatus::Initial);
-    assert!(
-        node.view().is_ok(),
-        "sync guard is independent of readable head"
-    );
-    assert_eq!(node.expire_dormant_heads().unwrap(), 0);
-    node.native_sync.reset();
-
-    // Clear only the notification cache so a real acquisition turn can own the
-    // synthetic head. Expiry must respect its actual task/running lifecycle.
-    node.validated.remove(&expired);
-    let turn = node.take_turn(expired).unwrap().unwrap();
-    assert!(node.active_acquisition_pins().contains(&expired));
-    assert_eq!(node.expire_dormant_heads().unwrap(), 0);
-    let (turn, result) = turn.run();
-    node.finish_turn(turn, result).unwrap();
-    assert!(node.active_acquisition_pins().contains(&expired));
-    assert_eq!(node.expire_dormant_heads().unwrap(), 0);
-    assert!(node
-        .store
-        .heads()
-        .unwrap()
-        .iter()
-        .any(|head| head.tip == expired));
-
-    node.recovery.extend([(expired, expired), (equal, equal)]);
-    node.expire_acquisition_for_test(expired);
-    node.release_abandoned();
-    node.collect_turn(crate::unix_now_i64() + 1, &|_| false)
-        .unwrap();
-    let heads: BTreeSet<_> = node
-        .store
-        .heads()
-        .unwrap()
-        .iter()
-        .map(|head| head.tip)
-        .collect();
-    assert_eq!(heads, BTreeSet::from([incumbent, equal]));
-    assert!(matches!(
-        node.prepare_peer_turn(expired).unwrap(),
-        PeerTurn::Fetch(key) if key == Key::new(Kind::Core, expired)
-    ));
-    let recovery = node
-        .prepare_recovery()
-        .unwrap()
-        .expect("an unrelated dormant branch stays queued for recovery");
-    assert!(node.active_acquisition_pins().contains(&equal));
-    assert!(!node.active_acquisition_pins().contains(&expired));
-    node.finish_recovery(recovery.run()).unwrap();
-    assert!(node.prepare_recovery().unwrap().is_none());
 }

@@ -1,5 +1,5 @@
 use super::wire::MAX_PEER_ADDRESSES;
-use crate::{codec::Id, Error, Result};
+use crate::{codec::Id, storage::Store, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
@@ -10,6 +10,8 @@ use std::{
 pub(crate) const MAX_SEEDS: usize = 64;
 const MAX_VERIFIED: usize = 128;
 const MAX_HINTS: usize = 256;
+const MAX_PEERS: usize = MAX_SEEDS + MAX_VERIFIED + MAX_HINTS;
+const MAX_PEER_BOOK_BYTES: usize = MAX_PEERS * 1100;
 const MAX_HINTS_PER_SOURCE: usize = 16;
 const BUSY_RETRY_SECONDS: i64 = 2;
 const MAX_VERIFIED_BACKOFF_EXPONENT: u8 = 2;
@@ -89,7 +91,7 @@ pub struct Book {
     generation: u64,
     saved: u64,
     local: bool,
-    database: Option<crate::storage::sharechain::SharechainDb>,
+    store: Option<Store>,
     peers: BTreeMap<SocketAddr, Peer>,
     pub(crate) bans: super::bans::IpBans,
 }
@@ -146,38 +148,44 @@ impl Book {
             generation: 1,
             saved: 0,
             local,
-            database: None,
+            store: None,
             peers: BTreeMap::new(),
             bans: super::bans::IpBans::default(),
         }
     }
 
-    fn from_database(
-        sharechain: crate::storage::sharechain::SharechainDb,
+    pub fn open_store(
+        store: &Store,
+        pool_id: Id,
         local: bool,
         seeds: &[SocketAddr],
     ) -> Result<Self> {
+        if store.pool_id() != pool_id {
+            return Err(Error::Invalid("peer database identity"));
+        }
         let seeds = validate_seeds(seeds.iter().copied())?;
-        let rows = sharechain
-            .read_peers()
-            .map_err(crate::storage::runtime_error)?;
+        let bytes = store.reader().read_peers()?.unwrap_or_default();
+        if bytes.len() > MAX_PEER_BOOK_BYTES {
+            return Err(Error::Invalid("peer book bytes"));
+        }
+        let records: BTreeMap<String, serde_json::Value> =
+            serde_json::from_slice(&bytes).unwrap_or_default();
+        if records.len() > MAX_PEERS {
+            return Err(Error::Invalid("peer book count"));
+        }
         let mut book = Self::memory(local);
-        book.database = Some(sharechain);
+        book.store = Some(store.clone());
         for &seed in &seeds {
             book.seed(seed)?;
         }
         let now = crate::unix_now_i64();
         let mut learned = Vec::new();
-        for (key, bytes) in rows {
-            let Ok(text) = std::str::from_utf8(key.strip_prefix(b"peers/").unwrap_or_default())
-            else {
-                continue;
-            };
+        for (text, record) in records {
             let Ok(address) = text.parse::<SocketAddr>() else {
                 continue;
             };
             let address = crate::network::normalize(address);
-            let Ok(mut peer) = serde_json::from_slice::<Peer>(&bytes) else {
+            let Ok(mut peer) = serde_json::from_value::<Peer>(record) else {
                 continue;
             };
             peer.seed = seeds.binary_search(&address).is_ok();
@@ -215,17 +223,6 @@ impl Book {
         }
 
         Ok(book)
-    }
-    pub fn open_store(
-        store: &crate::storage::Store,
-        pool_id: Id,
-        local: bool,
-        seeds: &[SocketAddr],
-    ) -> Result<Self> {
-        if store.pool_id() != pool_id {
-            return Err(Error::Invalid("peer database identity"));
-        }
-        Self::from_database(store.database(), local, seeds)
     }
     pub fn seed(&mut self, addr: SocketAddr) -> Result<()> {
         let addr = validate_seed(addr)?;
@@ -530,7 +527,7 @@ impl Book {
             return None;
         }
         Some(Persistence {
-            database: self.database.clone()?,
+            store: self.store.clone()?,
             generation: self.generation,
             peers: self.peers.clone(),
         })
@@ -541,24 +538,17 @@ impl Book {
 }
 
 pub struct Persistence {
-    database: crate::storage::sharechain::SharechainDb,
+    store: Store,
     generation: u64,
     peers: BTreeMap<SocketAddr, Peer>,
 }
 impl Persistence {
     pub fn write(self) -> Result<u64> {
-        let runtime = &self.database;
-        let mut desired = Vec::with_capacity(self.peers.len());
-        for (address, peer) in self.peers {
-            let endpoint = address.to_string();
-            let record = serde_json::to_vec(&peer)?;
-            let mut key = b"peers/".to_vec();
-            key.extend_from_slice(endpoint.as_bytes());
-            desired.push((key, record));
+        let bytes = serde_json::to_vec(&self.peers)?;
+        if bytes.len() > MAX_PEER_BOOK_BYTES || self.peers.len() > MAX_PEERS {
+            return Err(Error::Capacity("peer book"));
         }
-        runtime
-            .replace_peers(&desired)
-            .map_err(crate::storage::runtime_error)?;
+        self.store.write_peers(&bytes)?;
         Ok(self.generation)
     }
 }

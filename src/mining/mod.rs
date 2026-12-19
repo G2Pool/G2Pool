@@ -6,7 +6,7 @@ use crate::{
     native,
     node::Node,
     objects::{Key, Kind, Source},
-    storage::{Object, Revision},
+    storage::{Object, Revision, Snapshot},
     wallet::Signer,
     Error, Result,
 };
@@ -28,12 +28,11 @@ pub struct Template {
     native_target: u64,
     pub block: Block,
     pub material: Vec<Object>,
-    parent_dependencies: Option<std::sync::Arc<crate::storage::PublishedHead>>,
-    dependencies: std::collections::BTreeSet<Key>,
+    dependencies: BTreeSet<Key>,
 }
 /// The only phase that owns the initial wallet-read snapshot.
 pub(crate) struct WalletPreparation {
-    source: crate::storage::ReadSource,
+    source: Snapshot,
     chain: std::sync::Arc<grin_chain::Chain>,
     profile: native::Profile,
     anchor: Anchor,
@@ -49,10 +48,10 @@ pub(crate) struct WalletReady {
 impl WalletPreparation {
     pub(crate) fn new(node: &mut Node, account: Point) -> Result<Self> {
         node.ensure_view()?;
-        let anchor = node.revision()?.anchor;
+        let anchor = node.view()?.head;
         let history = node.wallet_catalogue_history(account, &anchor);
         Ok(Self {
-            source: node.store.read_source()?,
+            source: node.store.snapshot()?,
             chain: node.chain.clone(),
             profile: node.profile.clone(),
             anchor,
@@ -66,7 +65,8 @@ impl WalletPreparation {
         wallet: &Signer,
         payments: &crate::wallet::payments::Payments<C>,
     ) -> Result<WalletReady> {
-        let store = self.source.open()?;
+        let store = self.source;
+        store.check_deadline()?;
         let view = native::View::pin(&self.chain, self.profile, crate::unix_now_i64())?;
         if view.head != self.anchor {
             return Err(Error::View);
@@ -75,7 +75,6 @@ impl WalletPreparation {
         let freshness = draft.freshness();
         view.check()?;
         drop(store);
-        drop(self.source);
         // No reader clone survives into local proof generation.
         let registration = draft.materialize(wallet, payments, || {
             if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -86,10 +85,7 @@ impl WalletPreparation {
                     .published
                     .read()
                     .map_err(|_| Error::Invalid("publication snapshot poisoned"))?;
-                if snapshot
-                    .revision
-                    .as_ref()
-                    .is_some_and(|r| r.anchor == self.anchor)
+                if snapshot.validation_anchor.as_ref() == Some(&self.anchor)
                     && snapshot.wallet_catalogue_history.as_ref().is_some_and(
                         |(account, history)| {
                             *account == wallet.account() && freshness.invalidated_by(history)
@@ -115,8 +111,7 @@ impl WalletReady {
         let revision = node.revision()?;
         // Wallet proofs only need the native state and previous registration.
         // Commit them before choosing a sharechain parent.
-        if view.head != revision.anchor
-            || registration.birth != view.head
+        if registration.birth != view.head
             || registration.pool_id != view.profile.pool_id
             || node.store.wallet_catalogue()? != self.registration.previous
             || self
@@ -125,6 +120,7 @@ impl WalletReady {
         {
             return Err(Error::View);
         }
+        let revision_is_current = view.head == revision.anchor;
         view.anchor(&registration.birth)?;
         view.check()?;
         if node.cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -138,17 +134,20 @@ impl WalletReady {
                 .publish_wallet_catalogue(&mut self.registration)?;
             node.wake_waiting_keys(self.registration.objects.iter().map(|object| object.key));
         }
+        if !revision_is_current {
+            return Err(Error::View);
+        }
         Preparation::new(node, revision, self.registration)
     }
 }
 pub(crate) struct Preparation {
-    source: crate::storage::ReadSource,
+    source: Snapshot,
     chain: std::sync::Arc<grin_chain::Chain>,
     profile: native::Profile,
     revision: Revision,
     registration: crate::wallet::CataloguePlan,
     parent: Parent,
-    parent_dependencies: Option<std::sync::Arc<crate::storage::PublishedHead>>,
+    parent_dependencies: BTreeSet<Key>,
     facts: Option<crate::consensus::Facts>,
     limits: crate::limits::Limits,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -191,11 +190,11 @@ impl Preparation {
         registration: crate::wallet::CataloguePlan,
     ) -> Result<Self> {
         Ok(Self {
-            source: node.store.read_source()?,
+            source: node.store.snapshot()?,
             chain: node.chain.clone(),
             profile: node.profile.clone(),
             parent: node.parent()?,
-            parent_dependencies: node.store.selected_head(&revision)?,
+            parent_dependencies: node.store.head_keys(&revision)?,
             registration,
             facts: node.verified_facts(&revision.anchor).cloned(),
             revision,
@@ -211,12 +210,7 @@ impl Preparation {
         wallet: &Signer,
         payments: &crate::wallet::payments::Payments<C>,
         current: Option<(&Template, std::time::Instant)>,
-        mut select_transactions: impl FnMut(
-            &native::View<'_>,
-            u64,
-            usize,
-            bool,
-        ) -> Result<Transaction>,
+        mut select_transactions: impl FnMut(&native::View<'_>, u64, usize, bool) -> Result<Transaction>,
     ) -> Result<Option<Prepared>> {
         let chain = self.chain;
         let profile = self.profile;
@@ -238,7 +232,8 @@ impl Preparation {
             Ok(())
         };
         check_selection()?;
-        let store = self.source.open()?;
+        let store = self.source;
+        store.check_deadline()?;
         let view = native::View::pin(&chain, profile.clone(), crate::unix_now_i64())?
             .with_candidate_checks(self.candidate_checks);
         if view.head != revision.anchor {
@@ -254,9 +249,8 @@ impl Preparation {
         }
         // The selected revision already owns the payout's replay closure.
         // Only a plan computed here needs to supply its own dependencies.
-        let published_payout = self
-            .parent_dependencies
-            .as_ref()
+        let published_payout = revision
+            .tip
             .and(self.facts.as_ref())
             .and_then(|facts| facts.published_payout(&parent, &view));
         let (difficulty, settlement, mut dependencies) = if let Some(financial) = published_payout {
@@ -301,17 +295,11 @@ impl Preparation {
         // The parent can lose its head owner before the job or its solution
         // lease ends. Its material already belongs to this revision.
         let parent_dependencies = self.parent_dependencies;
-        if let Some(parent) = &parent_dependencies {
-            dependencies.retain(|key| !parent.contains(*key));
-        }
-        let mut bindings = std::collections::BTreeMap::new();
-        for key in &dependencies {
-            bindings.insert(*key, store.binding(*key)?);
-        }
+        dependencies.retain(|key| !parent_dependencies.contains(key));
+        let mut bindings = store.bindings(&dependencies)?;
         check_selection()?;
         view.check()?;
         drop(store);
-        drop(self.source);
         // Grin reserves the ordinary finder output/kernel in its transaction selector.
         // Only foreign coupon pairs and the binding kernels need extra space.
         let reward_count = 1 + settlement.coupons.len();
@@ -509,6 +497,7 @@ impl Preparation {
                 dependencies.remove(&object.key);
             }
             view.check()?;
+            dependencies.extend(parent_dependencies);
             let template = Template {
                 revision,
                 job,
@@ -519,7 +508,6 @@ impl Preparation {
                 native_target: target.difficulty.to_num(),
                 block,
                 material,
-                parent_dependencies,
                 dependencies,
             };
             return Ok(Some(Prepared {
@@ -583,13 +571,6 @@ impl Template {
         let bytes = self.block.header.pre_pow();
         crate::objects::hex(&bytes[..bytes.len() - 8])
     }
-    fn pins_key(&self, key: Key) -> bool {
-        self.dependencies.contains(&key)
-            || self
-                .parent_dependencies
-                .as_ref()
-                .is_some_and(|head| head.contains(key))
-    }
 }
 #[derive(Debug)]
 pub struct Submitted {
@@ -611,7 +592,7 @@ struct UncleBudget<'a> {
 }
 
 fn uncles(
-    store: &crate::storage::Store,
+    store: &Snapshot,
     view: &native::View<'_>,
     parent: &Parent,
     budget: UncleBudget<'_>,
@@ -645,9 +626,7 @@ fn uncles(
         let work = match validator.authenticated(id) {
             Ok(work) => work,
             Err(Error::Unavailable(_)) => break,
-            Err(Error::EvaluationTime | Error::Capacity(_)) => {
-                return Ok(uncles)
-            }
+            Err(Error::EvaluationTime | Error::Capacity(_)) => return Ok(uncles),
             Err(error) => return Err(error),
         };
         forbidden.insert(id);

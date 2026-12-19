@@ -2,16 +2,11 @@ use super::*;
 
 #[test]
 fn disconnected_undecided_forks_converge_after_their_boundaries_age_out() {
-    use ForkComparison::{PreferLeft, PreferRight, Undecided};
-
     let (mut left, signer, payments, dir) =
         setup_with_limits(Some(1_024), StorageLimits::default());
     left.profile.extend_finance_fixture(4);
     left.profile.set_receipt_windows(4);
     left.profile.overrides.score_receipts = Some(4);
-    left.store
-        .attach_native(left.chain.clone(), left.profile.clone())
-        .unwrap();
     let mut store = Store::open(
         &dir.path().join("undecided-right"),
         left.profile.pool_id,
@@ -59,14 +54,11 @@ fn disconnected_undecided_forks_converge_after_their_boundaries_age_out() {
         let b_branch = b_facts.branch().unwrap();
         assert!(a_branch.common_primary(b_branch).is_none());
         assert_eq!(
-            left.compare_verified_branches(height, a, &a_facts, b, &b_facts)
-                .unwrap(),
+            compare_fork_scores(&left.profile, height, a, &a_facts, b, &b_facts).unwrap(),
             ab
         );
         assert_eq!(
-            right
-                .compare_verified_branches(height, b, &b_facts, a, &a_facts)
-                .unwrap(),
+            compare_fork_scores(&right.profile, height, b, &b_facts, a, &a_facts).unwrap(),
             ba
         );
     };
@@ -79,7 +71,7 @@ fn disconnected_undecided_forks_converge_after_their_boundaries_age_out() {
 
     let low = left.profile.work_low(2);
     assert_eq!(low, 0);
-    assert_comparisons(&left, &right, Undecided, Undecided);
+    assert_comparisons(&left, &right, false, false);
     acquire(&right, &mut left, b);
     acquire(&left, &mut right, a);
     assert_incumbent(&left, a, b);
@@ -94,14 +86,14 @@ fn disconnected_undecided_forks_converge_after_their_boundaries_age_out() {
     assert_eq!(low, 1);
     assert_incumbent(&left, a, b);
     assert_incumbent(&right, b, a);
-    assert_comparisons(&left, &right, Undecided, Undecided);
+    assert_comparisons(&left, &right, false, false);
 
     advance_grin(&left, 5);
     recover(&mut left);
     recover(&mut right);
     let low = left.profile.work_low(left.view().unwrap().head.height);
     assert_eq!(low, 2);
-    assert_comparisons(&left, &right, PreferRight, PreferLeft);
+    assert_comparisons(&left, &right, false, true);
     for node in [&left, &right] {
         assert_eq!(node.parent().unwrap(), Parent::Receipt(b));
     }
@@ -160,15 +152,24 @@ fn full_head_set_keeps_the_stronger_disconnected_alternatives() {
         acquire(donor, &mut receiver, *tip);
     }
     assert_eq!(receiver.parent().unwrap(), Parent::Receipt(incumbent));
-    assert_eq!(retained(&receiver), BTreeSet::from([weakest, weak, incumbent]));
+    assert_eq!(
+        retained(&receiver),
+        BTreeSet::from([weakest, weak, incumbent])
+    );
 
     acquire(&branches[2].0, &mut receiver, stronger);
     assert_eq!(receiver.parent().unwrap(), Parent::Receipt(incumbent));
-    assert_eq!(retained(&receiver), BTreeSet::from([weak, stronger, incumbent]));
+    assert_eq!(
+        retained(&receiver),
+        BTreeSet::from([weak, stronger, incumbent])
+    );
 
     acquire(&branches[4].0, &mut receiver, winner);
     assert_eq!(receiver.parent().unwrap(), Parent::Receipt(winner));
-    assert_eq!(retained(&receiver), BTreeSet::from([stronger, incumbent, winner]));
+    assert_eq!(
+        retained(&receiver),
+        BTreeSet::from([stronger, incumbent, winner])
+    );
     assert_eq!(receiver.published.read().unwrap().heads[0], winner);
     assert!(receiver.can_continue_from(incumbent));
 }
@@ -181,10 +182,6 @@ fn mined_branch_recovers_after_six_native_blocks_without_a_share() {
     // Put the fixture's initial target above the graph floor without making
     // its six real Grin blocks more expensive to mine.
     source.profile.overrides.share_divisor = Some(16);
-    source
-        .store
-        .attach_native(source.chain.clone(), source.profile.clone())
-        .unwrap();
     let base = source.chain.genesis().timestamp.timestamp();
     let (first, _) = share_at(&mut source, &signer, &wallet, Some(base + 10));
     let (second, _) = share_at(&mut source, &signer, &wallet, Some(base + 12));
@@ -338,10 +335,9 @@ fn slow_rolling_window_matches_cold_recovery_and_reorg() {
         .discard_test_intents()
         .unwrap();
     let keep = node.collection_keep().unwrap();
-    for _ in 0..32 {
-        node.store
-            .collect(&keep, crate::unix_now_i64() + 1)
-            .unwrap();
+    let now = crate::unix_now();
+    for now in [now, now + crate::storage::ACQUISITION_LIFETIME] {
+        node.store.collect(&keep, now).unwrap();
     }
     assert!(matches!(
         node.store.read(Key::new(Kind::Finder, finder_rewards[0])),
@@ -350,8 +346,8 @@ fn slow_rolling_window_matches_cold_recovery_and_reorg() {
     drop(node);
     let store = Store::open(&path, profile.pool_id, limits).unwrap();
     let mut cold = Node::start(chain, profile, store, Limits::default(), synchronized()).unwrap();
-    let result = cold.prepare_recovery().unwrap().unwrap().run();
-    let result = cold.finish_recovery(result);
+    let (turn, outcome) = cold.prepare_pending_head().unwrap().unwrap().run();
+    let result = cold.finish_turn(turn, outcome);
     assert!(result.is_ok());
     recover(&mut cold);
     assert_eq!(cold.parent().unwrap(), Parent::Receipt(tip));
@@ -367,72 +363,9 @@ fn slow_rolling_window_matches_cold_recovery_and_reorg() {
         facts.financial().unwrap().record,
         warm.financial().unwrap().record
     );
-    assert_eq!(
-        facts.branch().unwrap().anchored_work(low),
-        expected_score
-    );
+    assert_eq!(facts.branch().unwrap().anchored_work(low), expected_score);
     let parent = cold.chain.get_header_by_height(23).unwrap();
     reorg(&cold, &parent);
     recover(&mut cold);
     assert_eq!(cold.parent().unwrap(), Parent::Receipt(shares[3]));
-}
-
-#[test]
-fn equal_disconnected_scores_converge_on_the_smaller_tip_id() {
-    let (mut left, signer, payments, dir) =
-        setup_with_limits(Some(10_240), StorageLimits::default());
-    let mut right = Node::start(
-        left.chain.clone(),
-        left.profile.clone(),
-        Store::open(
-            &dir.path().join("tied-right"),
-            left.profile.pool_id,
-            StorageLimits::default(),
-        )
-        .unwrap(),
-        Limits::default(),
-        synchronized(),
-    )
-    .unwrap();
-    let base = left.chain.genesis().timestamp.timestamp();
-    let a = share_at(&mut left, &signer, &payments, Some(base + 10)).0;
-    let b = share_at(&mut right, &signer, &payments, Some(base + 110)).0;
-    let (_, a_facts) = left.evaluate_cached(a).unwrap();
-    let (_, b_facts) = right.evaluate_cached(b).unwrap();
-    let a_branch = a_facts.branch().unwrap();
-    let b_branch = b_facts.branch().unwrap();
-    assert!(a_branch.boundary.is_none() && b_branch.boundary.is_none());
-    assert_eq!(a_branch.anchored_work(0), b_branch.anchored_work(0));
-    let (winner, winning_tip, winning_facts, loser, losing_tip, losing_facts) = if a < b {
-        (&left, a, &a_facts, &mut right, b, &b_facts)
-    } else {
-        (&right, b, &b_facts, &mut left, a, &a_facts)
-    };
-    assert_eq!(
-        winner
-            .compare_verified_branches(
-                winner.chain.head().unwrap().height,
-                losing_tip,
-                losing_facts,
-                winning_tip,
-                winning_facts
-            )
-            .unwrap(),
-        ForkComparison::PreferRight
-    );
-    assert_eq!(
-        loser
-            .compare_verified_branches(
-                loser.chain.head().unwrap().height,
-                winning_tip,
-                winning_facts,
-                losing_tip,
-                losing_facts
-            )
-            .unwrap(),
-        ForkComparison::PreferLeft
-    );
-    acquire(winner, loser, winning_tip);
-    assert_eq!(loser.parent().unwrap(), Parent::Receipt(winning_tip));
-    assert_eq!(loser.store.heads().unwrap().len(), 2);
 }

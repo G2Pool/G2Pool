@@ -117,10 +117,6 @@ fn confirm_payout(node: &mut Node, signer: &Signer, wallet: &Wallet, financial: 
 fn renewed_inventory_keeps_new_work_payable_after_registration_cap() {
     let (mut source, signer, wallet, dir) = crate::node::tests::setup();
     source.profile.overrides.lifetime = Some(2);
-    source
-        .store
-        .attach_native(source.chain.clone(), source.profile.clone())
-        .unwrap();
     let initial =
         crate::node::tests::prepare_template(&mut source, &signer, &wallet, Transaction::empty())
             .unwrap();
@@ -245,9 +241,6 @@ fn first_available_invalid_leaf_forfeits_despite_a_usable_later_leaf() {
     let (mut node, signer, wallet, dir) = crate::node::tests::setup_with_difficulty(Some(40));
     // Leave one native block of inventory age within the testing maturity.
     node.profile.overrides.lifetime = Some(2);
-    node.store
-        .attach_native(node.chain.clone(), node.profile.clone())
-        .unwrap();
     let initial =
         crate::node::tests::prepare_template(&mut node, &signer, &wallet, Transaction::empty())
             .unwrap();
@@ -294,9 +287,7 @@ fn first_available_invalid_leaf_forfeits_despite_a_usable_later_leaf() {
         derivation_floor: None,
         reserved_rewards: None,
     };
-    node.store
-        .publish_wallet_catalogue(&mut plan)
-        .unwrap();
+    node.store.publish_wallet_catalogue(&mut plan).unwrap();
     // Two equal-weight receipts commit the owner-signed catalogue. Together
     // they earn six of nine units against the prospective primary's three.
     let start = crate::unix_now_i64() - 20;
@@ -367,13 +358,9 @@ fn coupon_rejects_kernel_below_binding_floor() {
     let view = node.view().unwrap();
     let (keys, _) = native_reward_key(96_901);
     let value = view.profile.subsidy();
-    let (path, kernel) = crate::native::candidate_tests::low_floor_kernel(
-        &keys,
-        value,
-        KernelFeatures::Coinbase,
-    );
-    let (output, _) =
-        reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
+    let (path, kernel) =
+        crate::native::candidate_tests::low_floor_kernel(&keys, value, KernelFeatures::Coinbase);
+    let (output, _) = reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
     let secret = keys
         .derive_key(value, &path, SwitchCommitmentType::Regular)
         .unwrap();

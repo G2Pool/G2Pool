@@ -194,7 +194,7 @@ fn reopened_full_book_retains_quotas_and_caps_gossip_to_verified_routes() {
     book.flush().unwrap();
     drop(book);
 
-    let book = Book::open(path, [1; 32], false, &seeds).unwrap();
+    let mut book = Book::open(path, [1; 32], false, &seeds).unwrap();
     let now = crate::unix_now_i64();
     let all: BTreeSet<_> = book
         .targets(now, &[], usize::MAX, false)
@@ -217,6 +217,12 @@ fn reopened_full_book_retains_quotas_and_caps_gossip_to_verified_routes() {
     assert!(advertised
         .iter()
         .all(|address| *address == seeds[0] || verified.contains(address)));
+    book.expire(stale);
+    book.flush().unwrap();
+    let reader = book.store.as_ref().unwrap().reader();
+    let bytes = reader.read_peers().unwrap().unwrap();
+    let stored: BTreeMap<SocketAddr, Peer> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(stored.keys().copied().collect::<BTreeSet<_>>(), persistent);
 }
 
 #[test]
@@ -294,28 +300,20 @@ fn cooled_failed_replacement_frees_saturated_source_and_subnet() {
 }
 
 #[test]
-fn malformed_routing_rows_do_not_recreate_wallet_state() {
+fn malformed_peer_records_do_not_recreate_wallet_state() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pool");
     let mut store =
         crate::storage::Store::open(&path, [1; 32], crate::storage::StorageLimits::default())
             .unwrap();
     store.bind_wallet([7; 33]).unwrap();
-    drop(store);
-    let sharechain = crate::storage::sharechain::SharechainDb::open(
-        &path,
-        crate::storage::sharechain::MIN_MAP_BYTES,
-        [1; 32],
-    )
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "8.8.8.8:3417": "broken",
+        "9.9.9.9:3417": 7,
+    }))
     .unwrap();
-    let runtime = &sharechain;
-    runtime
-        .replace_peers(&[
-            (b"peers/8.8.8.8:3417".to_vec(), b"broken".to_vec()),
-            (b"peers/9.9.9.9:3417".to_vec(), vec![7]),
-        ])
-        .unwrap();
-    drop(sharechain);
+    store.write_peers(&bytes).unwrap();
+    drop(store);
     let book = Book::open(path.clone(), [1; 32], false, &[]).unwrap();
     assert!(book.known().is_empty());
     drop(book);
@@ -423,13 +421,8 @@ impl Book {
         local: bool,
         seeds: &[SocketAddr],
     ) -> Result<Self> {
-        let sharechain = crate::storage::sharechain::SharechainDb::open(
-            &path,
-            crate::storage::sharechain::MIN_MAP_BYTES,
-            pool_id,
-        )
-        .map_err(crate::storage::runtime_error)?;
-        Self::from_database(sharechain, local, seeds)
+        let store = Store::open(&path, pool_id, crate::storage::StorageLimits::default())?;
+        Self::open_store(&store, pool_id, local, seeds)
     }
 
     fn learn(&mut self, addr: SocketAddr) -> bool {

@@ -1,14 +1,12 @@
-use super::*;
 use super::super::partition_tests::{chain_type, start};
+use super::*;
 use crate::network::HeadsRefresh;
 use std::{
     ops::{Deref, DerefMut},
     thread,
 };
 
-fn peer_runtime(
-    kind: grin_core::global::ChainTypes,
-) -> std::io::Result<tokio::runtime::Runtime> {
+fn peer_runtime(kind: grin_core::global::ChainTypes) -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(16)
@@ -37,10 +35,14 @@ impl Servers {
     }
     fn start(&mut self, node: Arc<Mutex<Node>>, ip: [u8; 4]) -> SocketAddr {
         let address = SocketAddr::from((ip, 0));
-        self.workers.push(
-            start(&[address], node.clone(), self.stop.clone(), 4).unwrap(),
-        );
-        let port = lock(&node).unwrap().transport.as_ref().unwrap().listen_port();
+        self.workers
+            .push(start(&[address], node.clone(), self.stop.clone(), 4).unwrap());
+        let port = lock(&node)
+            .unwrap()
+            .transport
+            .as_ref()
+            .unwrap()
+            .listen_port();
         SocketAddr::new(address.ip(), port)
     }
 }
@@ -148,7 +150,13 @@ fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exc
     connections.tick(Instant::now());
     assert!(connections.verified_outbound.read().unwrap().is_empty());
     assert!(connections.next_probe > Instant::now());
-    lock(&left).unwrap().peers.write().unwrap().seed(addresses[0]).unwrap();
+    lock(&left)
+        .unwrap()
+        .peers
+        .write()
+        .unwrap()
+        .seed(addresses[0])
+        .unwrap();
     wait_until(|| {
         connections.probe();
         connections
@@ -164,7 +172,13 @@ fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exc
         &[addresses[0]]
     );
     for address in &addresses[1..OUTBOUND_PEERS] {
-        lock(&left).unwrap().peers.write().unwrap().seed(*address).unwrap();
+        lock(&left)
+            .unwrap()
+            .peers
+            .write()
+            .unwrap()
+            .seed(*address)
+            .unwrap();
     }
     wait_until(|| {
         connections.probe();
@@ -176,26 +190,22 @@ fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exc
         .iter()
         .all(|address| addresses[..OUTBOUND_PEERS].contains(address)));
     for address in &addresses[OUTBOUND_PEERS..] {
-        lock(&left).unwrap().peers.write().unwrap().seed(*address).unwrap();
+        lock(&left)
+            .unwrap()
+            .peers
+            .write()
+            .unwrap()
+            .seed(*address)
+            .unwrap();
     }
     // Head replies use the published snapshot even while the node is locked.
-    lock(&right)
-        .unwrap()
-        .published
-        .write()
-        .unwrap()
-        .recovering = true;
+    lock(&right).unwrap().published.write().unwrap().recovering = true;
     wait_until(|| {
         connections.probe();
-        connections.transport.connected.load(Ordering::Acquire)
-            == OUTBOUND_PEERS + OUTBOUND_PENDING
+        connections.transport.connected.load(Ordering::Acquire) == OUTBOUND_PEERS + OUTBOUND_PENDING
     });
     assert_eq!(
-        connections
-            .verified_outbound
-            .read()
-            .unwrap()
-            .as_slice(),
+        connections.verified_outbound.read().unwrap().as_slice(),
         original.as_slice()
     );
     // Pending probes expire after their lifetime without disturbing qualified routes.
@@ -204,19 +214,10 @@ fn full_outbound_set_survives_busy_candidates_then_rotates_after_valid_state_exc
     connections.tick(expired);
     wait_until(|| connections.transport.connected.load(Ordering::Acquire) == OUTBOUND_PEERS);
     assert_eq!(
-        connections
-            .verified_outbound
-            .read()
-            .unwrap()
-            .as_slice(),
+        connections.verified_outbound.read().unwrap().as_slice(),
         original.as_slice()
     );
-    lock(&right)
-        .unwrap()
-        .published
-        .write()
-        .unwrap()
-        .recovering = false;
+    lock(&right).unwrap().published.write().unwrap().recovering = false;
 
     *lock(&left).unwrap().peers.write().unwrap() = {
         let mut book = super::super::peers::Book::memory(true);
@@ -315,8 +316,7 @@ fn route_qualification_checks_remote_selection_and_recovery() {
     client.synchronize(&left, &servers.stop).unwrap();
     assert!(!lock(&left).unwrap().knows_head(unavailable));
     assert!(qualified_connection(&client, &left).unwrap().is_some());
-    let (descendant, _) =
-        share(&mut lock(&right).unwrap(), &right_signer, &right_wallet);
+    let (descendant, _) = share(&mut lock(&right).unwrap(), &right_signer, &right_wallet);
     client.heads_refresh = HeadsRefresh::Scheduled(Instant::now());
     wait_until(|| {
         client.synchronize(&left, &servers.stop).unwrap();
@@ -355,9 +355,7 @@ fn syncing_or_stale_provider_cannot_qualify_and_answers_busy() {
 
     let (left, _left_dir) = crate::node::tests::test_node(None);
     let (provider, _provider_dir) = crate::node::tests::test_node(None);
-    provider
-        .native_sync
-        .update(grin_chain::SyncStatus::Initial);
+    provider.native_sync.update(grin_chain::SyncStatus::Initial);
     let pool_id = left.profile.pool_id;
     let left = Arc::new(Mutex::new(left));
     let provider = Arc::new(Mutex::new(provider));
@@ -389,7 +387,9 @@ fn syncing_or_stale_provider_cannot_qualify_and_answers_busy() {
     assert_busy(&mut busy_client);
     lock(&provider).unwrap().ensure_view().unwrap();
     busy_client.heads_refresh = HeadsRefresh::Retry(Instant::now());
-    busy_client.synchronize_turns(&left, &servers.stop, 0).unwrap();
+    busy_client
+        .synchronize_turns(&left, &servers.stop, 0)
+        .unwrap();
     assert_eq!(
         qualified_connection(&busy_client, &left).unwrap(),
         Some(generation)
@@ -419,18 +419,34 @@ fn newcomer_follows_new_work_over_a_discovered_route_after_its_only_seed_stops()
     let mut servers = Servers::new();
     let seed_address = bootstrap.start(seed.clone(), [127, 50, 0, 1]);
     let relay_address = servers.start(relay.clone(), [127, 51, 0, 1]);
-    lock(&seed).unwrap().peers.write().unwrap().seed(relay_address).unwrap();
+    lock(&seed)
+        .unwrap()
+        .peers
+        .write()
+        .unwrap()
+        .seed(relay_address)
+        .unwrap();
     let mut seed_connections = TestConnections::new(seed, Instant::now()).unwrap();
     let mut relay_connections = TestConnections::new(relay.clone(), Instant::now()).unwrap();
     wait_until(|| {
         seed_connections.tick(Instant::now());
         relay_connections.tick(Instant::now());
-        seed_connections.verified_outbound.read().unwrap().contains(&relay_address)
+        seed_connections
+            .verified_outbound
+            .read()
+            .unwrap()
+            .contains(&relay_address)
             && lock(&relay).unwrap().selected_tip() == Some(tip)
     });
 
     servers.start(newcomer.clone(), [127, 52, 0, 1]);
-    lock(&newcomer).unwrap().peers.write().unwrap().seed(seed_address).unwrap();
+    lock(&newcomer)
+        .unwrap()
+        .peers
+        .write()
+        .unwrap()
+        .seed(seed_address)
+        .unwrap();
     let mut newcomer_connections = TestConnections::new(newcomer.clone(), Instant::now()).unwrap();
     wait_until(|| {
         seed_connections.tick(Instant::now());
@@ -441,13 +457,19 @@ fn newcomer_follows_new_work_over_a_discovered_route_after_its_only_seed_stops()
             && routes.contains(&relay_address)
             && lock(&newcomer).unwrap().selected_tip() == Some(tip)
     });
-    let relay_connection = newcomer_connections.peers[&relay_address].generation.unwrap();
+    let relay_connection = newcomer_connections.peers[&relay_address]
+        .generation
+        .unwrap();
 
     drop(seed_connections);
     drop(bootstrap);
     wait_until(|| {
         newcomer_connections.tick(Instant::now());
-        !newcomer_connections.verified_outbound.read().unwrap().contains(&seed_address)
+        !newcomer_connections
+            .verified_outbound
+            .read()
+            .unwrap()
+            .contains(&seed_address)
     });
     let (child, template) = share(&mut lock(&relay).unwrap(), &relay_signer, &relay_wallet);
     assert_eq!(template.job.parent, Parent::Receipt(tip));
@@ -456,7 +478,10 @@ fn newcomer_follows_new_work_over_a_discovered_route_after_its_only_seed_stops()
         newcomer_connections.tick(Instant::now());
         lock(&newcomer).unwrap().selected_tip() == Some(child)
     });
-    assert_eq!(newcomer_connections.peers[&relay_address].generation, Some(relay_connection));
+    assert_eq!(
+        newcomer_connections.peers[&relay_address].generation,
+        Some(relay_connection)
+    );
     let mut newcomer = lock(&newcomer).unwrap();
     let job = prepare_template(
         &mut newcomer,
@@ -487,14 +512,19 @@ fn concurrent_inbound_and_outbound_peer_tasks_sync_and_stop_promptly() {
     lock(&relay)
         .unwrap()
         .peers
-        .write().unwrap()
+        .write()
+        .unwrap()
         .seed(seed_address)
         .unwrap();
 
     let mut connections = TestConnections::new(relay.clone(), Instant::now()).unwrap();
     wait_until(|| {
         connections.tick(Instant::now());
-        connections.verified_outbound.read().unwrap().contains(&seed_address)
+        connections
+            .verified_outbound
+            .read()
+            .unwrap()
+            .contains(&seed_address)
     });
     assert!(lock(&relay).unwrap().knows_head(tip));
 
@@ -543,7 +573,9 @@ fn missing_material_and_unknown_hints_can_come_from_another_peer() {
     let core = Key::new(Kind::Core, tip);
     partial
         .store
-        .stage(&[Object::new(core, source.lock().unwrap().store.read(core).unwrap()).unwrap()])
+        .stage_checked(&[
+            Object::new(core, source.lock().unwrap().store.read(core).unwrap()).unwrap(),
+        ])
         .unwrap();
     partial.published.write().unwrap().heads = vec![[99; 32]];
     let (left, _left_dir) = crate::node::tests::test_node(None);
@@ -556,15 +588,12 @@ fn missing_material_and_unknown_hints_can_come_from_another_peer() {
     let source_address = servers.start(source.clone(), [127, 61, 0, 1]);
     let mut first = Client::new(partial_address, pool_id);
     assert_eq!(first.synchronize(&left, &servers.stop).unwrap(), 0);
-    assert!(lock(&left).unwrap().acquisition_heads().unwrap().is_empty());
+    assert!(lock(&left).unwrap().acquisition_heads().is_empty());
     partial.lock().unwrap().published.write().unwrap().heads = vec![tip];
     first.heads_refresh = HeadsRefresh::Scheduled(Instant::now());
     assert_eq!(first.synchronize(&left, &servers.stop).unwrap(), 0);
     let missing = Key::new(Kind::Inventory, template.job.inventory);
-    assert_eq!(
-        lock(&left).unwrap().waiting_for(tip).unwrap(),
-        Some(missing)
-    );
+    assert_eq!(lock(&left).unwrap().indexed_dependency(tip), Some(missing));
     let generation = first.generation;
     assert_eq!(first.synchronize(&left, &servers.stop).unwrap(), 0);
     assert_eq!(first.generation, generation);
@@ -601,7 +630,9 @@ fn serving_worker_returns_linked_lineage_and_continuation_without_the_node_mutex
     client.handle = target.lock().unwrap().transport.clone();
 
     let mut guard = provider.lock().unwrap();
-    let packet = client.request(Message::GetLineage(tip), &servers.stop).unwrap();
+    let packet = client
+        .request(Message::GetLineage(tip), &servers.stop)
+        .unwrap();
     let Message::Reply {
         objects,
         missing,
@@ -612,7 +643,10 @@ fn serving_worker_returns_linked_lineage_and_continuation_without_the_node_mutex
     };
     assert!(missing.is_empty() && deferred.is_empty());
     assert_eq!(
-        objects.iter().map(|object| object.key.id).collect::<Vec<_>>(),
+        objects
+            .iter()
+            .map(|object| object.key.id)
+            .collect::<Vec<_>>(),
         [tip, parent]
     );
 
@@ -631,7 +665,11 @@ fn serving_worker_returns_linked_lineage_and_continuation_without_the_node_mutex
 
     // Advance LMDB without updating publication, as in the interval between a
     // committed selection and its in-memory publication.
-    guard.store.clear_selection().unwrap();
+    let revision = guard.store.revision().unwrap().unwrap();
+    guard
+        .store
+        .set_empty_selection(Some(&revision), &revision.anchor, |_| Ok(()))
+        .unwrap();
     let packet = client.request(request, &servers.stop).unwrap();
     assert!(matches!(packet.message(), Message::Busy));
 }

@@ -28,7 +28,12 @@ fn reconstructed_winner_rejects_a_transaction_offset_mismatch() {
         template.material.push(object);
     });
     let (tip, objects) = mine_winning_template(&mut template);
-    let staged = node.prepare_stage(objects).unwrap().run().unwrap();
+    let staged = node
+        .prepare_staging(objects, crate::node::StageOrigin::Local)
+        .unwrap()
+        .unwrap()
+        .run()
+        .unwrap();
     node.finish_stage(staged).unwrap();
 
     let view = node.view().unwrap();
@@ -71,19 +76,14 @@ fn losing_share_rejects_inflated_finder_fees_without_matching_hidden_kernels() {
     let view = node.view().unwrap();
     let parent = view.anchor(&template.job.anchor).unwrap();
     let peaks = view.parent_peaks(&parent).unwrap();
-    let proof = RewardAppend::from_parts(
-        &parent,
-        &[inflated.output],
-        &[inflated.output],
-        &[],
-        bitmap,
-    )
-    .unwrap();
+    let proof =
+        RewardAppend::from_parts(&parent, &[inflated.output], &[inflated.output], &[], bitmap)
+            .unwrap();
     let proof_obj = Object::content(&proof).unwrap();
 
-    template.material.retain(|object| {
-        !matches!(object.key.kind, Kind::Finder | Kind::RewardAppend)
-    });
+    template
+        .material
+        .retain(|object| !matches!(object.key.kind, Kind::Finder | Kind::RewardAppend));
     template.job.finder_reward = finder_obj.key.id;
     template.job.reward_append = proof_obj.key.id;
     template.material.push(finder_obj);
@@ -99,7 +99,12 @@ fn losing_share_rejects_inflated_finder_fees_without_matching_hidden_kernels() {
     );
 
     let (tip, objects) = mine_losing_template(&mut template);
-    let staged = node.prepare_stage(objects).unwrap().run().unwrap();
+    let staged = node
+        .prepare_staging(objects, crate::node::StageOrigin::Local)
+        .unwrap()
+        .unwrap()
+        .run()
+        .unwrap();
     node.finish_stage(staged).unwrap();
 
     let view = node.view().unwrap();
@@ -159,7 +164,12 @@ fn stage_losing_share_with_hidden_kernel(
         &[hidden],
     );
     let (tip, objects) = mine_losing_template(template);
-    let staged = node.prepare_stage(objects).unwrap().run().unwrap();
+    let staged = node
+        .prepare_staging(objects, crate::node::StageOrigin::Local)
+        .unwrap()
+        .unwrap()
+        .run()
+        .unwrap();
     node.finish_stage(staged).unwrap();
     tip
 }
@@ -291,7 +301,12 @@ fn mined_template_preserves_grin_kernels_with_shared_excess() {
     assert_ne!(kernels[0], kernels[1]);
     let mut template = prepare_template(&mut node, &signer, &payments, tx).unwrap();
     let (tip, objects) = mine_winning_template(&mut template);
-    let staged = node.prepare_stage(objects).unwrap().run().unwrap();
+    let staged = node
+        .prepare_staging(objects, crate::node::StageOrigin::Local)
+        .unwrap()
+        .unwrap()
+        .run()
+        .unwrap();
     node.finish_stage(staged).unwrap();
     let view = node.view().unwrap();
     let mut validator =
@@ -343,13 +358,9 @@ fn binding_rejects_noncanonical_evidence_and_low_finder_kernels() {
     ));
     let (keys, _) = native_reward_key(96_900);
     let value = node.profile.subsidy();
-    let (path, kernel) = crate::native::candidate_tests::low_floor_kernel(
-        &keys,
-        value,
-        KernelFeatures::Coinbase,
-    );
-    let (output, _) =
-        reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
+    let (path, kernel) =
+        crate::native::candidate_tests::low_floor_kernel(&keys, value, KernelFeatures::Coinbase);
+    let (output, _) = reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
     kernel.verify().unwrap();
     let reward = Object::content(&Reward {
         output: Blob(native::native_bytes(&output).unwrap()),
@@ -358,7 +369,12 @@ fn binding_rejects_noncanonical_evidence_and_low_finder_kernels() {
     .unwrap();
     work.job.finder_reward = reward.key.id;
     drop(view);
-    let staged = node.prepare_stage(vec![reward]).unwrap().run().unwrap();
+    let staged = node
+        .prepare_staging(vec![reward], crate::node::StageOrigin::Local)
+        .unwrap()
+        .unwrap()
+        .run()
+        .unwrap();
     node.finish_stage(staged).unwrap();
     let view = node.view().unwrap();
     let mut validator =

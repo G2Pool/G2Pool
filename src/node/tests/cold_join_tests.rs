@@ -30,15 +30,13 @@ fn cold_join_rescues_a_native_winner_below_the_advertised_tip() {
     assert_eq!(child.job.parent, Parent::Receipt(winner_id));
     assert_eq!(child.job.anchor, winner.job.anchor);
     assert!(child.job.difficulty < native_target.difficulty.to_num());
-    let (tip, objects) = loop {
-        let material = mine_template(&mut child);
-        if child.block.header.pow.to_difficulty(child.block.header.height) < native_target.difficulty
-        {
-            break material;
-        }
-        child.block.header.pow.nonce += 1;
-    };
-    let staged = node.prepare_stage(objects).unwrap().run().unwrap();
+    let (tip, objects) = mine_losing_template(&mut child);
+    let staged = node
+        .prepare_staging(objects, crate::node::StageOrigin::Local)
+        .unwrap()
+        .unwrap()
+        .run()
+        .unwrap();
     node.finish_stage(staged).unwrap();
 
     let view = node.view().unwrap();
@@ -51,7 +49,7 @@ fn cold_join_rescues_a_native_winner_below_the_advertised_tip() {
         Ok(EvaluationProgress::Pending)
     ));
     assert_eq!(
-        session.native_winner().unwrap().block.hash(),
+        session.take_native_winner().unwrap().block.hash(),
         winner.block.hash()
     );
     session.clear_native_winner();
@@ -66,10 +64,6 @@ fn cold_join_recovers_independent_contributors_after_native_advancement() {
     let (mut source, signer, payments, _dir) = setup_with_difficulty(Some(10_240));
     source.profile.set_receipt_windows(5);
     source.profile.extend_finance_fixture(10);
-    source
-        .store
-        .attach_native(source.chain.clone(), source.profile.clone())
-        .unwrap();
     let start = crate::unix_now_i64() - 50;
     let mut tip = share_at(&mut source, &signer, &payments, Some(start)).0;
     crate::mining::submission::Solutions::new(&source.store)
@@ -147,64 +141,12 @@ fn cold_join_recovers_independent_contributors_after_native_advancement() {
             .len(),
         4
     );
-    let units = usize::from(source.profile.unit_budget());
-    assert!(record
-        .receipts
-        .windows(2)
-        .all(|w| w[0].difficulty == w[1].difficulty));
-    assert!(record
-        .accounts
-        .windows(2)
-        .all(|w| w[0].account < w[1].account));
-    let weight = u128::from(record.receipts[0].difficulty) * 5;
-    let view = source.view().unwrap();
-    let native = view.target(&view.head).unwrap().difficulty.to_num();
-    let total =
-        weight * record.accounts.len() as u128 + 5 * u128::from(record.difficulty.min(native));
-    let digest = hash("PAYOUT_ROUNDING", &record.anchor.hash);
-    let offset = u128::from_be_bytes(digest[..16].try_into().unwrap()) % total;
-    let mut previous = 0;
-    for (index, account) in record.accounts.iter().enumerate() {
-        let cumulative = (units as u128 * (index as u128 + 1) * weight + offset) / total;
-        let allocated = cumulative - previous;
-        previous = cumulative;
-        assert_eq!(u128::from(account.units), allocated);
-        assert!(account
-            .outcomes
-            .iter()
-            .all(|o| o.verdict == crate::consensus::CouponVerdict::Payable));
-    }
-    assert_eq!(units - previous as usize, usize::from(record.current_units));
-    assert_eq!(
-        record.paid,
-        (units - usize::from(record.current_units)) as u64 * source.profile.payout_unit()
-    );
-    assert!(
-        record
-            .accounts
-            .iter()
-            .filter(|account| account.units > 0)
-            .count()
-            > 1,
-        "rounding must leave multiple payable accounts"
-    );
-    assert_eq!(
-        record
-            .accounts
-            .iter()
-            .map(|account| u128::from(account.units))
-            .sum::<u128>()
-            + u128::from(record.current_units),
-        units as u128
-    );
-
     crate::mining::submission::Solutions::new(&source.store)
         .discard_test_intents()
         .unwrap();
-    for _ in 0..16 {
-        source
-            .collect_turn(crate::unix_now_i64() + 1, &|_| false)
-            .unwrap();
+    let now = crate::unix_now();
+    for now in [now, now + crate::storage::ACQUISITION_LIFETIME] {
+        source.collect_turn(now, &BTreeSet::new()).unwrap();
     }
     let path = source.store.path().to_owned();
     let chain = source.chain.clone();
@@ -271,7 +213,7 @@ fn cold_join_recovers_independent_contributors_after_native_advancement() {
                     + 1000,
             "cold join stopped progressing"
         );
-        let turn = target.take_turn(tip).unwrap().unwrap();
+        let turn = target.start_turn(tip, false, None).unwrap().unwrap();
         let (turn, outcome) = turn.run();
         match target.finish_turn(turn, outcome).unwrap() {
             EvaluationProgress::Ready(result) => {

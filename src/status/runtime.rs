@@ -150,7 +150,7 @@ pub struct Status {
     verified_outbound: Arc<RwLock<Vec<SocketAddr>>>,
     sync: Arc<grin_chain::SyncState>,
     path: PathBuf,
-    database: crate::storage::sharechain::SharechainDb,
+    database: crate::storage::SnapshotReader,
 }
 impl Status {
     pub(crate) fn sync_status(&self) -> grin_chain::SyncStatus {
@@ -172,7 +172,7 @@ impl Status {
             verified_outbound: node.verified_outbound.clone(),
             sync: node.native_sync.clone(),
             path,
-            database: node.store.database(),
+            database: node.store.reader(),
         }
     }
     pub fn snapshot(&self) -> Result<Snapshot> {
@@ -224,15 +224,9 @@ impl Status {
                 .and_then(|revision| revision.tip)
                 .map(|tip| crate::objects::hex(&tip)),
             free_disk_bytes: free,
-            database_bytes: self
-                .database
-                .used_bytes()
-                .map_err(crate::storage::runtime_error)?,
+            database_bytes: self.database.used_bytes()?,
             database_limit_bytes: self.database.byte_limit(),
-            database_allocated_bytes: self
-                .database
-                .allocated_bytes()
-                .map_err(crate::storage::runtime_error)?,
+            database_allocated_bytes: self.database.allocated_bytes()?,
         })
     }
 }

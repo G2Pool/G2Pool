@@ -109,7 +109,10 @@ fn continuation_starts_after_the_requested_parent_across_batches() {
     assert_eq!(ledger.continuation(&[[0; 32]], 8, 18, 0).count(), 0);
     assert_eq!(ledger.continuation(&[[1; 32]], 8, 17, 0).count(), 0);
     assert_eq!(ledger.continuation(&[[1; 32]], 8, 18, 3).count(), 0);
-    assert_eq!(ledger.continuation(&[[12; 32]], 8, 3, 0).next(), Some([19; 32]));
+    assert_eq!(
+        ledger.continuation(&[[12; 32]], 8, 3, 0).next(),
+        Some([19; 32])
+    );
 }
 
 #[test]
@@ -152,8 +155,6 @@ fn common_primary_is_discovered_through_a_retained_boundary() {
 
 #[test]
 fn fixed_anchor_ranking_converges_across_all_arrival_orders() {
-    use crate::node::ForkComparison;
-
     grin_core::global::set_local_chain_type(grin_core::global::ChainTypes::AutomatedTesting);
     let mut profile = crate::native::Profile::new(
         [0; 32],
@@ -215,19 +216,19 @@ fn fixed_anchor_ranking_converges_across_all_arrival_orders() {
     let arrives = |left: usize, right: usize| {
         let (a, a_facts) = &branches[left];
         let (b, b_facts) = &branches[right];
-        crate::node::tests::compare_fork_scores(
-            &profile,
-            anchor.height,
-            *a,
-            a_facts,
-            *b,
-            b_facts,
-        )
-        .unwrap()
+        crate::node::tests::compare_fork_scores(&profile, anchor.height, *a, a_facts, *b, b_facts)
+            .unwrap()
     };
-    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
         let selected = order.into_iter().reduce(|incumbent, candidate| {
-            if arrives(candidate, incumbent) == ForkComparison::PreferLeft {
+            if arrives(candidate, incumbent) {
                 candidate
             } else {
                 incumbent
@@ -242,47 +243,29 @@ fn fixed_anchor_ranking_converges_across_all_arrival_orders() {
     };
     let (new_tip, new_facts) = branch(&[9], &newer);
     let (same_work_tip, same_work_facts) = branch(&[3], &anchor);
-    assert_eq!(
-        crate::node::tests::compare_fork_scores(
-            &profile,
-            anchor.height + 21,
-            new_tip,
-            &new_facts,
-            same_work_tip,
-            &same_work_facts,
-        )
-        .unwrap(),
-        ForkComparison::PreferLeft
-    );
+    assert!(crate::node::tests::compare_fork_scores(
+        &profile,
+        anchor.height + 21,
+        new_tip,
+        &new_facts,
+        same_work_tip,
+        &same_work_facts,
+    )
+    .unwrap());
     for (head, prefer_new) in [(anchor.height + 21, false), (anchor.height + 64, true)] {
-        let (forward, reversed) = if prefer_new {
-            (ForkComparison::PreferLeft, ForkComparison::PreferRight)
-        } else {
-            (ForkComparison::PreferRight, ForkComparison::PreferLeft)
-        };
         assert_eq!(
             crate::node::tests::compare_fork_scores(
-                &profile,
-                head,
-                new_tip,
-                &new_facts,
-                *old_tip,
-                old_facts,
+                &profile, head, new_tip, &new_facts, *old_tip, old_facts,
             )
             .unwrap(),
-            forward
+            prefer_new
         );
         assert_eq!(
             crate::node::tests::compare_fork_scores(
-                &profile,
-                head,
-                *old_tip,
-                old_facts,
-                new_tip,
-                &new_facts,
+                &profile, head, *old_tip, old_facts, new_tip, &new_facts,
             )
             .unwrap(),
-            reversed
+            !prefer_new
         );
     }
 }

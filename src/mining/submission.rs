@@ -4,11 +4,7 @@ use crate::{
     native,
     node::Node,
     objects::{Key, Kind, Source},
-    storage::{
-        retain_solution, route,
-        sharechain::{RuntimeBatch, RuntimeStore, SharechainDb},
-        Object, PublishedHead, Store,
-    },
+    storage::{Object, Store},
     Error, Result,
 };
 use grin_core::{
@@ -16,6 +12,7 @@ use grin_core::{
     pow::Proof,
 };
 use std::{
+    collections::BTreeSet,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError},
@@ -23,10 +20,6 @@ use std::{
     },
     time::Duration,
 };
-const PREFIX: &[u8] = b"aux/native/submission/";
-const MAX_RECORD: usize = 64 * 1024 * 1024;
-const MAX_BYTES: u64 = crate::storage::sharechain::SOLUTION_RESERVE_BYTES;
-const MAX_RECORDS: usize = crate::storage::sharechain::SOLUTION_RECORDS;
 
 pub(super) struct VerifiedProof<'a> {
     template: &'a Template,
@@ -67,13 +60,7 @@ impl<'a> VerifiedProof<'a> {
 
 #[derive(Clone)]
 pub struct Solutions {
-    db: SharechainDb,
-    runtime: RuntimeStore,
-}
-fn key(id: Id) -> Vec<u8> {
-    let mut key = PREFIX.to_vec();
-    key.extend(id);
-    key
+    store: Store,
 }
 pub(crate) fn submit_native(
     chain: &grin_chain::Chain,
@@ -166,8 +153,7 @@ fn submission_result(
 impl Solutions {
     pub(crate) fn new(store: &Store) -> Self {
         Self {
-            db: store.database(),
-            runtime: store.runtime(),
+            store: store.clone(),
         }
     }
 
@@ -191,8 +177,11 @@ impl Solutions {
         let (id, staged) = self.save_block(
             block,
             &objects,
-            (!below_target).then_some(&template.dependencies).into_iter().flatten().copied(),
-            template.parent_dependencies.as_deref().filter(|_| !below_target),
+            (!below_target)
+                .then_some(&template.dependencies)
+                .into_iter()
+                .flatten()
+                .copied(),
         )?;
         if staged {
             wake(&objects);
@@ -205,7 +194,6 @@ impl Solutions {
             &winner.block,
             &winner.objects,
             winner.pins.iter().copied(),
-            None,
         )?;
         Ok(staged)
     }
@@ -213,85 +201,22 @@ impl Solutions {
         &self,
         block: &Block,
         objects: &[Object],
-        pins: impl IntoIterator<Item = Key>,
-        parent: Option<&PublishedHead>,
+        dependencies: impl IntoIterator<Item = Key>,
     ) -> Result<(Id, bool)> {
         let id = codec::hash("WORK_ID", &native::native_bytes(&block.header)?);
         let bytes = native::native_bytes(block)?;
-        if bytes.len() > MAX_RECORD {
-            return Err(Error::Capacity("solution intent"));
-        }
-        let added: Vec<_> = pins
+        let required: BTreeSet<_> = dependencies
             .into_iter()
             .chain(objects.iter().map(|object| object.key))
-            .filter(|key| key.kind != Kind::CouponPage)
-            .filter(|key| parent.is_none_or(|parent| !parent.contains(*key)))
-            .map(route)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
             .collect();
-        let staged: Vec<_> = objects.iter().map(Object::runtime).collect();
-        self.db.solution_transaction(|tx, db| {
-            let key = key(id);
-            if let Some(previous) = db.get(tx, &key)? {
-                if previous != bytes || !self.runtime.retained_in(tx, retention(id))? {
-                    return Err(Error::Invalid(
-                        "solution intent changed or retention missing",
-                    ));
-                }
-                return Ok((id, false));
-            }
-            let mut count = 0;
-            let mut used = 0u64;
-            for row in db.prefix_iter(tx, PREFIX)? {
-                let (_, value) = row?;
-                count += 1;
-                used = used.saturating_add(value.len() as u64);
-            }
-            let used = used.saturating_add(bytes.len() as u64);
-            if count >= MAX_RECORDS || used > MAX_BYTES {
-                return Err(Error::Capacity("solution journal"));
-            }
-            self.runtime.apply_in(
-                tx,
-                crate::unix_now(),
-                RuntimeBatch {
-                    objects: &staged,
-                    ..Default::default()
-                },
-                true,
-            )?;
-            retain_solution(&self.runtime, tx, retention(id), parent, &added)?;
-            db.put(tx, &key, &bytes)?;
-            Ok((id, true))
-        })
+        let staged = self.store.save_solution(id, &bytes, objects, &required)?;
+        Ok((id, staged))
     }
     fn done(&self, id: Id) -> Result<()> {
-        self.db.solution_transaction(|tx, db| {
-            let retained = retention(id);
-            // Damaged journal entries may have no dependency root to release.
-            if db.delete(tx, &key(id))? && self.runtime.retained_in(tx, retained)? {
-                self.runtime.release_in(tx, retained)?;
-            }
-            Ok(())
-        })
+        self.store.finish_solution(id)
     }
     fn pending(&self) -> Result<Vec<Id>> {
-        // Drain any extra intent written by an older node.
-        let (keys, used) = self
-            .db
-            .auxiliary_keys(PREFIX, MAX_RECORDS + 1, MAX_RECORD)
-            .map_err(crate::storage::runtime_error)?;
-        if used > MAX_BYTES + MAX_RECORD as u64 {
-            return Err(Error::Capacity("solution journal"));
-        }
-        keys.into_iter()
-            .map(|key| {
-                key[PREFIX.len()..]
-                    .try_into()
-                    .map_err(|_| Error::Invalid("solution key"))
-            })
-            .collect()
+        self.store.pending_solutions()
     }
     pub(super) fn submit_verified(
         &self,
@@ -461,9 +386,7 @@ impl Solutions {
         pending_error.map_or(Ok(()), Err)
     }
     fn relay_saved(&self, chain: &grin_chain::Chain, id: Id) -> Result<Option<BlockHeader>> {
-        let bytes = self.db.auxiliary_snapshot::<_, Error>(|tx, db| {
-            Ok(db.get(tx, &key(id))?.map(ToOwned::to_owned))
-        })?;
+        let bytes = self.store.solution(id)?;
         let Some(bytes) = bytes else {
             return Ok(None);
         };
@@ -520,8 +443,7 @@ impl Solutions {
             .lock()
             .map_err(|_| Error::Invalid("node poisoned"))?
             .store
-            .read_source()?
-            .open()?;
+            .snapshot()?;
         let core = Key::new(Kind::Core, id);
         let bytes = source.read(core)?;
         let decoded: codec::Core = codec::decode(&bytes)?;
@@ -550,9 +472,6 @@ impl Solutions {
         }
         Ok(Some(objects))
     }
-}
-fn retention(id: Id) -> Id {
-    codec::hash("SOLUTION_RETENTION", &id)
 }
 fn below_pool_target(
     core: &codec::Core,
@@ -619,23 +538,25 @@ fn account(node: &Arc<Mutex<Node>>, id: Id, objects: Vec<Object>) -> Result<()> 
         let _critical = critical
             .lock()
             .map_err(|_| Error::Invalid("critical validation poisoned"))?;
-        let recovery = node
-            .lock()
-            .map_err(|_| Error::Invalid("node poisoned"))?
-            .prepare_submission_recovery()?;
-        let Some(recovery) = recovery else {
-            let result = account_inner(node, id, objects);
-            node.lock()
-                .map_err(|_| Error::Invalid("node poisoned"))?
-                .release_critical(id)?;
-            return result;
+        let turn = {
+            let mut guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+            guard.ensure_view()?;
+            match guard.parent() {
+                Ok(_) => None,
+                Err(Error::View | Error::Capacity("pool recovery is incomplete")) => {
+                    Some(guard.prepare_pending_head()?.ok_or(Error::View)?)
+                }
+                Err(error) => return Err(error),
+            }
         };
-        let result = recovery.run();
-        let progressed = result.progressed();
-        node.lock()
-            .map_err(|_| Error::Invalid("node poisoned"))?
-            .finish_recovery(result)?;
-        if !progressed {
+        let Some(turn) = turn else {
+            return account_inner(node, id, objects);
+        };
+        let (turn, outcome) = turn.run();
+        let progressed = turn.progressed(&outcome);
+        let mut guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+        guard.finish_turn(turn, outcome)?;
+        if !progressed && guard.parent().is_err() {
             return Err(Error::View);
         }
     }
@@ -644,7 +565,9 @@ fn account_inner(node: &Arc<Mutex<Node>>, id: Id, objects: Vec<Object>) -> Resul
     let stage = {
         let mut guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
         guard.ensure_view()?;
-        guard.prepare_local_stage(objects)?
+        guard
+            .prepare_staging(objects, crate::node::StageOrigin::Local)?
+            .ok_or(Error::Cancelled)?
     };
     let checked = stage.run()?;
     node.lock()

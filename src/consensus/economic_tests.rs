@@ -72,9 +72,6 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
     let (mut left, signer, payments, dir) = crate::node::tests::setup_with_difficulty(Some(10_240));
     // Payout keeps four positions while retarget uses three receipts.
     left.profile.overrides.payout_receipts = Some(4);
-    left.store
-        .attach_native(left.chain.clone(), left.profile.clone())
-        .unwrap();
     let open = |name: &str| {
         Node::start(
             left.chain.clone(),
@@ -109,8 +106,14 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
     let (child, included) = crate::node::tests::share(&mut target, &signer, &payments);
     assert_eq!(included.job.uncles.0, vec![uncle]);
     let view = target.view().unwrap();
-    let validator =
-        || Validator::bounded(&target.store, &view, target.limits.clone(), target.cancel.clone());
+    let validator = || {
+        Validator::bounded(
+            &target.store,
+            &view,
+            target.limits.clone(),
+            target.cancel.clone(),
+        )
+    };
     let parent = Parent::Receipt(child);
     let mut cold = validator();
     let financial = cold.plan(&parent, &view.head, 0).unwrap();
@@ -283,8 +286,7 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
             EvaluationProgress::Known => panic!("unexpected known evaluation"),
         }
     };
-    let mut cold_session =
-        Session::new(work.id(), view.head.clone(), target.profile.pool_id);
+    let mut cold_session = Session::new(work.id(), view.head.clone(), target.profile.pool_id);
     let expected = loop {
         match cold_session
             .poll(
@@ -309,9 +311,7 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
     let resumed_facts = session.facts();
     let expected_facts = cold_session.facts();
     assert_eq!(
-        resumed_facts
-            .financial()
-            .map(|financial| &financial.record),
+        resumed_facts.financial().map(|financial| &financial.record),
         expected_facts
             .financial()
             .map(|financial| &financial.record),
@@ -337,7 +337,12 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
     assert_eq!(warm.required, cold.required);
     assert_eq!(warm_facts.replay_pins(), cold_facts.replay_pins());
     assert!(cold.required.contains(&Key::new(Kind::Core, primary)));
-    let finder = |id| Key::new(Kind::Finder, cold_facts.work(id).unwrap().job().finder_reward);
+    let finder = |id| {
+        Key::new(
+            Kind::Finder,
+            cold_facts.work(id).unwrap().job().finder_reward,
+        )
+    };
     assert!(!cold.required.contains(&finder(primary)));
     assert!(cold.required.contains(&finder(uncle)));
     assert_eq!(

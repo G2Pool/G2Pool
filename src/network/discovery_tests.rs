@@ -5,9 +5,9 @@ fn evicted_acquisition_cannot_stage_a_late_download_reply() {
     use crate::objects::Source;
     let (mut node, _dir) = crate::node::tests::test_node(None);
     let address = "127.0.0.1:3417".parse().unwrap();
-    for n in 1..=7u8 {
+    for n in 1..=crate::storage::MAX_ACQUISITIONS as u8 {
         let tip = [n; 32];
-        let turn = node.take_turn(tip).unwrap().unwrap();
+        let turn = node.start_turn(tip, false, None).unwrap().unwrap();
         let (turn, result) = turn.run();
         node.finish_turn(turn, result).unwrap();
     }
@@ -15,7 +15,7 @@ fn evicted_acquisition_cannot_stage_a_late_download_reply() {
         .reserve_download([1; 32], address, vec![Key::new(Kind::Core, [1; 32])])
         .unwrap()
         .unwrap();
-    let turn = node.take_turn([99; 32]).unwrap().unwrap();
+    let turn = node.start_turn([99; 32], false, None).unwrap().unwrap();
     let (turn, result) = turn.run();
     node.finish_turn(turn, result).unwrap();
     assert!(matches!(

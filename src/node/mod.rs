@@ -2,8 +2,8 @@ mod acquisition;
 mod maintenance;
 mod staging;
 pub(crate) use acquisition::PeerTurn;
-use acquisition::{Acquisition, Running};
-pub(crate) use maintenance::{collection_due, collection_followup_delay, collection_interval};
+use acquisition::Task;
+pub(crate) use staging::StageOrigin;
 
 use crate::{
     codec::*,
@@ -16,7 +16,7 @@ use crate::{
 };
 use grin_chain::Chain;
 use std::{
-    cmp::{Ordering, Reverse},
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{atomic::AtomicBool, Arc, Mutex, RwLock},
 };
@@ -24,6 +24,7 @@ use std::{
 #[derive(Clone, Default)]
 pub(crate) struct Published {
     pub revision: Option<Revision>,
+    pub validation_anchor: Option<Anchor>,
     pub heads: Vec<Id>,
     pub recovering: bool,
     pub payout_estimate: Option<crate::status::payout::Estimate>,
@@ -82,50 +83,24 @@ pub struct Node {
     pub limits: Limits,
     pub cancel: Arc<AtomicBool>,
     pub(crate) peer_work: crate::limits::PeerWork,
-    low_priority_work: Arc<tokio::sync::Semaphore>,
     pub(crate) critical: Arc<Mutex<()>>,
     pub(crate) native_submissions: Option<std::sync::mpsc::SyncSender<grin_core::core::Block>>,
     best: Option<Id>,
-    last_reported_tip: Option<Id>,
     validated: BTreeSet<Id>,
     retained_scores: BTreeMap<Id, ForkScore>,
-    tasks: BTreeMap<Id, Acquisition>,
-    waiting_keys: BTreeMap<Key, BTreeSet<Id>>,
-    running: BTreeMap<Id, Running>,
-    evaluation_retry: BTreeMap<Id, std::time::Instant>,
+    tasks: BTreeMap<Id, Task>,
     warm: Option<(Anchor, Facts)>,
     staged_cores: Option<Arc<crate::native::VerifiedCores>>,
     pub(crate) candidate_checks: Arc<crate::native::CandidateChecks>,
-    recovery: VecDeque<(Id, Id)>,
-    recovery_seen: BTreeSet<Id>,
-    continuation_cursor: Option<Id>,
-    pressure_release_at: Option<i64>,
+    validation_anchor: Option<Anchor>,
+    pending_heads: VecDeque<(Id, Id)>,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ForkComparison {
-    PreferLeft,
-    PreferRight,
-    Equal,
-    Undecided,
-}
-
 type ForkRank = (u128, Reverse<Id>);
-const PREFERRED_REMOTE_ROOT_AGE: u64 = 8;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PeerTipPriority {
-    Ordinary,
-    Low,
-    OutsideHorizon,
-}
-
 /// Assigned work by Grin anchor, from a completed evaluation on this chain.
 struct ForkScore {
     tip: Id,
     checked_height: u64,
     checked_at: i64,
-    tip_height: u64,
-    min_receipt_difficulty: Option<u64>,
     low: u64,
     work: Box<[u128]>,
     incomplete_at: Option<u64>,
@@ -170,11 +145,6 @@ impl ForkScore {
             tip: tip.id(),
             checked_height: height,
             checked_at,
-            tip_height: tip.height(),
-            min_receipt_difficulty: branch
-                .recent(profile.receipt_window(), profile.finance_low(height))
-                .map(|entry| entry.difficulty)
-                .min(),
             low,
             work,
             incomplete_at,
@@ -197,30 +167,24 @@ impl ForkScore {
         ))
     }
 
-    fn compare(
+    fn beats(
         &self,
         branch: &Ledger,
         other: &Self,
         other_branch: &Ledger,
         low: u64,
-    ) -> Result<ForkComparison> {
+    ) -> Result<bool> {
         let (left, left_complete) = self.at(low).ok_or(Error::View)?;
         let (right, right_complete) = other.at(low).ok_or(Error::View)?;
-        let preference = match (left_complete, right_complete) {
-            (true, true) => Some(left.cmp(&right)),
-            (false, true) if left > right => Some(Ordering::Greater),
-            (true, false) if right > left => Some(Ordering::Less),
-            _ => branch.common_primary(other_branch).map(|(i, j)| {
+        Ok(match (left_complete, right_complete) {
+            (true, true) => left > right,
+            (false, true) if left > right => true,
+            (true, false) if right > left => false,
+            _ => branch.common_primary(other_branch).is_some_and(|(i, j)| {
                 let left = (branch.anchored_suffix_work(i, low), left.1);
                 let right = (other_branch.anchored_suffix_work(j, low), right.1);
-                left.cmp(&right)
+                left > right
             }),
-        };
-        Ok(match preference {
-            Some(Ordering::Greater) => ForkComparison::PreferLeft,
-            Some(Ordering::Less) => ForkComparison::PreferRight,
-            Some(Ordering::Equal) => ForkComparison::Equal,
-            None => ForkComparison::Undecided,
         })
     }
 }
@@ -229,7 +193,7 @@ impl Node {
     pub fn start(
         chain: Arc<Chain>,
         profile: Profile,
-        mut store: Store,
+        store: Store,
         limits: Limits,
         native_sync: Arc<grin_chain::SyncState>,
     ) -> Result<Self> {
@@ -247,7 +211,6 @@ impl Node {
         if profile.pool_id != store.pool_id() {
             return Err(Error::Invalid("node pool identity"));
         }
-        store.attach_native(chain.clone(), profile.clone())?;
         let peers = crate::network::peers::Book::memory(matches!(
             profile.network,
             grin_core::global::ChainTypes::AutomatedTesting
@@ -262,9 +225,7 @@ impl Node {
             heads_wake: Arc::default(),
             peers: Arc::new(RwLock::new(peers)),
             transport: None,
-            downloads: Arc::new(Mutex::new(
-                crate::network::download::Downloads::default(),
-            )),
+            downloads: Arc::new(Mutex::new(crate::network::download::Downloads::default())),
             chain,
             native_sync,
             profile,
@@ -272,38 +233,34 @@ impl Node {
             limits,
             cancel: Arc::new(AtomicBool::new(false)),
             peer_work: crate::limits::PeerWork::new(),
-            // Speculative work has one slot of its own so it cannot take an ordinary permit.
-            low_priority_work: Arc::new(tokio::sync::Semaphore::new(1)),
             critical: Arc::new(Mutex::new(())),
             native_submissions: None,
             best: None,
-            last_reported_tip: None,
             validated: BTreeSet::new(),
             retained_scores: BTreeMap::new(),
             tasks: BTreeMap::new(),
-            waiting_keys: BTreeMap::new(),
-            running: BTreeMap::new(),
-            evaluation_retry: BTreeMap::new(),
             warm: None,
             staged_cores: None,
             candidate_checks: Arc::default(),
-            recovery: VecDeque::new(),
-            recovery_seen: BTreeSet::new(),
-            continuation_cursor: None,
-            pressure_release_at: None,
+            validation_anchor: None,
+            pending_heads: VecDeque::new(),
         };
-        node.begin_refresh()?;
+        let chain = node.chain.clone();
+        let view = View::pin(&chain, node.profile.clone(), crate::unix_now_i64())?;
+        node.begin_refresh(&view)?;
         Ok(node)
     }
     pub(crate) fn publish_snapshot(&mut self) -> Result<()> {
         self.release_obsolete()?;
-        let stored = self.store.heads()?;
+        let snapshot = self.store.snapshot()?;
+        let stored = snapshot.heads()?;
         let retained: BTreeSet<_> = stored.iter().map(|head| head.tip).collect();
         self.validated.retain(|tip| retained.contains(tip));
         self.retained_scores.retain(|tip, _| retained.contains(tip));
-        self.recovery
+        self.pending_heads
             .retain(|(origin, _)| retained.contains(origin));
-        let revision = self.store.revision()?;
+        let revision = snapshot.revision()?;
+        drop(snapshot);
         let heads = match &revision {
             Some(revision) => {
                 let mut heads: Vec<_> = stored
@@ -345,27 +302,38 @@ impl Node {
             }
             _ => None,
         };
-        let wallet_catalogue_history = account.zip(revision.as_ref()).map(|(account, revision)| {
-            (
-                account,
-                Arc::new(self.wallet_catalogue_history(account, &revision.anchor)),
+        let wallet_catalogue_history = account
+            .zip(
+                self.validation_anchor
+                    .as_ref()
+                    .or_else(|| revision.as_ref().map(|revision| &revision.anchor)),
             )
-        });
+            .map(|(account, anchor)| {
+                (
+                    account,
+                    Arc::new(self.wallet_catalogue_history(account, anchor)),
+                )
+            });
         let mut published = self
             .published
             .write()
             .map_err(|_| Error::Invalid("publication snapshot poisoned"))?;
         let heads_changed = published.heads != heads
             || published.revision != revision
+            || published.validation_anchor != self.validation_anchor
             || published.recovering != recovering;
-        // A Grin refresh can temporarily clear the selection before restoring the same tip.
         if let Some(frame) = continuation
             .as_ref()
             .and_then(|continuation| continuation.branch.frames.front())
-            .filter(|frame| Some(frame.id()) != self.last_reported_tip)
+            .filter(|frame| {
+                published
+                    .revision
+                    .as_ref()
+                    .and_then(|revision| revision.tip)
+                    != Some(frame.id())
+            })
         {
             let id = frame.id();
-            self.last_reported_tip = Some(id);
             let mut contributions = frame.contributions();
             let share = contributions.next().expect("primary share");
             log::info!(
@@ -378,6 +346,7 @@ impl Node {
         }
         *published = Published {
             revision,
+            validation_anchor: self.validation_anchor.clone(),
             heads,
             recovering,
             payout_estimate,
@@ -392,12 +361,8 @@ impl Node {
         Ok(())
     }
     pub fn view(&self) -> Result<View<'_>> {
-        View::pin(
-            &self.chain,
-            self.profile.clone(),
-            crate::unix_now_i64(),
-        )
-        .map(|view| view.with_candidate_checks(self.candidate_checks.clone()))
+        View::pin(&self.chain, self.profile.clone(), crate::unix_now_i64())
+            .map(|view| view.with_candidate_checks(self.candidate_checks.clone()))
     }
     pub fn revision(&self) -> Result<Revision> {
         self.store.revision()?.ok_or(Error::View)
@@ -417,66 +382,36 @@ impl Node {
         Ok(self.best.map_or(Parent::Root, Parent::Receipt))
     }
 
-    fn peer_tip_priority(&self, bytes: &[u8]) -> Result<PeerTipPriority> {
-        use PeerTipPriority::*;
-
-        let Some(incumbent) = self.best.and_then(|tip| self.retained_scores.get(&tip)) else {
-            return Ok(Ordinary);
-        };
-        // Malformed bytes still go through the ordinary validation path.
-        let Ok(core) = decode::<Core>(bytes) else {
-            return Ok(Ordinary);
-        };
-        let job = core.job;
-        let view = self.view()?;
-        if let Some((anchor, _)) = &self.warm {
-            if anchor != &view.head && !view.extends(anchor)? {
-                return Ok(Ordinary);
-            }
-        }
-        let low = self.profile.work_low(view.head.height);
-        // The tip's anchor bounds the height of every contribution on its branch.
-        if job.anchor.height < low {
-            return Ok(OutsideHorizon);
-        }
-        // In the scoring window, neither age nor one share's target bounds branch work.
-        if job.parent == Parent::Root
-            && view.head.height.saturating_sub(job.anchor.height) > PREFERRED_REMOTE_ROOT_AGE
-        {
-            return Ok(Low);
-        }
-        if incumbent.tip_height < low {
-            return Ok(Ordinary);
-        }
-        let gap = view.head.height.saturating_sub(incumbent.tip_height);
-        let halvings = (gap / crate::native::IDLE_RETARGET_BLOCKS).min(u64::from(u64::BITS));
-        let low_difficulty = incumbent.min_receipt_difficulty.is_some_and(|min| {
-            let floor = min.checked_shr(halvings as u32).unwrap_or(0);
-            u128::from(job.difficulty) * 2 < u128::from(floor)
-        });
-        Ok(if low_difficulty { Low } else { Ordinary })
-    }
-
     fn defers_head(&self, tip: Id) -> bool {
         let (Some(best), Some((anchor, _))) = (self.best, &self.warm) else {
             return false;
         };
-        let (Some(score), Some(incumbent)) =
-            (self.retained_scores.get(&tip), self.retained_scores.get(&best))
-        else {
+        let (Some(score), Some(incumbent)) = (
+            self.retained_scores.get(&tip),
+            self.retained_scores.get(&best),
+        ) else {
             return false;
         };
         if score.checked_height >= anchor.height
-            || score.tip_height < self.profile.finance_low(anchor.height)
             || score.checked_at > crate::unix_now_i64()
             || self.tasks.contains_key(&tip)
-            || self.running.contains_key(&tip)
         {
             return false;
         }
         let low = self.profile.work_low(anchor.height);
         match (score.at(low), incumbent.at(low)) {
-            (Some((rank, true)), Some((proven, _))) => rank < proven,
+            (Some((rank, true)), Some((proven, _))) if rank < proven => {
+                // Positive work in the scoring window proves the tip is still
+                // within the finance window. Check older tips from storage.
+                rank.0 > 0
+                    || self
+                        .store
+                        .read(Key::new(Kind::Core, tip))
+                        .and_then(|bytes| decode::<Core>(&bytes))
+                        .is_ok_and(|core| {
+                            core.job.anchor.height >= self.profile.finance_low(anchor.height)
+                        })
+            }
             _ => false,
         }
     }
@@ -487,9 +422,10 @@ impl Node {
 
     pub(crate) fn knows_head(&self, tip: Id) -> bool {
         self.knows_retained_head(tip)
-            || self.warm.as_ref().is_some_and(|(_, facts)| {
-                facts.branch().is_some_and(|branch| branch.contains(&tip))
-            })
+            || self.best.is_some()
+                && self.warm.as_ref().is_some_and(|(_, facts)| {
+                    facts.branch().is_some_and(|branch| branch.contains(&tip))
+                })
     }
 
     fn can_continue_from(&self, parent: Id) -> bool {
@@ -556,47 +492,85 @@ impl Node {
         let incumbent_branch = self
             .verified_facts(anchor)
             .and_then(Facts::branch)
-            .filter(|branch| branch.frames.front().is_some_and(|frame| frame.id() == best))
+            .filter(|branch| {
+                branch
+                    .frames
+                    .front()
+                    .is_some_and(|frame| frame.id() == best)
+            })
             .ok_or(Error::View)?;
-        let choose = score.compare(branch, incumbent, incumbent_branch, low)?
-            == ForkComparison::PreferLeft;
+        let choose = score.beats(branch, incumbent, incumbent_branch, low)?;
         Ok((score, choose))
     }
 
-    fn weaker_alternative_at_capacity(
+    fn heads_to_retire(
         &self,
+        expected: Option<&Revision>,
         result: &Evaluation,
         score: &ForkScore,
         now: i64,
         choose: bool,
-    ) -> Option<Id> {
-        let retained = &self.retained_scores;
-        if retained.len() < self.store.head_limit()
-            || retained.contains_key(&result.tip)
-            || retained.keys().any(|tip| {
-                result.primary.contains(tip) && (choose || self.best != Some(*tip))
+        origin: Option<Id>,
+    ) -> Result<Vec<Id>> {
+        let selected = expected.and_then(|revision| revision.tip);
+        let heads = self.store.heads()?;
+        let mut retire: Vec<Id> = heads
+            .iter()
+            .filter_map(|head| {
+                (head.tip != result.tip
+                    && ((choose && result.primary.contains(&head.tip))
+                        || Some(head.tip) == origin))
+                    .then_some(head.tip)
             })
+            .collect();
+        if !heads.iter().any(|head| head.tip == result.tip)
+            && heads.len().saturating_sub(retire.len()) >= self.store.head_limit()
         {
-            // Publication already has room, updates a head in place, or can
-            // replace an ancestor using the store's usual rules.
-            return None;
+            let ancestor = (!choose)
+                .then(|| {
+                    heads.iter().rev().find_map(|head| {
+                        (result.primary.contains(&head.tip)
+                            && Some(head.tip) != selected
+                            && !retire.contains(&head.tip))
+                        .then_some(head.tip)
+                    })
+                })
+                .flatten();
+            let weaker = || {
+                let low = self.profile.work_low(score.checked_height);
+                let (proven, _) = score.at(low)?;
+                self.retained_scores
+                    .values()
+                    .filter(|old| {
+                        Some(old.tip) != self.best
+                            && old.checked_at <= now
+                            && !self.tasks.contains_key(&old.tip)
+                            && !retire.contains(&old.tip)
+                            && heads.iter().any(|head| head.tip == old.tip)
+                    })
+                    .filter_map(|old| match old.at(low) {
+                        Some((rank, true)) if rank < proven => Some(rank),
+                        _ => None,
+                    })
+                    .min()
+                    .map(|(_, Reverse(tip))| tip)
+            };
+            let fallback = || match (choose, selected) {
+                (true, Some(tip)) => heads
+                    .iter()
+                    .find_map(|head| (head.tip == tip && !retire.contains(&tip)).then_some(tip)),
+                (true, None) => heads
+                    .iter()
+                    .find_map(|head| (!retire.contains(&head.tip)).then_some(head.tip)),
+                (false, _) => None,
+            };
+            let victim = ancestor
+                .or_else(weaker)
+                .or_else(fallback)
+                .ok_or(Error::Capacity("materialized heads"))?;
+            retire.push(victim);
         }
-        let low = self.profile.work_low(score.checked_height);
-        let (proven, _) = score.at(low)?;
-        retained
-            .values()
-            .filter(|old| {
-                Some(old.tip) != self.best
-                    && old.checked_at <= now
-                    && !self.tasks.contains_key(&old.tip)
-                    && !self.running.contains_key(&old.tip)
-            })
-            .filter_map(|old| match old.at(low) {
-                Some((rank, true)) if rank < proven => Some(rank),
-                _ => None,
-            })
-            .min()
-            .map(|(_, Reverse(tip))| tip)
+        Ok(retire)
     }
 
     pub(crate) fn verified_facts(&self, anchor: &Anchor) -> Option<&Facts> {
@@ -620,72 +594,50 @@ impl Node {
                 "Grin node is synchronizing".into(),
             ));
         }
-        let head = self.view()?.head;
-        let revision = self.revision()?;
-        if revision.anchor != head {
-            return self.begin_refresh();
-        }
-        let published = self
-            .published
-            .read()
-            .map_err(|_| Error::Invalid("publication snapshot poisoned"))?
-            .revision
-            .as_ref()
-            == Some(&revision);
-        if !published {
-            self.publish_snapshot()?;
+        let chain = self.chain.clone();
+        let view = View::pin(&chain, self.profile.clone(), crate::unix_now_i64())?;
+        if self.validation_anchor.as_ref() != Some(&view.head) {
+            self.begin_refresh(&view)?;
         }
         Ok(())
     }
-    fn begin_refresh(&mut self) -> Result<()> {
+    fn begin_refresh(&mut self, view: &View<'_>) -> Result<()> {
         self.release_abandoned();
         let previous = self.store.revision()?;
-        let incumbent = self
-            .best
-            .or_else(|| previous.as_ref().and_then(|revision| revision.tip))
-            .or_else(|| self.recovery.front().map(|(origin, _)| *origin));
-        // Startup can be interrupted after clearing the published tip.
-        let incumbent = match incumbent {
-            Some(tip) => Some(tip),
-            None => self.store.recovery_tip()?,
-        };
+        let incumbent = previous.as_ref().and_then(|revision| revision.tip);
         let mut heads = self.store.heads()?;
-        if heads.len() > acquisition::MAX_RECOVERY_QUEUE {
-            return Err(Error::Capacity("recovery roots"));
-        }
         heads.sort_by_key(|head| Some(head.tip) != incumbent);
-        self.release_obsolete()?;
-        let chain = self.chain.clone();
-        let view = View::pin(
-            &chain,
-            self.profile.clone(),
-            crate::unix_now_i64(),
-        )?;
-        let extends_previous = match previous.as_ref() {
-            Some(previous) => view.extends(&previous.anchor)?,
+        let extends_previous = match self
+            .validation_anchor
+            .as_ref()
+            .or_else(|| previous.as_ref().map(|revision| &revision.anchor))
+        {
+            Some(anchor) => view.extends(anchor)?,
             None => false,
         };
         let keep_warm = match self.warm.as_ref() {
-            Some((old, facts)) if facts.has_active_tip(view.profile.finance_low(view.head.height)) => {
+            Some((old, facts))
+                if facts.has_active_tip(view.profile.finance_low(view.head.height)) =>
+            {
                 view.extends(old)?
             }
             _ => false,
         };
-        self.rebase_tasks(&view)?;
+        self.rebase_tasks(view)?;
         view.check()?;
-        // Keep the previous selection in memory until LMDB has committed
-        // the new view. The recovery queue is ready before the write.
-        if self
-            .store
-            .fence_for_native_view(&view.head, extends_previous)?
-            .tip
-            .is_some()
+        if previous.is_none()
+            || heads.is_empty()
+                && previous
+                    .as_ref()
+                    .is_some_and(|revision| revision.anchor != view.head)
         {
-            self.store.clear_selection()?;
+            self.store
+                .set_empty_selection(previous.as_ref(), &view.head, |anchor| {
+                    check_native_anchor(&self.chain, anchor)
+                })?;
         }
         if !extends_previous {
             self.retained_scores.clear();
-            self.evaluation_retry.clear();
         }
         if keep_warm {
             self.warm.as_mut().unwrap().0 = view.head.clone();
@@ -694,8 +646,8 @@ impl Node {
         }
         self.best = None;
         self.validated.clear();
-        self.recovery_seen.clear();
-        self.recovery = heads.into_iter().map(|head| (head.tip, head.tip)).collect();
+        self.validation_anchor = Some(view.head.clone());
+        self.pending_heads = heads.into_iter().map(|head| (head.tip, head.tip)).collect();
         self.publish_snapshot()
     }
 
@@ -705,6 +657,27 @@ impl Node {
             let registration: WalletCatalogue = decode(&bytes)?;
             keep.insert(Key::new(Kind::Inventory, registration.inventory));
         }
+        for task in self.tasks.values() {
+            keep.extend(
+                task.acquired
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .iter()
+                    .copied(),
+            );
+        }
         Ok(keep)
     }
+}
+
+fn check_native_anchor(chain: &Chain, anchor: &Anchor) -> Result<()> {
+    use grin_core::core::hash::Hashed;
+
+    let head = chain
+        .head_header()
+        .map_err(|error| Error::NativeUnavailable(error.to_string()))?;
+    if head.height != anchor.height || crate::native::hash_bytes(head.hash()) != anchor.hash {
+        return Err(Error::View);
+    }
+    Ok(())
 }

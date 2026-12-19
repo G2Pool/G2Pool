@@ -476,7 +476,7 @@ async fn active_window_and_winning_share_report_consensus_payouts() {
     let uncle_gps =
         uncle.difficulty as f64 / weight as f64 * f64::from(profile.proof_size()) / exposure;
     sampled.receipts.push(uncle);
-    let metrics = WindowMetrics::calculate(&sampled, profile, &node.store, &node.chain);
+    let metrics = WindowMetrics::calculate(&sampled, profile, &node.store.snapshot().unwrap(), &node.chain);
     assert_eq!(metrics.avg_share_interval_secs, Some(elapsed as f64));
     assert!((metrics.pool_gps.unwrap() - (first_gps + second_gps + uncle_gps)).abs() < 1e-10);
     let measured = serde_json::to_value(metrics.window).unwrap();
@@ -490,7 +490,7 @@ async fn active_window_and_winning_share_report_consensus_payouts() {
         .unwrap();
     assert!((signer_gps - (second_gps + uncle_gps)).abs() < 1e-10);
     sampled.receipts.last_mut().unwrap().work_id = [0; 32];
-    let partial = WindowMetrics::calculate(&sampled, profile, &node.store, &node.chain);
+    let partial = WindowMetrics::calculate(&sampled, profile, &node.store.snapshot().unwrap(), &node.chain);
     assert_eq!(partial.avg_share_interval_secs, Some(elapsed as f64));
     assert_eq!(partial.pool_gps, None);
     let partial_window = serde_json::to_value(partial.window).unwrap();

@@ -1,6 +1,7 @@
+#[cfg(test)]
+use super::wire::CONTINUATION_CORES;
 use super::wire::{
-    keyed_reply_base, reply_entry_ceiling, CONTINUATION_CORES, FRAME, LINEAGE_CORES,
-    REPLY_HEADER_BYTES,
+    keyed_reply_base, reply_entry_ceiling, FRAME, LINEAGE_CORES, REPLY_HEADER_BYTES,
 };
 use crate::objects::Key;
 use std::{
@@ -42,6 +43,7 @@ pub(crate) struct Lease {
     pub(crate) owner: Option<Arc<()>>,
 }
 impl Downloads {
+    #[cfg(test)]
     pub(crate) fn has_lease(&self, key: Key) -> bool {
         self.active.contains_key(&key)
             || self.speculative.keys().any(|(_, pending)| *pending == key)
@@ -62,6 +64,7 @@ impl Downloads {
     ) -> Option<Lease> {
         Self::reserve_slots(shared, address, vec![first], true, LINEAGE_CORES - 1)
     }
+    #[cfg(test)]
     pub(crate) fn reserve_continuation(
         shared: &Arc<Mutex<Self>>,
         address: SocketAddr,

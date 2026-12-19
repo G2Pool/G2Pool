@@ -1,8 +1,5 @@
+use super::staging::StageOrigin;
 use super::*;
-use super::{
-    acquisition::Turn,
-    staging::Stage,
-};
 use crate::{
     consensus::{Evaluation, Validator},
     mining::Template,
@@ -21,8 +18,8 @@ use grin_keychain::{ExtKeychain, ExtKeychainPath, Keychain};
 mod acquisition_tests;
 mod admission_tests;
 mod cold_join_tests;
+mod collection_tests;
 mod fork_choice_tests;
-mod pressure_tests;
 mod recovery_tests;
 
 pub(crate) fn synchronized() -> Arc<grin_chain::SyncState> {
@@ -36,9 +33,7 @@ fn default_genesis() -> &'static Block {
     GENESIS.get_or_init(|| pow::mine_genesis_block().unwrap())
 }
 
-pub(crate) fn test_chain(
-    difficulty: Option<u64>,
-) -> (Arc<Chain>, Profile, tempfile::TempDir) {
+pub(crate) fn test_chain(difficulty: Option<u64>) -> (Arc<Chain>, Profile, tempfile::TempDir) {
     global::set_local_chain_type(ChainTypes::AutomatedTesting);
     let dir = tempfile::tempdir().unwrap();
     let mut genesis = default_genesis().clone();
@@ -390,7 +385,12 @@ fn admit_template(node: &mut Node, mut template: Template) -> (Id, Template) {
 }
 
 pub(crate) fn admit_mined_template(node: &mut Node, id: Id, objects: Vec<Object>) {
-    let verified = node.prepare_local_stage(objects).unwrap().run().unwrap();
+    let verified = node
+        .prepare_staging(objects, StageOrigin::Local)
+        .unwrap()
+        .unwrap()
+        .run()
+        .unwrap();
     node.finish_stage(verified).unwrap();
     loop {
         let turn = node.take_local_turn(id).unwrap().unwrap();
@@ -401,7 +401,6 @@ pub(crate) fn admit_mined_template(node: &mut Node, id: Id, objects: Vec<Object>
             EvaluationProgress::Missing(key) => panic!("missing {key:?}"),
         }
     }
-    node.release_critical(id).unwrap();
 }
 
 fn share_objects(template: &Template) -> (Id, Vec<Object>) {
@@ -428,17 +427,18 @@ fn reorg(node: &Node, parent: &BlockHeader) {
 
 pub(crate) fn recover(node: &mut Node) {
     for _ in 0..200 {
-        let Some(recovery) = node.prepare_recovery().unwrap() else {
+        let Some(turn) = node.prepare_pending_head().unwrap() else {
             return;
         };
-        node.finish_recovery(recovery.run()).unwrap();
+        let (turn, outcome) = turn.run();
+        node.finish_turn(turn, outcome).unwrap();
     }
     panic!("recovery did not finish");
 }
 
 fn fetch_missing(source: &Node, target: &mut Node, tip: Id, key: Key) {
     let keys = vec![key];
-    let _request = target
+    let request = target
         .reserve_download(tip, "127.0.0.1:3417".parse().unwrap(), keys.clone())
         .unwrap()
         .unwrap();
@@ -446,13 +446,24 @@ fn fetch_missing(source: &Node, target: &mut Node, tip: Id, key: Key) {
         .into_iter()
         .map(|key| Object::new(key, source.store.read(key).unwrap()).unwrap())
         .collect();
-    let checked = target.prepare_stage(objects).unwrap().run().unwrap();
+    let checked = target
+        .prepare_staging(
+            objects,
+            StageOrigin::Download {
+                tip,
+                lease: &request,
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .run()
+        .unwrap();
     target.finish_stage(checked).unwrap();
 }
 
 pub(crate) fn acquire(source: &Node, target: &mut Node, tip: Id) -> Evaluation {
     for _ in 0..1000 {
-        let Some(turn) = target.take_turn(tip).unwrap() else {
+        let Some(turn) = target.start_turn(tip, false, None).unwrap() else {
             recover(target);
             continue;
         };
@@ -482,49 +493,14 @@ impl Node {
 }
 
 impl Node {
-    pub(crate) fn compare_verified_branches(
-        &self,
-        native_height: u64,
-        left: Id,
-        left_facts: &Facts,
-        right: Id,
-        right_facts: &Facts,
-    ) -> Result<ForkComparison> {
-        compare_fork_scores(
-            &self.profile,
-            native_height,
-            left,
-            left_facts,
-            right,
-            right_facts,
-        )
-    }
-
-    pub(crate) fn prepare_stage(&self, objects: Vec<Object>) -> Result<Stage> {
-        self.prepare_peer_stage(objects, false, PeerTipPriority::Ordinary)
-    }
-
-    pub(crate) fn take_turn(&mut self, tip: Id) -> Result<Option<Turn>> {
-        self.take_turn_inner(tip, false, None)
-    }
-
     pub(crate) fn active_acquisition_pins(&self) -> Vec<Id> {
-        self.store.pins().tips()
+        self.tasks.keys().copied().collect()
     }
 
     pub(crate) fn expire_acquisition_for_test(&mut self, tip: Id) {
         if let Some(task) = self.tasks.get_mut(&tip) {
-            task.deadline = 0;
+            task.deadline = std::time::Instant::now();
         }
-    }
-
-    pub(crate) fn waiting_for(&mut self, tip: Id) -> Result<Option<Key>> {
-        self.release_abandoned();
-        if self.has_pending_native_winner(tip) {
-            return Ok(None);
-        }
-        self.ensure_view()?;
-        self.waiting_dependency(tip)
     }
 }
 
@@ -535,20 +511,14 @@ pub(crate) fn compare_fork_scores(
     left_facts: &Facts,
     right: Id,
     right_facts: &Facts,
-) -> Result<ForkComparison> {
+) -> Result<bool> {
     let low = profile.work_low(native_height);
     let a = left_facts.branch().ok_or(Error::View)?;
     let b = right_facts.branch().ok_or(Error::View)?;
     let a_score = ForkScore::new(a, left_facts, profile, native_height, 0)?;
     let b_score = ForkScore::new(b, right_facts, profile, native_height, 0)?;
     assert_eq!((a_score.tip, b_score.tip), (left, right));
-    a_score.compare(a, &b_score, b, low)
-}
-
-impl Turn {
-    pub(crate) fn has_native_winner(&self) -> bool {
-        self.task.session.native_winner().is_some()
-    }
+    a_score.beats(a, &b_score, b, low)
 }
 
 pub(super) fn copy_fixture_material(source: &Node, target: &mut Store, tip: Id) {

@@ -31,7 +31,10 @@ use std::{
     fs,
     net::{IpAddr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
-    sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -455,7 +458,10 @@ impl TransactionSelection {
         Ok(selected)
     }
 
-    fn empty_fallback(view: &native::View<'_>, error: impl std::fmt::Display) -> Result<Transaction> {
+    fn empty_fallback(
+        view: &native::View<'_>,
+        error: impl std::fmt::Display,
+    ) -> Result<Transaction> {
         view.check()?;
         log::warn!("Grin mempool selection failed ({error}), mining without transactions");
         Ok(Transaction::empty())
@@ -536,21 +542,21 @@ async fn maintain_recovery(
                     Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
                     Err(_) => return Err(Error::Invalid("critical validation poisoned")),
                 };
-                let recovery = node
+                let turn = node
                     .lock()
                     .map_err(|_| Error::Invalid("node poisoned"))?
-                    .prepare_recovery()?;
-                let Some(recovery) = recovery else {
+                    .prepare_pending_head()?;
+                let Some(turn) = turn else {
                     return Ok(false);
                 };
                 // Once mining has a parent, ordinary peer slots bound the
                 // investigation of saved alternatives.
-                let _critical = recovery.needs_mining_parent().then_some(critical_guard);
-                let result = recovery.run();
-                let progressed = result.progressed();
+                let _critical = turn.needs_mining_parent().then_some(critical_guard);
+                let (turn, outcome) = turn.run();
+                let progressed = turn.progressed(&outcome);
                 node.lock()
                     .map_err(|_| Error::Invalid("node poisoned"))?
-                    .finish_recovery(result)?;
+                    .finish_turn(turn, outcome)?;
                 Ok(progressed)
             })();
             let delay = match result {
@@ -584,23 +590,7 @@ async fn maintain_recovery(
             return Ok(None);
         }
         if Instant::now() >= solution_retry {
-            let rescue = Node::retry_native_winners(&node);
-            // Replay must still drain the journal when rescuing a remote
-            // winner failed because that same journal was full.
-            let replay = solutions.replay_with(&node, &mut recover_head);
-            let mut outcome = Ok(());
-            for result in [rescue, replay] {
-                if let Err(error) = result {
-                    if !preparation_deferred(&error) {
-                        outcome = Err(error);
-                        break;
-                    }
-                    if outcome.is_ok() {
-                        outcome = Err(error);
-                    }
-                }
-            }
-            match outcome {
+            match solutions.replay_with(&node, &mut recover_head) {
                 Ok(()) => {
                     reporting.condition("Solution recovery", None);
                 }
@@ -615,7 +605,7 @@ async fn maintain_recovery(
             }
             solution_retry = Instant::now() + Duration::from_secs(1);
         }
-        // Recovery releases the critical lock between bounded turns. Keep
+        // Release the critical lock between bounded pending-head turns. Keep
         // progressing, while still checking the native solution deadline.
         recover_head()?;
         Ok(Some(recovery_retry.min(solution_retry)))
@@ -631,10 +621,7 @@ async fn maintain_storage(
     stop: Arc<AtomicBool>,
     stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut last_collection = Instant::now() - crate::node::collection_interval(false);
-    let mut next_collection_check = Instant::now();
-    let mut collection_followup = None;
-    let mut storage_pressure = false;
+    let mut next_collection = Instant::now();
     let save_interval = Duration::from_secs(30);
     let mut next_save = Instant::now();
     let turn = move || {
@@ -655,60 +642,30 @@ async fn maintain_storage(
             next_save = Instant::now() + save_interval;
         }
         let now = Instant::now();
-        if now >= next_collection_check {
-            next_collection_check = now + Duration::from_secs(1);
-            storage_pressure = node
-                .lock()
-                .map_err(|_| Error::Invalid("node poisoned"))?
-                .store
-                .under_pressure()?;
-            let message = "Pool database is under pressure. Peer acquisition is restricted.";
-            if reporting.condition(
-                "Pool database",
-                storage_pressure.then(|| message.to_owned()),
-            ) && storage_pressure
-            {
-                log::warn!("{message}");
-            }
-        }
-        if collection_followup.map_or_else(
-            || crate::node::collection_due(last_collection.elapsed(), storage_pressure),
-            |followup| now >= followup,
-        ) {
-            let started = Instant::now();
+        if now >= next_collection {
             let result = {
                 // Publication holds the node lock while it registers a job.
-                // Take the retention snapshot under that same lock.
+                // Take the live job roots under that same lock.
                 let mut node = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
-                let pinned_by_job = mining.job_pin_check()?;
-                node.collect_turn(
-                    crate::unix_now_i64()
-                        - crate::storage::sharechain::ACQUISITION_LIFETIME as i64,
-                    &pinned_by_job,
-                )
+                let job_roots = mining.job_roots()?;
+                node.collect_turn(crate::unix_now(), &job_roots)
             };
             let finished = Instant::now();
-            collection_followup = match result {
-                Ok(stats) => {
+            next_collection = match result {
+                Ok(_) => {
                     reporting.condition("Storage collection", None);
-                    stats.pending().then(|| {
-                        finished + crate::node::collection_followup_delay(finished - started)
-                    })
+                    finished + Duration::from_secs(60)
                 }
                 Err(Error::Cancelled) if stop.load(Ordering::Acquire) => return Ok(None),
                 Err(error) => {
                     if reporting.condition("Storage collection", Some(error.to_string())) {
                         log::warn!("storage collection retryable: {error}");
                     }
-                    Some(finished + Duration::from_secs(1))
+                    finished + Duration::from_secs(1)
                 }
             };
-            last_collection = finished;
         }
-        let next_collection = collection_followup.unwrap_or_else(|| {
-            last_collection + crate::node::collection_interval(storage_pressure)
-        });
-        Ok(Some(next_save.min(next_collection_check).min(next_collection)))
+        Ok(Some(next_save.min(next_collection)))
     };
     run_maintenance(turn, stop_rx).await
 }
@@ -883,9 +840,8 @@ pub fn run(config: Config, interactive: bool) -> Result<()> {
         return thread::scope(|scope| {
             let worker_stop = stop.clone();
             let worker_tx = stop_tx.clone();
-            let worker = scope.spawn(|| {
-                run_node(&config, reporting.clone(), worker_stop, worker_tx, stop_rx)
-            });
+            let worker = scope
+                .spawn(|| run_node(&config, reporting.clone(), worker_stop, worker_tx, stop_rx));
             let ui = {
                 let _shutdown = Shutdown(&stop, &stop_tx);
                 crate::tui::run(
@@ -1140,14 +1096,10 @@ fn run_node(
     .map_err(|error| Error::NativeUnavailable(format!("wallet service: {error}")))?;
     runtime.workers.push(payment_thread);
 
-    let mining = Arc::new(Mining::bounded(
-        node.clone(),
-        config.jobs.clone(),
-        {
-            let native_peers = native_peers.clone();
-            move || native_peers.iter().connected().count()
-        },
-    )?);
+    let mining = Arc::new(Mining::bounded(node.clone(), config.jobs.clone(), {
+        let native_peers = native_peers.clone();
+        move || native_peers.iter().connected().count()
+    })?);
     let (status, published) = {
         let guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
         (
@@ -1186,11 +1138,13 @@ fn run_node(
         payment_worker.clone(),
         mining.clone(),
     ));
-    runtime.async_workers.push(handle.spawn(crate::control::serve_async(
-        control_listener,
-        stop_rx.clone(),
-        move |request| control_service.handle(request),
-    )));
+    runtime
+        .async_workers
+        .push(handle.spawn(crate::control::serve_async(
+            control_listener,
+            stop_rx.clone(),
+            move |request| control_service.handle(request),
+        )));
     let sources = crate::status::reporting::Sources {
         node: status,
         wallet: payment_worker,
@@ -1206,12 +1160,14 @@ fn run_node(
         stop.clone(),
         crate::network::INBOUND_PEERS,
     )?);
-    runtime.async_workers.push(handle.spawn(stratum::serve_async(
-        miner_listener,
-        mining.clone(),
-        stop_rx.clone(),
-        32,
-    )));
+    runtime
+        .async_workers
+        .push(handle.spawn(stratum::serve_async(
+            miner_listener,
+            mining.clone(),
+            stop_rx.clone(),
+            32,
+        )));
     let mut next_job_refresh = Instant::now();
     let mut next_preparation = Instant::now();
     let mut next_transaction_check = Instant::now();
@@ -1220,23 +1176,29 @@ fn run_node(
     let mut attempted_heads = Vec::new();
     let mut attempted_transactions = None;
     let transaction_selection = Arc::new(Mutex::new(TransactionSelection::default()));
-    runtime.async_workers.push(handle.spawn(crate::network::outbound::maintain_async(
-        node.clone(),
-        stop.clone(),
-    )));
-    if !dns_seeds.is_empty() {
-        runtime.async_workers.push(handle.spawn(seeds::maintain_async(
-            peer_book.clone(),
-            stop_rx.clone(),
-            fixed_seeds,
-            dns_seeds,
+    runtime
+        .async_workers
+        .push(handle.spawn(crate::network::outbound::maintain_async(
+            node.clone(),
+            stop.clone(),
         )));
+    if !dns_seeds.is_empty() {
+        runtime
+            .async_workers
+            .push(handle.spawn(seeds::maintain_async(
+                peer_book.clone(),
+                stop_rx.clone(),
+                fixed_seeds,
+                dns_seeds,
+            )));
     }
-    runtime.async_workers.push(handle.spawn(continue_acquisitions(
-        node.clone(),
-        stop_rx.clone(),
-        acquisition_wake,
-    )));
+    runtime
+        .async_workers
+        .push(handle.spawn(continue_acquisitions(
+            node.clone(),
+            stop_rx.clone(),
+            acquisition_wake,
+        )));
     let network = config.network;
     let native_stop = stop.clone();
     runtime.workers.push(
@@ -1314,7 +1276,7 @@ fn run_node(
             }
         }
         if runtime.preparation.0.is_none() && mining.native_mining_head().is_ok() {
-            let (recovering, heads, revision) = {
+            let (recovering, heads, revision, validation_anchor) = {
                 let snapshot = published
                     .read()
                     .map_err(|_| Error::Invalid("publication snapshot poisoned"))?;
@@ -1322,6 +1284,7 @@ fn run_node(
                     snapshot.recovering,
                     snapshot.heads.clone(),
                     snapshot.revision.clone(),
+                    snapshot.validation_anchor.clone(),
                 )
             };
             let transactions = transaction_mark(&transaction_pool);
@@ -1347,14 +1310,15 @@ fn run_node(
                     // The wallet can finish while we are still verifying a pool
                     // parent. Once its registration is saved, wait for that parent.
                     let guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
-                    let anchor = revision.as_ref().map(|revision| &revision.anchor);
                     guard
                         .store
                         .wallet_catalogue()?
                         .as_deref()
                         .map(decode::<WalletCatalogue>)
                         .transpose()?
-                        .is_none_or(|registration| Some(&registration.birth) != anchor)
+                        .is_none_or(|registration| {
+                            Some(&registration.birth) != validation_anchor.as_ref()
+                        })
                 }
             } else {
                 heads_changed || transactions_changed || current.is_none()

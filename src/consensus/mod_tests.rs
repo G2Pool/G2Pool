@@ -164,8 +164,7 @@ fn catalogue_scan_retains_descriptors_without_pages_and_resumes_interrupted_scan
     let (mut node, signer, payments, _dir) = crate::node::tests::setup();
     let (tip, _) = crate::node::tests::share(&mut node, &signer, &payments);
     let view = node.view().unwrap();
-    let work =
-        Work::verify(&node.store.read(Key::new(Kind::Core, tip)).unwrap(), &view).unwrap();
+    let work = Work::verify(&node.store.read(Key::new(Kind::Core, tip)).unwrap(), &view).unwrap();
     let inventory: Inventory = decode(
         &node
             .store
@@ -211,8 +210,7 @@ fn revised_catalogue_reuses_page_points_and_recertifies_evicted_payloads() {
     let (mut node, signer, payments, _dir) = crate::node::tests::setup();
     let (tip, _) = crate::node::tests::share(&mut node, &signer, &payments);
     let view = node.view().unwrap();
-    let work =
-        Work::verify(&node.store.read(Key::new(Kind::Core, tip)).unwrap(), &view).unwrap();
+    let work = Work::verify(&node.store.read(Key::new(Kind::Core, tip)).unwrap(), &view).unwrap();
     let mut renewed_work = work.clone();
     renewed_work.job.inventory_revision += 1;
     let mut revised: Inventory = decode(
@@ -278,8 +276,7 @@ fn catalogue_rejects_duplicate_commitments() {
     let (mut node, signer, payments, _dir) = crate::node::tests::setup();
     let (tip, _) = crate::node::tests::share(&mut node, &signer, &payments);
     let view = node.view().unwrap();
-    let work =
-        Work::verify(&node.store.read(Key::new(Kind::Core, tip)).unwrap(), &view).unwrap();
+    let work = Work::verify(&node.store.read(Key::new(Kind::Core, tip)).unwrap(), &view).unwrap();
     let mut duplicate_work = work;
     let mut inventory: Inventory = decode(
         &node
@@ -348,13 +345,8 @@ fn candidate_data_errors_do_not_reclassify_source_integrity_or_assigned_targets(
     };
     let work_id = malformed.work_id();
     let view = node.view().unwrap();
-    let local = Validator::bounded(
-        &Data(None),
-        &view,
-        node.limits.clone(),
-        node.cancel.clone(),
-    )
-    .evaluate(work_id);
+    let local = Validator::bounded(&Data(None), &view, node.limits.clone(), node.cancel.clone())
+        .evaluate(work_id);
     assert!(matches!(
         local,
         Err(Error::Invalid("stored object corruption"))
@@ -370,9 +362,11 @@ fn candidate_data_errors_do_not_reclassify_source_integrity_or_assigned_targets(
     drop(view);
 
     let wallet_dir = tempfile::tempdir().unwrap();
-    let payments =
-        crate::wallet::payments::Payments::create(wallet_dir.path(), crate::wallet::payments::tests::Offline)
-            .unwrap();
+    let payments = crate::wallet::payments::Payments::create(
+        wallet_dir.path(),
+        crate::wallet::payments::tests::Offline,
+    )
+    .unwrap();
     let signer = payments.signer().unwrap();
     node.store.bind_wallet(signer.account()).unwrap();
     node.publish_snapshot().unwrap();
@@ -395,11 +389,11 @@ fn candidate_data_errors_do_not_reclassify_source_integrity_or_assigned_targets(
         .bytes;
     Work::verify(&core, &node.view().unwrap()).unwrap();
     let stage = node
-        .prepare_stage(vec![crate::storage::Object::new(
-            Key::new(Kind::Core, tip),
-            core,
+        .prepare_staging(
+            vec![crate::storage::Object::new(Key::new(Kind::Core, tip), core).unwrap()],
+            crate::node::StageOrigin::Local,
         )
-        .unwrap()])
+        .unwrap()
         .unwrap()
         .run()
         .unwrap();
@@ -414,14 +408,7 @@ fn candidate_data_errors_do_not_reclassify_source_integrity_or_assigned_targets(
         Err(Error::CandidateRejected("assigned target"))
     ));
     node.store
-        .runtime()
-        .corrupt_object_payload_for_test(
-            crate::storage::sharechain::RoutingKey {
-                kind: Kind::Core as u8,
-                id: tip,
-            },
-            None,
-        )
+        .corrupt_object_payload_for_test(Key::new(Kind::Core, tip), None)
         .unwrap();
     assert!(matches!(
         evaluate(),
@@ -440,15 +427,14 @@ fn sessions_keep_completed_checks_across_native_extensions_and_rebase_after_fork
     let facts = node.verified_facts(&origin).unwrap();
     let mut session = Session::new(tip, origin, node.profile.pool_id);
     session.seed(facts);
-    let advance = |node: &crate::node::Node,
-                   parent: &mut grin_core::core::BlockHeader,
-                   child: u32| {
-        let block = native_block(node, parent, child);
-        *parent = block.header.clone();
-        node.chain
-            .process_block(block, grin_chain::Options::MINE)
-            .unwrap();
-    };
+    let advance =
+        |node: &crate::node::Node, parent: &mut grin_core::core::BlockHeader, child: u32| {
+            let block = native_block(node, parent, child);
+            *parent = block.header.clone();
+            node.chain
+                .process_block(block, grin_chain::Options::MINE)
+                .unwrap();
+        };
     let mut parent = node.chain.genesis().clone();
     advance(&node, &mut parent, 97_001);
     let stale = node.view().unwrap();
@@ -461,7 +447,13 @@ fn sessions_keep_completed_checks_across_native_extensions_and_rebase_after_fork
     let current = node.view().unwrap();
     assert!(matches!(
         session
-            .poll(&node.store, &current, node.limits.clone(), node.cancel.clone(), 64)
+            .poll(
+                &node.store,
+                &current,
+                node.limits.clone(),
+                node.cancel.clone(),
+                64
+            )
             .unwrap(),
         EvaluationProgress::Ready(_)
     ));
@@ -472,13 +464,7 @@ fn sessions_keep_completed_checks_across_native_extensions_and_rebase_after_fork
     for _ in 0..3 {
         assert!(matches!(
             session
-                .poll(
-                    &node.store,
-                    &view,
-                    limits.clone(),
-                    node.cancel.clone(),
-                    1
-                )
+                .poll(&node.store, &view, limits.clone(), node.cancel.clone(), 1)
                 .unwrap(),
             EvaluationProgress::Pending
         ));
@@ -499,13 +485,7 @@ fn sessions_keep_completed_checks_across_native_extensions_and_rebase_after_fork
     assert_eq!(session.facts().object_digest(finder), Some(digest));
     let evaluation = loop {
         match session
-            .poll(
-                &node.store,
-                &view,
-                limits.clone(),
-                node.cancel.clone(),
-                1,
-            )
+            .poll(&node.store, &view, limits.clone(), node.cancel.clone(), 1)
             .unwrap()
         {
             EvaluationProgress::Ready(result) => break result,
@@ -514,11 +494,10 @@ fn sessions_keep_completed_checks_across_native_extensions_and_rebase_after_fork
         }
     };
     assert!(evaluation.required.contains(&finder));
-    let anchor = view.head.clone();
     drop(view);
-    let revision = node.store.fence(&anchor).unwrap();
+    let revision = node.store.revision().unwrap();
     node.store
-        .promote_replacing(&revision, &evaluation, true, None)
+        .promote(revision.as_ref(), &evaluation, true, &[], |_| Ok(()))
         .unwrap();
     assert_eq!(node.store.revision().unwrap().unwrap().tip, Some(tip));
 }

@@ -1,5 +1,13 @@
 use super::*;
-use std::collections::BTreeSet;
+
+impl Snapshot {
+    pub(crate) fn expire(&mut self) {
+        self.deadline = Instant::now();
+    }
+    pub(crate) fn object_count(&self) -> Result<u64> {
+        self.inspect(|tx| Ok(self.reader.objects.len(tx)?))
+    }
+}
 
 impl Store {
     pub(crate) fn test_coupon(&self, slot: CouponSlot) -> Coupon {
@@ -7,34 +15,9 @@ impl Store {
             decode(&self.read(Key::new(Kind::CouponPage, slot.page)).unwrap()).unwrap();
         page.coupons.0[slot.index].clone()
     }
-}
-
-impl ReadSource {
-    pub(crate) fn snapshot_probe(&self) -> std::sync::Weak<RuntimeSnapshot> {
-        Arc::downgrade(&self.pinned.as_ref().expect("pinned reader").0)
-    }
-
-    pub(crate) fn expire(&mut self) {
-        self.pinned.as_mut().expect("pinned reader").1 = std::time::Instant::now();
-    }
-}
-
-impl Store {
-    pub fn fence(&mut self, anchor: &Anchor) -> Result<Revision> {
-        self.fence_for_native_view(anchor, false)
-    }
-
-    pub(crate) fn retained_head_keys(&self, tip: Id) -> Result<BTreeSet<Key>> {
-        self.snapshot()?
-            .head_keys(tip)
-            .map_err(runtime_error)?
-            .ok_or(Error::Invalid("missing retained head"))?
-            .into_iter()
-            .map(route_key)
-            .collect()
-    }
     pub(crate) fn semantic_head_keys(&self, tip: Id) -> Result<BTreeSet<Key>> {
-        self.semantic_keys(&self.retained_head_keys(tip)?)
+        let tx = self.reader.env.read_txn()?;
+        self.semantic_keys(&self.reader.head_keys(&tx, tip)?)
     }
     pub(crate) fn semantic_keys(&self, keys: &BTreeSet<Key>) -> Result<BTreeSet<Key>> {
         let mut closure = keys.clone();
@@ -43,85 +26,87 @@ impl Store {
         }
         Ok(closure)
     }
-    pub fn collect(&mut self, keep: &BTreeSet<Key>, older_than: i64) -> Result<usize> {
-        self.collect_stats(&|key| keep.contains(&key), older_than)
-            .map(|stats| stats.removed)
+    pub(crate) fn corrupt_object_payload_for_test(
+        &self,
+        key: Key,
+        offset: Option<usize>,
+    ) -> Result<()> {
+        let mut tx = self.reader.env.write_txn()?;
+        let row = key_bytes(key);
+        let mut value = self
+            .reader
+            .objects
+            .get(&tx, &row)?
+            .ok_or(Error::Unavailable(key))?
+            .to_vec();
+        let index = match offset {
+            Some(offset) => OBJECT_HEADER_BYTES.checked_add(offset),
+            None => value.len().checked_sub(1),
+        }
+        .filter(|&i| i >= OBJECT_HEADER_BYTES && i < value.len())
+        .ok_or(Error::Invalid("test payload offset"))?;
+        value[index] ^= 1;
+        self.reader.objects.put(&mut tx, &row, &value)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub(crate) fn solution_keys_for_test(&self, id: Id) -> Result<Option<BTreeSet<Key>>> {
+        let tx = self.reader.env.read_txn()?;
+        self.reader
+            .aux
+            .get(&tx, &prefixed_key(SOLUTION_PREFIX, &id))?
+            .map(|bytes| keys(solution_record(bytes)?.0)?.collect())
+            .transpose()
     }
 }
 
 #[test]
-fn snapshots_isolate_and_pin_guards_clear_on_reopen_at_exhausted_capacity() {
-    use crate::storage::sharechain::MAX_ACQUISITIONS;
+fn snapshots_and_unreferenced_grace_are_independent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pool");
-    let limits = StorageLimits::default();
-    let mut store = Store::open(&path, [1; 32], limits.clone()).unwrap();
-    let object = Object::content(&Inventory {
-        owner: [2; 33],
-        epoch: Anchor {
-            height: 0,
-            hash: [0; 32],
-        },
-        pages: [[0; 32]; COUPON_LEAVES_PER_ROW],
+    let mut store = Store::open(&path, [1; 32], Default::default()).unwrap();
+    let (inventory, page) = inventory_with_page();
+    store
+        .stage_checked(&[inventory.clone(), page.clone()])
+        .unwrap();
+    let mut snapshot = store.snapshot().unwrap();
+    let extra = Object::content(&TxOnly {
+        native: Blob(vec![2]),
     })
     .unwrap();
-    let key = object.key;
-    store.stage(std::slice::from_ref(&object)).unwrap();
-    let source = store.read_source().unwrap();
-    let extra = Object::content(&TxOnly { native: Blob(vec![2]) }).unwrap();
-    store.stage(std::slice::from_ref(&extra)).unwrap();
-    let mut snapshot = source.open().unwrap();
-    assert_eq!(snapshot.read(key).unwrap(), object.bytes);
-    assert!(matches!(snapshot.read(extra.key), Err(Error::Unavailable(_))));
-    assert_eq!(store.read(extra.key).unwrap(), extra.bytes);
-    snapshot.reader_deadline = Some(std::time::Instant::now());
-    assert!(matches!(snapshot.read(key), Err(Error::EvaluationTime)));
-    drop(snapshot);
-    drop(source);
-
-    let cutoff = crate::unix_now_i64() + 1;
-    let first = store
-        .pins()
-        .pin([8; 32], &BTreeSet::from([key, extra.key]), 10)
-        .unwrap();
-    let second = store
-        .pins()
-        .pin([9; 32], &BTreeSet::from([key]), 10)
-        .unwrap();
-    store.collect(&BTreeSet::new(), cutoff).unwrap();
-    assert_eq!(store.read(key).unwrap(), object.bytes);
-    assert_eq!(store.read(extra.key).unwrap(), extra.bytes);
-    drop(first);
-    store.collect(&BTreeSet::new(), cutoff).unwrap();
-    assert_eq!(store.read(key).unwrap(), object.bytes);
-    assert!(matches!(store.read(extra.key), Err(Error::Unavailable(_))));
-
-    let mut guards = Vec::new();
-    while store.pins().tips().len() < MAX_ACQUISITIONS {
-        let tip = [guards.len() as u8 + 20; 32];
-        guards.push(store.pins().pin(tip, &BTreeSet::new(), 10).unwrap());
-    }
+    store.stage_checked(std::slice::from_ref(&extra)).unwrap();
+    assert_eq!(snapshot.read(inventory.key).unwrap(), inventory.bytes);
     assert!(matches!(
-        store.pins().pin([255; 32], &BTreeSet::new(), 10),
-        Err(Error::Capacity(_))
+        snapshot.read(extra.key),
+        Err(Error::Unavailable(_))
     ));
+    assert_eq!(store.read(extra.key).unwrap(), extra.bytes);
+    let roots = BTreeSet::from([inventory.key]);
+    assert_eq!(store.collect(&roots, 100).unwrap(), 0);
+    assert_eq!(store.collect(&roots, 999).unwrap(), 0);
+    store.stage_checked(std::slice::from_ref(&extra)).unwrap();
+    assert_eq!(store.collect(&roots, 1000).unwrap(), 0);
+    assert!(store.read(page.key).is_ok());
+    assert_eq!(store.read(extra.key).unwrap(), extra.bytes);
+    store.collect(&BTreeSet::new(), 1000).unwrap();
+    // Renew liveness and verify a fresh grace period starts at the next sweep.
+    store.collect(&roots, 1500).unwrap();
+    assert_eq!(store.collect(&BTreeSet::new(), 1900).unwrap(), 1);
+    assert!(matches!(store.read(extra.key), Err(Error::Unavailable(_))));
+    assert_eq!(store.collect(&BTreeSet::new(), 2799).unwrap(), 0);
+    assert!(snapshot.read(page.key).is_ok());
+    snapshot.expire();
+    assert!(matches!(
+        snapshot.read(page.key),
+        Err(Error::EvaluationTime)
+    ));
+    drop(snapshot);
     drop(store);
-    let mut store = Store::open(&path, [1; 32], limits).unwrap();
-    assert!(store.pins().tips().is_empty());
-    assert_eq!(store.read(key).unwrap(), object.bytes);
-    store.collect(&BTreeSet::new(), cutoff).unwrap();
-    assert!(matches!(store.read(key), Err(Error::Unavailable(_))));
-    drop(second);
-    drop(guards);
-}
-
-impl Store {
-    pub(crate) fn stage(&mut self, objects: &[Object]) -> Result<()> {
-        for object in objects {
-            Key::checked(object.key.kind, object.key.id, &object.bytes)?;
-        }
-        self.stage_checked(objects)
-    }
+    let mut store = Store::open(&path, [1; 32], Default::default()).unwrap();
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(store.collect(&BTreeSet::new(), 2800).unwrap(), 2);
+    assert!(snapshot.read(page.key).is_ok());
+    assert!(matches!(store.read(page.key), Err(Error::Unavailable(_))));
 }
 
 #[test]
@@ -139,15 +124,16 @@ fn different_pool_or_regenerated_alpha_cannot_rebind_existing_state() {
     .unwrap();
     let custom = Pool::load(dir.path(), None).unwrap();
     let path = dir.path().join("pool");
+    let open = |id| Store::open(&path, id, StorageLimits::default());
     let pool_id = |genesis, pool: &Pool| Profile::new(genesis, ChainTypes::Mainnet, pool).pool_id;
     let custom_id = pool_id([1; 32], &custom);
-    let store = Store::open(&path, custom_id, StorageLimits::default()).unwrap();
-    drop(store);
+    drop(open(custom_id).unwrap());
     std::fs::remove_file(dir.path().join("pool.json")).unwrap();
     let alpha = Pool::load(dir.path(), None).unwrap();
-    assert!(Store::open(&path, pool_id([1; 32], &alpha), StorageLimits::default()).is_err());
-    assert!(Store::open(&path, pool_id([2; 32], &custom), StorageLimits::default()).is_err());
-    assert!(Store::open(&path, custom_id, StorageLimits::default()).is_ok());
+    for id in [pool_id([1; 32], &alpha), pool_id([2; 32], &custom)] {
+        assert!(open(id).is_err());
+    }
+    assert!(open(custom_id).is_ok());
 }
 
 fn inventory_with_page() -> (Object, Object) {
@@ -183,7 +169,9 @@ fn missing_inventory_page_rolls_back_then_shared_heads_retire_and_reclaim() {
     };
     let mut store = Store::open(&path, [1; 32], limits.clone()).unwrap();
     let (inventory, coupon) = inventory_with_page();
-    store.stage(std::slice::from_ref(&inventory)).unwrap();
+    store
+        .stage_checked(std::slice::from_ref(&inventory))
+        .unwrap();
     let anchor = Anchor {
         height: 7,
         hash: [7; 32],
@@ -194,26 +182,66 @@ fn missing_inventory_page_rolls_back_then_shared_heads_retire_and_reclaim() {
         primary: BTreeSet::from([tip]),
         required: BTreeSet::from([inventory.key]),
     };
-    let expected = store.fence(&anchor).unwrap();
+    let expected = store
+        .set_empty_selection(None, &anchor, |_| Ok(()))
+        .unwrap();
     assert!(matches!(
-        store.promote_replacing(&expected, &evaluation([10; 32]), true, None),
+        store.promote(Some(&expected), &evaluation([10; 32]), true, &[], |_| Ok(())),
         Err(Error::Unavailable(missing)) if missing == coupon.key
     ));
     assert!(store.heads().unwrap().is_empty());
     assert_eq!(store.revision().unwrap().unwrap(), expected);
 
-    store.stage(std::slice::from_ref(&coupon)).unwrap();
+    store.stage_checked(std::slice::from_ref(&coupon)).unwrap();
     let expected = store
-        .promote_replacing(&expected, &evaluation([10; 32]), true, None)
+        .promote(
+            Some(&expected),
+            &evaluation([10; 32]),
+            true,
+            &[],
+            |_| Ok(()),
+        )
         .unwrap();
     store
-        .promote_replacing(&expected, &evaluation([20; 32]), false, None)
+        .promote(Some(&expected), &evaluation([20; 32]), false, &[], |_| {
+            Ok(())
+        })
         .unwrap();
+    let mut next = evaluation([10; 32]);
+    next.anchor = Anchor {
+        height: 8,
+        hash: [8; 32],
+    };
+    assert!(matches!(
+        store.promote(Some(&expected), &next, false, &[], |_| Ok(())),
+        Err(Error::View)
+    ));
+    let missing = Key::new(Kind::Transaction, [123; 32]);
+    next.required.insert(missing);
+    assert!(matches!(
+        store.promote(Some(&expected), &next, true, &[], |_| Ok(())),
+        Err(Error::Unavailable(key)) if key == missing
+    ));
+    assert_eq!(store.revision().unwrap().as_ref(), Some(&expected));
+    next.required.remove(&missing);
+    let advanced = store
+        .promote(Some(&expected), &next, true, &[], |_| Ok(()))
+        .unwrap();
+    assert_eq!(advanced.anchor, next.anchor);
+    assert_eq!(advanced.tip, expected.tip);
+    assert_eq!(advanced.generation, expected.generation + 1);
+    assert!(matches!(
+        store.promote(Some(&expected), &next, true, &[], |_| Ok(())),
+        Err(Error::View)
+    ));
     drop(store);
     let mut store = Store::open(&path, [1; 32], limits.clone()).unwrap();
     for tip in [[10; 32], [20; 32]] {
         assert_eq!(
-            store.retained_head_keys(tip).unwrap(),
+            store
+                .reader
+                .head_keys(&store.reader.env.read_txn().unwrap(), tip)
+                .unwrap(),
             BTreeSet::from([inventory.key])
         );
         assert_eq!(
@@ -221,123 +249,109 @@ fn missing_inventory_page_rolls_back_then_shared_heads_retire_and_reclaim() {
             BTreeSet::from([inventory.key, coupon.key])
         );
     }
-    store.retire([20; 32]).unwrap();
-    for _ in 0..4 {
-        store
-            .collect(&BTreeSet::new(), crate::unix_now_i64() + 1)
-            .unwrap();
-    }
+    assert_eq!(store.revision().unwrap(), Some(advanced.clone()));
+    assert!(matches!(
+        store.retire_batch(&[[20; 32], [10; 32]]),
+        Err(Error::Invalid("retire incumbent"))
+    ));
+    assert_eq!(store.heads().unwrap().len(), 2);
+    assert_eq!(store.retire_batch(&[[20; 32]]).unwrap(), 1);
+    let now = 1000;
+    store.collect(&BTreeSet::new(), now).unwrap();
+    store
+        .collect(&BTreeSet::new(), now + ACQUISITION_LIFETIME)
+        .unwrap();
     assert!(
         store.read(coupon.key).is_ok(),
         "the remaining head still retains the Inventory"
     );
-    // Clear selection before retiring the last head; snapshots still protect
-    // old readers, but new readers must see eventual physical reclamation.
-    store.clear_selection().unwrap();
-    store.retire([10; 32]).unwrap();
-    for _ in 0..4 {
-        store
-            .collect(&BTreeSet::new(), crate::unix_now_i64() + 1)
-            .unwrap();
-    }
+    // Validation rules out the last stored head. Retirement and the empty
+    // selection now commit together and start the ordinary reclamation grace.
+    assert!(matches!(
+        store.set_empty_selection(Some(&expected), &advanced.anchor, |_| Ok(())),
+        Err(Error::View)
+    ));
+    let empty = store
+        .set_empty_selection(Some(&advanced), &advanced.anchor, |_| Ok(()))
+        .unwrap();
+    assert_eq!(empty.tip, None);
+    store
+        .collect(&BTreeSet::new(), now + ACQUISITION_LIFETIME)
+        .unwrap();
+    assert!(store.read(coupon.key).is_ok());
+    store
+        .collect(&BTreeSet::new(), now + 2 * ACQUISITION_LIFETIME)
+        .unwrap();
     assert!(matches!(store.read(coupon.key), Err(Error::Unavailable(_))));
     drop(store);
     let store = Store::open(&path, [1; 32], limits).unwrap();
     assert!(store.heads().unwrap().is_empty());
+    assert_eq!(store.revision().unwrap(), Some(empty));
 }
 
 #[test]
-fn solution_owns_live_parent_and_rebuilds_retired_parent_membership() {
+fn solution_closure_and_headroom_are_atomic() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = Store::open(&dir.path().join("pool"), [1; 32], Default::default()).unwrap();
-    let (inventory, page) = inventory_with_page();
-    let extra = Key::new(Kind::Finder, [5; 32]);
-    let append = Object::content(&RewardAppend {
-        bitmap_root: [6; 32],
-        output_slots: List(vec![0]),
-        hidden_outputs: List(vec![]),
-        hidden_kernels: Blob(0u16.to_be_bytes().to_vec()),
-    })
-    .unwrap();
-    let transaction = Object::content(&TxOnly {
-        native: Blob(vec![1]),
-    })
-    .unwrap();
-    let runtime = store.runtime();
-    store.stage_checked(&[inventory.clone(), page, append.clone()]).unwrap();
-    runtime
-        .apply(0, RuntimeBatch {
-            objects: &[RuntimeObject {
-                key: route(extra),
-                bytes: b"stored fixture bytes",
-            }],
+    let mut store = Store::open(
+        dir.path(),
+        [1; 32],
+        StorageLimits {
+            bytes: 4096,
+            objects: 2,
             ..Default::default()
-        })
-        .unwrap();
-    let anchor = Anchor {
-        height: 1,
-        hash: [6; 32],
-    };
-    let tip = [7; 32];
-    let revision = store.fence(&anchor).unwrap();
-    let revision = store
-        .promote_replacing(
-            &revision,
-            &Evaluation {
-                tip,
-                anchor,
-                primary: [tip].into(),
-                required: [inventory.key, append.key].into(),
-                },
-            true,
-            None,
-        )
-        .unwrap();
-    let parent = store.selected_head(&revision).unwrap().unwrap();
-    assert!(parent.contains(append.key));
-    assert_eq!(store.read(append.key).unwrap(), append.bytes);
-    assert!(!parent.contains(transaction.key));
-    assert!(
-        matches!(store.read(transaction.key), Err(crate::Error::Unavailable(key)) if key == transaction.key)
-    );
-    store
-        .stage_checked(std::slice::from_ref(&transaction))
-        .unwrap();
-    let live = [8; 32];
-    let late = [9; 32];
-    let db = store.database();
-    let save = |owner| {
-        db.auxiliary_transaction(|tx, _| {
-            retain_solution(
-                &runtime,
-                tx,
-                owner,
-                Some(&parent),
-                &[route(transaction.key), route(extra)],
-            )
-        })
-        .unwrap();
-    };
-    save(live);
-    store.clear_selection().unwrap();
-    store.retire(tip).unwrap();
-    save(late);
-    let snapshot = runtime.snapshot().unwrap();
-    assert_eq!(
-        snapshot.retained_keys(live).unwrap(),
-        [inventory.key, transaction.key, extra, append.key].map(route)
-    );
-    assert_eq!(
-        snapshot.retained_keys(late).unwrap(),
-        [inventory.key, transaction.key, extra, append.key].map(route)
-    );
-    drop(snapshot);
-    db.auxiliary_transaction::<_, sharechain::Error>(|tx, _| {
-        runtime.release_in(tx, live)?;
-        runtime.release_in(tx, late)?;
-        assert!(!runtime.retained_in(tx, live)?);
-        assert!(!runtime.retained_in(tx, late)?);
-        Ok(())
+        },
+    )
+    .unwrap();
+    assert!(!store.above_collection_threshold().unwrap());
+    let (inventory, page) = inventory_with_page();
+    let large = Object::content(&TxOnly {
+        native: Blob(vec![1; 16 * 1024]),
     })
     .unwrap();
+    let id = [8; 32];
+    // Missing coupon page rolls back the staged inventory and journal.
+    assert!(
+        matches!(store.save_solution(id, b"winner", std::slice::from_ref(&inventory), &BTreeSet::from([inventory.key])), Err(Error::Unavailable(key)) if key == page.key)
+    );
+    assert!(store.solution(id).unwrap().is_none());
+    assert!(matches!(
+        store.read(inventory.key),
+        Err(Error::Unavailable(_))
+    ));
+    assert!(matches!(
+        store.stage_checked(std::slice::from_ref(&large)),
+        Err(Error::Capacity(_))
+    ));
+    // Saving the winner can exceed both ordinary object and byte caps.
+    assert!(store
+        .save_solution(
+            id,
+            b"winner",
+            &[inventory.clone(), page.clone(), large.clone()],
+            &BTreeSet::from([inventory.key])
+        )
+        .unwrap());
+    assert!(store.reader().used_bytes().unwrap() > 4096);
+    assert_eq!(store.snapshot().unwrap().object_count().unwrap(), 3);
+    assert!(store.above_collection_threshold().unwrap());
+    assert!(!store
+        .save_solution(id, b"winner", &[], &BTreeSet::new())
+        .unwrap());
+    assert_eq!(
+        store.solution(id).unwrap().as_deref(),
+        Some(b"winner".as_slice())
+    );
+    assert_eq!(store.collect(&BTreeSet::new(), 1000).unwrap(), 0);
+    assert_eq!(store.collect(&BTreeSet::new(), 1900).unwrap(), 0);
+    store.finish_solution(id).unwrap();
+    store.collect(&BTreeSet::new(), 1900).unwrap();
+    assert_eq!(store.collect(&BTreeSet::new(), 2800).unwrap(), 3);
+    assert!(
+        matches!(store.save_solution(id, b"late", &[], &BTreeSet::from([inventory.key])), Err(Error::Unavailable(key)) if key == inventory.key)
+    );
+    assert!(store
+        .save_solution(id, b"large", std::slice::from_ref(&large), &BTreeSet::new())
+        .unwrap());
+    assert_eq!(store.read(large.key).unwrap(), large.bytes);
+    assert!(store.reader().used_bytes().unwrap() > 4096);
 }
