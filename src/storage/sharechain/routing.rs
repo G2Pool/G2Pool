@@ -141,20 +141,6 @@ impl SharechainDb {
         self.runtime.put(tx, key, value)?;
         Ok(())
     }
-    #[cfg(test)]
-    pub(crate) fn auxiliary_write(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.auxiliary_transaction(|tx, db| {
-            db.put(tx, key, value)?;
-            Ok(())
-        })
-    }
-    #[cfg(test)]
-    pub(crate) fn auxiliary_delete(&self, key: &[u8]) -> Result<()> {
-        self.auxiliary_transaction(|tx, db| {
-            db.delete(tx, key)?;
-            Ok(())
-        })
-    }
     pub(crate) fn solution_transaction<T, E>(
         &self,
         operation: impl FnOnce(

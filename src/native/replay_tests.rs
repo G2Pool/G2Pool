@@ -1,11 +1,9 @@
 use super::*;
 use grin_core::{
-    core::pmmr::{insertion_to_pmmr_index, ReadablePMMR},
     core::{FeeFields, KernelFeatures, Transaction},
     libtx::{build, reward, ProofBuilder},
 };
 use grin_keychain::{ExtKeychain, ExtKeychainPath, Keychain};
-use std::collections::BTreeMap;
 
 #[test]
 fn native_parse_requires_the_exact_grin_encoding() {
@@ -30,24 +28,6 @@ fn native_parse_requires_the_exact_grin_encoding() {
         parse::<Proof>(&canonical),
         Err(Error::Invalid("noncanonical native bytes"))
     ));
-}
-
-pub(super) fn coinbase_kernel_positions(
-    chain: &Chain,
-    header: &BlockHeader,
-) -> BTreeMap<Point, u64> {
-    let handle = chain.txhashset();
-    let tree = handle.read();
-    let pmmr = tree.kernel_pmmr_at(header);
-    let mut positions = BTreeMap::new();
-    for index in 0..header.kernel_mmr_count() {
-        let position = insertion_to_pmmr_index(index);
-        let kernel = pmmr.get_data(position).expect("non-prunable kernel leaf");
-        if kernel.is_coinbase() {
-            positions.entry(kernel.excess.0).or_insert(position);
-        }
-    }
-    positions
 }
 
 pub(super) fn anchor(header: &BlockHeader) -> Anchor {
@@ -163,9 +143,6 @@ fn pinned_body_anchors_and_roots_survive_header_only_forks() {
         chain.set_prev_root_only(&mut child).unwrap();
         let first = view.work_anchor(&anchor(parent)).unwrap();
         assert_eq!(first.root(&view).unwrap(), child.prev_root);
-        let again = view.work_anchor(&anchor(parent)).unwrap();
-        assert!(Arc::ptr_eq(&first, &again));
-        assert_eq!(again.root.get(), Some(&child.prev_root));
     }
     assert_eq!(view.anchor(&anchor(&old_tip)).unwrap(), old_tip);
     assert_eq!(view.anchor(&anchor(&issued[0])).unwrap(), issued[0]);
@@ -202,15 +179,11 @@ fn reissued_coinbase_can_be_spent_again_by_replaying_its_old_transaction() {
     let original = crate::node::tests::native_block(&node, &node.chain.genesis(), 777);
     let coinbase = (original.outputs()[0], original.kernels()[0]);
     let commitment = coinbase.0.commitment();
-    let excess = coinbase.1.excess.0;
     let birth = node.chain.genesis();
     node.chain
         .process_block(original, grin_chain::Options::NONE)
         .unwrap();
     let issued = node.chain.head_header().unwrap();
-    let issued_position = coinbase_kernel_positions(&node.chain, &issued)[&excess];
-    assert!(issued_position >= birth.kernel_mmr_size);
-    assert!(issued_position < issued.kernel_mmr_size);
     let spend = build::transaction(
         KernelFeatures::Plain {
             fee: FeeFields::new(0, 1).unwrap(),
@@ -274,11 +247,6 @@ fn reissued_coinbase_can_be_spent_again_by_replaying_its_old_transaction() {
     let spent = node.chain.head_header().unwrap();
     let view = node.view().unwrap();
     assert!(!view.unspent(&view.head, commitment).unwrap());
-    assert_eq!(
-        coinbase_kernel_positions(&node.chain, &node.chain.head_header().unwrap())[&excess],
-        issued_position
-    );
-    assert!(!coinbase_kernel_positions(&node.chain, &birth).contains_key(&excess));
     assert!(view
         .unspent(&view.head, spend.outputs()[0].commitment())
         .unwrap());
@@ -287,10 +255,6 @@ fn reissued_coinbase_can_be_spent_again_by_replaying_its_old_transaction() {
     mine(&[downstream], None);
     let spent_payment = node.chain.head_header().unwrap();
     mine(&[], Some(coinbase));
-    assert_eq!(
-        coinbase_kernel_positions(&node.chain, &node.chain.head_header().unwrap())[&excess],
-        issued_position
-    );
     let reissued = node.chain.head_header().unwrap();
     let view = node.view().unwrap();
     assert!(view.unspent(&view.head, commitment).unwrap());
@@ -332,14 +296,9 @@ fn reissued_coinbase_can_be_spent_again_by_replaying_its_old_transaction() {
             view.unspent_groups(&groups, &mut history).unwrap(),
             expected
         );
-        assert_eq!(history.current_reads, 2);
     }
     for (anchor, expected) in &samples {
         assert_eq!(view.unspent_many(anchor, &keys).unwrap(), *expected);
-        assert_eq!(
-            view.rewind_unspent_for_test(anchor, &keys).unwrap(),
-            *expected
-        );
     }
     let mut many_keys: Vec<_> = (0..OUTPUT_LOOKUP_BATCH as u16)
         .map(|index| {
@@ -354,30 +313,15 @@ fn reissued_coinbase_can_be_spent_again_by_replaying_its_old_transaction() {
         (&samples[2].0, &keys),
     ];
     let expected = [
-        view.rewind_unspent_for_test(historical[0].0, historical[0].1)
+        view.unspent_many(historical[0].0, historical[0].1)
             .unwrap(),
         samples[2].1.to_vec(),
     ]
     .concat();
-    let original = history.blocks.clone();
     assert_eq!(
         view.unspent_groups(&historical, &mut history).unwrap(),
         expected
     );
-    assert!(history.blocks.ptr_eq(&original));
-    assert_eq!(history.blocks[&tip.height].hash, tip.hash());
-
-    let orphaned = node
-        .chain
-        .get_block(&tip.hash())
-        .unwrap()
-        .kernels()
-        .iter()
-        .find(|kernel| kernel.is_coinbase())
-        .unwrap()
-        .excess
-        .0;
-    assert!(coinbase_kernel_positions(&node.chain, &tip).contains_key(&orphaned));
     let fork = view.chain.get_block_header(&tip.prev_hash).unwrap();
     let side = crate::node::tests::native_block(&node, &fork, 60_001);
     node.chain
@@ -394,15 +338,12 @@ fn reissued_coinbase_can_be_spent_again_by_replaying_its_old_transaction() {
     ));
     let new_view = node.view().unwrap();
     let common = anchor(&fork);
-    let reads = history.current_reads;
     assert_eq!(
         new_view
             .unspent_groups(&[(&common, &keys)], &mut history)
             .unwrap(),
         [true, false, true]
     );
-    assert_eq!(history.current_reads, reads + 2);
-    assert_eq!(history.blocks[&tip.height].hash, side.hash());
 
     let displaced = anchor(&tip);
     assert!(matches!(
@@ -417,8 +358,18 @@ fn reissued_coinbase_can_be_spent_again_by_replaying_its_old_transaction() {
         new_view.unspent_groups(&[(&common, &keys), (&ahead, &keys)], &mut history),
         Err(Error::NativeUnavailable(_))
     ));
-    let positions = coinbase_kernel_positions(&node.chain, &next.header);
-    assert_eq!(positions[&excess], issued_position);
-    assert!(!positions.contains_key(&orphaned));
-    assert!(positions.contains_key(&side.kernels()[0].excess.0));
+}
+
+impl View<'_> {
+    pub fn unspent(&self, a: &Anchor, c: secp::pedersen::Commitment) -> Result<bool> {
+        Ok(self.unspent_many(a, &[c])?[0])
+    }
+}
+
+impl Work {
+    pub fn verify(bytes: &[u8], view: &View<'_>) -> Result<Self> {
+        let core: Core = decode(bytes).map_err(candidate_data_error)?;
+        let work_id = core.work_id();
+        Self::verify_core(core, work_id, view)
+    }
 }

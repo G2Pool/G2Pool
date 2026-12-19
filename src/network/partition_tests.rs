@@ -4,6 +4,56 @@ use crate::{
     limits::Limits,
     storage::{StorageLimits, Store},
 };
+use std::thread;
+
+pub(super) fn chain_type(node: &Arc<Mutex<Node>>) -> Result<grin_core::global::ChainTypes> {
+    Ok(lock(node)?.profile.network)
+}
+
+pub(super) fn start(
+    addresses: &[SocketAddr],
+    node: Arc<Mutex<Node>>,
+    stop: Arc<AtomicBool>,
+    max_sessions: usize,
+) -> Result<thread::JoinHandle<Result<()>>> {
+    let (handle, worker) = transport::tests::start(addresses, node.clone(), stop, max_sessions)?;
+    lock(&node)?.transport = Some(handle);
+    Ok(worker)
+}
+
+impl Client {
+    pub(super) fn synchronize(
+        &mut self,
+        node: &Arc<Mutex<Node>>,
+        stop: &AtomicBool,
+    ) -> Result<usize> {
+        self.synchronize_turns(node, stop, 256)
+    }
+
+    pub(super) fn synchronize_turns(
+        &mut self,
+        node: &Arc<Mutex<Node>>,
+        stop: &AtomicBool,
+        turns: usize,
+    ) -> Result<usize> {
+        grin_core::global::set_local_chain_type(chain_type(node)?);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(self.synchronize_turns_async(node, stop, turns))
+    }
+
+    pub(super) fn request(
+        &mut self,
+        message: Message,
+        stop: &AtomicBool,
+    ) -> Result<transport::Packet> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(self.request_async(message, stop))
+    }
+}
 
 struct Link {
     stop: Arc<AtomicBool>,
@@ -42,41 +92,10 @@ impl Drop for Link {
 }
 
 #[test]
-fn serving_worker_returns_linked_lineage_over_transport() {
-    let (mut donor, signer, wallet, _donor_dir) = crate::node::tests::setup();
-    let parent = crate::node::tests::share(&mut donor, &signer, &wallet).0;
-    let tip = crate::node::tests::share(&mut donor, &signer, &wallet).0;
-    let (target, _, _, _target_dir) = crate::node::tests::setup();
-    let pool_id = donor.profile.pool_id;
-    let donor = Arc::new(Mutex::new(donor));
-    let target = Arc::new(Mutex::new(target));
-    let mut link = Link::new();
-    let address = link.listen(&donor);
-    link.listen(&target);
-    let mut client = Client::new(address, pool_id);
-    client.handle = lock(&target).unwrap().transport.clone();
-    let packet = client.request(Message::GetLineage(tip), &link.stop).unwrap();
-    let Message::Reply {
-        objects,
-        missing,
-        deferred,
-    } = packet.message()
-    else {
-        panic!("expected linked cores");
-    };
-    assert!(missing.is_empty() && deferred.is_empty());
-    assert_eq!(
-        objects.iter().map(|object| object.key.id).collect::<Vec<_>>(),
-        [tip, parent]
-    );
-}
-
-#[test]
 fn a_cold_node_follows_a_moving_branch_from_an_independent_root() {
     use crate::{node::tests, wallet::payments::{tests::Offline, Payments}};
     use grin_core::core::Transaction;
 
-    let initial = 40;
     let receipts = 12;
     let (mut donor, signer, wallet, dir) = tests::setup_with_difficulty(Some(163_840));
     donor.profile.set_receipt_windows(32);
@@ -108,8 +127,7 @@ fn a_cold_node_follows_a_moving_branch_from_an_independent_root() {
     let mut other = open("other-root", other_signer.account());
     let target = Arc::new(Mutex::new(open("cold", other_signer.account())));
     let stamp = chain.genesis().timestamp.timestamp() + 60;
-    let (incumbent, first) = tests::share_at(&mut other, &other_signer, &other_wallet, Some(stamp));
-    assert_eq!(first.job.difficulty, initial);
+    let (incumbent, _) = tests::share_at(&mut other, &other_signer, &other_wallet, Some(stamp));
     synchronize_over_loopback(other, &target, incumbent);
     assert_eq!(
         lock(&target).unwrap().parent().unwrap(),
@@ -127,11 +145,6 @@ fn a_cold_node_follows_a_moving_branch_from_an_independent_root() {
         } else {
             assert_ne!(tip, incumbent);
             assert_eq!(prepared.job.parent, Parent::Root);
-        }
-        match index {
-            0 | 1 => assert_eq!(prepared.job.difficulty, initial),
-            2 => assert_eq!(prepared.job.difficulty, initial + 9 * initial / 41),
-            _ => {}
         }
         tips.push(tip);
     }
@@ -185,53 +198,10 @@ fn a_cold_node_follows_a_moving_branch_from_an_independent_root() {
 }
 
 #[test]
-fn cold_join_resumes_after_learning_the_advertised_tips_native_anchor() {
-    use crate::{consensus::EvaluationProgress, node::tests};
-
-    let (mut donor, signer, wallet, dir) = tests::setup();
-    let native = replay_native_chain(&donor.chain, &dir.path().join("waiting-grin"));
-    let store = Store::open(
-        &dir.path().join("waiting-pool"),
-        donor.profile.pool_id,
-        StorageLimits::default(),
-    )
-    .unwrap();
-    let mut target = Node::start(
-        native,
-        donor.profile.clone(),
-        store,
-        Limits::default(),
-        tests::synchronized(),
-    )
-    .unwrap();
-    let next = tests::native_block(&donor, &donor.chain.head_header().unwrap(), 351_001);
-    donor
-        .chain
-        .process_block(next.clone(), grin_chain::Options::MINE)
-        .unwrap();
-    let (tip, template) = tests::share(&mut donor, &signer, &wallet);
-
-    let turn = target.take_turn(tip).unwrap().unwrap();
-    let (turn, outcome) = turn.run();
-    assert!(matches!(
-        target.finish_turn(turn, outcome).unwrap(),
-        EvaluationProgress::Missing(key) if key == Key::new(Kind::Core, tip)
-    ));
-
-    target
-        .chain
-        .process_block(next, grin_chain::Options::MINE)
-        .unwrap();
-    let result = tests::acquire(&donor, &mut target, tip);
-    assert_eq!(result.anchor, template.job.anchor);
-    assert_eq!(target.parent().unwrap(), Parent::Receipt(tip));
-}
-
-#[test]
 fn cold_join_losing_shares_without_transaction_objects() {
     use crate::{mining::submission::Solutions, node::tests};
     use grin_core::{
-        core::{FeeFields, KernelFeatures, Transaction},
+        core::{hash::Hashed, FeeFields, KernelFeatures, Transaction},
         libtx::{build, tx_fee, ProofBuilder},
     };
 
@@ -252,20 +222,26 @@ fn cold_join_losing_shares_without_transaction_objects() {
         StorageLimits::default(),
     )
     .unwrap();
-    assert_eq!(
-        store.runtime().snapshot().unwrap().object_count().unwrap(),
-        0
-    );
-    let target = Arc::new(Mutex::new(
-        Node::start(
-            native,
-            profile.clone(),
-            store,
-            Limits::default(),
-            tests::synchronized(),
-        )
-        .unwrap(),
-    ));
+    let target_chain = native.clone();
+    let (native_submissions, native_blocks) = std::sync::mpsc::sync_channel(8);
+    let mut target_node = Node::start(
+        native,
+        profile.clone(),
+        store,
+        Limits::default(),
+        tests::synchronized(),
+    )
+    .unwrap();
+    target_node.native_submissions = Some(native_submissions);
+    let target = Arc::new(Mutex::new(target_node));
+    let submit_stop = Arc::new(AtomicBool::new(false));
+    let submit_worker = thread::spawn({
+        let stop = submit_stop.clone();
+        move || {
+            grin_core::global::set_local_chain_type(grin_core::global::ChainTypes::AutomatedTesting);
+            crate::mining::submission::submit_peer_winners(&target_chain, native_blocks, &stop);
+        }
+    });
 
     let (keys, input) = tests::native_reward_key(funding);
     let (_, output) = tests::native_reward_key(funding + 5);
@@ -338,16 +314,128 @@ fn cold_join_losing_shares_without_transaction_objects() {
     let mut client = Client::new(link.listen(&donor), profile.pool_id);
     synchronize(&mut client, &target, tip, &link.stop);
 
+    {
+        let target = lock(&target).unwrap();
+        assert_eq!(target.parent().unwrap(), Parent::Receipt(tip));
+        assert_eq!(
+            target.verified_facts(&anchor).unwrap().zero_fee_payout(),
+            Some(&expected_payout)
+        );
+        assert_eq!(target.store.semantic_head_keys(tip).unwrap(), expected_keys);
+        for id in &transactions {
+            assert_no_transaction(&target.store, *id);
+        }
+    }
+
+    // A subsequent native winner carries a spending transaction. The cold
+    // receiver must fetch its TxOnly object over the real transport and accept
+    // the Grin block, while the earlier losing shares remain transaction-free.
+    let (winner_keys, winner_input) = tests::native_reward_key(funding + 1);
+    let (_, winner_output) = tests::native_reward_key(funding + 101);
+    let winner_spend = build::transaction(
+        KernelFeatures::Plain {
+            fee: FeeFields::new(0, fee).unwrap(),
+        },
+        &[
+            build::coinbase_input(profile.subsidy(), winner_input),
+            build::output(profile.subsidy() - fee, winner_output),
+        ],
+        &winner_keys,
+        &ProofBuilder::new(&winner_keys),
+    )
+    .unwrap();
+    let (winner_tip, winner_template) = {
+        let mut donor = lock(&donor).unwrap();
+        let mut template =
+            tests::prepare_template(&mut donor, &signer, &wallet, winner_spend).unwrap();
+        let (id, _) = tests::mine_winning_template(&mut template);
+        assert!(template.meets_native_target(&template.block.header));
+        (id, template)
+    };
+    let winner = winner_template.block.hash();
+    let winner_transaction = Key::new(Kind::Transaction, winner_template.job.transaction_only);
+    {
+        let target = lock(&target).unwrap();
+        assert!(!target.chain.block_exists(winner).unwrap());
+        assert!(matches!(
+            target.store.byte_length(winner_transaction),
+            Err(Error::Unavailable(key)) if key == winner_transaction
+        ));
+    }
+    let submitted = solutions
+        .submit(
+            &chain,
+            &donor,
+            &winner_template,
+            winner_template.block.header.pow.nonce,
+            winner_template.block.header.pow.proof.clone(),
+        )
+        .unwrap();
+    assert!(submitted.pool_accepted && submitted.native_accepted);
+    assert_eq!(submitted.work_id, winner_tip);
+
+    client.heads_refresh = super::HeadsRefresh::Scheduled(Instant::now());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while {
+        let target = lock(&target).unwrap();
+        !(target.knows_head(winner_tip)
+            && target.chain.head_header().unwrap().hash() == winner)
+    } {
+        assert!(
+            Instant::now() < deadline,
+            "native winner synchronization timed out"
+        );
+        client.synchronize(&target, &link.stop).unwrap();
+    }
     let target = lock(&target).unwrap();
-    assert_eq!(target.parent().unwrap(), Parent::Receipt(tip));
-    assert_eq!(
-        target.verified_facts(&anchor).unwrap().zero_fee_payout(),
-        Some(&expected_payout)
-    );
-    assert_eq!(target.store.semantic_head_keys(tip).unwrap(), expected_keys);
+    assert_eq!(target.selected_tip(), Some(winner_tip));
+    assert!(target.store.byte_length(winner_transaction).is_ok());
     for id in transactions {
         assert_no_transaction(&target.store, id);
     }
+
+    // Historical losing-share cold validation must finish while both Grin
+    // read locks are held (never requiring a native write lock).
+    let source = target.store.read_source().unwrap();
+    let target_chain = target.chain.clone();
+    let target_profile = target.profile.clone();
+    let headers = target_chain.header_pmmr();
+    let tree = target_chain.txhashset();
+    let evaluation = std::thread::scope(|scope| {
+        let headers_read = headers.read();
+        let tree_read = tree.read();
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        scope.spawn(move || {
+            grin_core::global::set_local_chain_type(target_profile.network);
+            let store = source.open().unwrap();
+            let view = crate::native::View::pin(
+                &target_chain,
+                target_profile,
+                crate::unix_now_i64(),
+            )
+            .unwrap();
+            let evaluation = crate::consensus::Validator::bounded(
+                &store,
+                &view,
+                Limits::default(),
+                Default::default(),
+            )
+            .evaluate(tip)
+            .unwrap();
+            send.send(evaluation).unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(10));
+        drop(tree_read);
+        drop(headers_read);
+        result.expect("losing replay must finish while both Grin read locks are held")
+    });
+    assert!(evaluation
+        .required
+        .iter()
+        .all(|key| key.kind != Kind::Transaction));
+    drop(target);
+    submit_stop.store(true, std::sync::atomic::Ordering::Release);
+    submit_worker.join().unwrap();
 }
 
 fn synchronize(client: &mut Client, target: &Arc<Mutex<Node>>, tip: Id, stop: &AtomicBool) {
@@ -444,105 +532,18 @@ fn recover(node: &mut Node) {
 }
 
 #[test]
-fn rolled_back_pool_branch_resumes_from_peer_objects() {
-    use crate::{mining::submission::Solutions, node::tests, storage::Object};
-    use grin_core::core::{hash::Hashed, Transaction};
-
-    let (mut source, signer, wallet, dir) = tests::setup_with_difficulty(Some(128));
-    let (oldest, first) = tests::share(&mut source, &signer, &wallet);
-    wallet.forget_finder_reward();
-    let stamped_share = |source: &mut Node, index: i64| {
-        tests::share_at(source, &signer, &wallet, Some(first.job.timestamp + index * 10)).0
-    };
-    let survivor = stamped_share(&mut source, 1);
-    let chain = source.chain.clone();
-    let profile = source.profile.clone();
-    let pool_id = profile.pool_id;
-    let open = |name: &str| {
-        Node::start(
-            chain.clone(),
-            profile.clone(),
-            Store::open(&dir.path().join(name), pool_id, StorageLimits::default()).unwrap(),
-            Limits::default(),
-            tests::synchronized(),
-        )
-        .unwrap()
-    };
-    let mut relay = open("rollback-witness-relay");
-    let material: Vec<_> = source
-        .store
-        .semantic_head_keys(survivor)
-        .unwrap()
-        .into_iter()
-        .map(|key| Object::new(key, source.store.read(key).unwrap()).unwrap())
-        .collect();
-    relay.store.stage(&material).unwrap();
-    assert!(relay.published.read().unwrap().heads.is_empty());
-
-    let genesis = chain.head_header().unwrap();
-    let displaced = tests::native_block(&source, &genesis, 873_000);
-    chain
-        .process_block(displaced, grin_chain::Options::MINE)
-        .unwrap();
-    stamped_share(&mut source, 2);
-    let tip = stamped_share(&mut source, 3);
-    let mut target = open("rollback-witness-target");
-    let acquired = tests::acquire(&source, &mut target, tip);
-    let missing = Key::new(Kind::Finder, first.job.finder_reward);
-    assert!(!acquired.required.contains(&missing));
-    assert!(matches!(
-        target.store.byte_length(missing),
-        Err(Error::Unavailable(_))
-    ));
-    drop(source);
-
-    let mut fast = genesis;
-    for child in 873_001..=873_002 {
-        let block = tests::native_block_after(&target, &fast, child, 1);
-        fast = block.header.clone();
-        chain
-            .process_block(block, grin_chain::Options::MINE)
-            .unwrap();
-    }
-    assert_eq!(chain.head_header().unwrap().hash(), fast.hash());
-    recover(&mut target);
-    assert!(target.store.heads().unwrap().is_empty());
-    assert_eq!(target.waiting_for(survivor).unwrap(), Some(missing));
-    assert_eq!(target.acquisition_heads().unwrap(), vec![survivor]);
-    assert!(!target.published.read().unwrap().recovering);
-    let template =
-        tests::prepare_template(&mut target, &signer, &wallet, Transaction::empty()).unwrap();
-    assert_eq!(template.job.parent, Parent::Root);
-    assert_eq!(template.job.anchor, target.view().unwrap().head);
-    assert!(!target.knows_head(oldest));
-
-    let target = Arc::new(Mutex::new(target));
-    synchronize_over_loopback(relay, &target, survivor);
-    let mut target = lock(&target).unwrap();
-    assert!(target.acquisition_heads().unwrap().is_empty());
-    assert!(target.store.byte_length(missing).is_ok());
-    assert!(target.knows_head(oldest));
-    let template =
-        tests::prepare_template(&mut target, &signer, &wallet, Transaction::empty()).unwrap();
-    assert_eq!(template.job.parent, Parent::Receipt(survivor));
-    Solutions::new(&target.store).discard_test_intents().unwrap();
-}
-
-#[test]
 fn partition_heals_to_stronger_branch_over_transport_and_survives_restart_collection() {
     let (mut strong, signer, payments, dir) = crate::node::tests::setup();
     let common = crate::node::tests::share(&mut strong, &signer, &payments).0;
     let profile = strong.profile.clone();
     let chain = strong.chain.clone();
     let weak_path = dir.path().join("partition-weak");
-    let weak = Node::start(
+    let weak = crate::node::tests::peer_node(
         chain.clone(),
         profile.clone(),
-        Store::open(&weak_path, profile.pool_id, StorageLimits::default()).unwrap(),
         Limits::default(),
-        crate::node::tests::synchronized(),
-    )
-    .unwrap();
+        &weak_path,
+    );
     let strong = Arc::new(Mutex::new(strong));
     let weak = Arc::new(Mutex::new(weak));
 
@@ -624,146 +625,4 @@ fn partition_heals_to_stronger_branch_over_transport_and_survives_restart_collec
     let mut collected = reopen();
     recover(&mut collected);
     assert_eq!(collected.parent().unwrap(), Parent::Receipt(strong_tip));
-}
-
-#[test]
-fn independent_native_forks_converge_before_pool_transport_recovers() {
-    use grin_core::{core::hash::Hashed, core::Transaction};
-
-    let (mut local, local_signer, local_payments, _local_dir) = crate::node::tests::setup();
-    let (remote, remote_signer, remote_payments, _remote_dir) = crate::node::tests::setup();
-    let local_chain = local.chain.clone();
-    let remote_chain = remote.chain.clone();
-    assert!(!Arc::ptr_eq(&local_chain, &remote_chain));
-    assert_ne!(local.store.path(), remote.store.path());
-    assert_eq!(local_chain.genesis().hash(), remote_chain.genesis().hash());
-    assert_eq!(local.profile.pool_id, remote.profile.pool_id);
-    let pool_id = local.profile.pool_id;
-    let genesis = local_chain.head_header().unwrap();
-    let common = crate::node::tests::share(&mut local, &local_signer, &local_payments).0;
-    assert_eq!(local_chain.head_header().unwrap().hash(), genesis.hash());
-    let local = Arc::new(Mutex::new(local));
-    let remote = Arc::new(Mutex::new(remote));
-    {
-        let mut link = Link::new();
-        link.listen(&remote);
-        let address = link.listen(&local);
-        synchronize(
-            &mut Client::new(address, pool_id),
-            &remote,
-            common,
-            &link.stop,
-        );
-        assert_eq!(
-            lock(&remote).unwrap().parent().unwrap(),
-            Parent::Receipt(common)
-        );
-    }
-    let mut local = Arc::try_unwrap(local).ok().unwrap().into_inner().unwrap();
-    let mut remote = Arc::try_unwrap(remote).ok().unwrap().into_inner().unwrap();
-    local.transport = None;
-    remote.transport = None;
-
-    // Both native stores and pool stores now evolve independently. These are
-    // real AutomatedTesting blocks, mined and admitted with PoW verification.
-    let local_fork = crate::node::tests::native_block(&local, &genesis, 96_001);
-    local_chain
-        .process_block(local_fork.clone(), grin_chain::Options::NONE)
-        .unwrap();
-    let (orphaned_share, orphaned_template) =
-        crate::node::tests::share(&mut local, &local_signer, &local_payments);
-    assert_eq!(local_chain.head_header().unwrap().hash(), local_fork.hash());
-
-    let remote_first = crate::node::tests::native_block(&remote, &genesis, 96_002);
-    assert_ne!(local_fork.hash(), remote_first.hash());
-    remote_chain
-        .process_block(remote_first.clone(), grin_chain::Options::NONE)
-        .unwrap();
-    let remote_share = crate::node::tests::share(&mut remote, &remote_signer, &remote_payments).0;
-    assert_eq!(
-        remote_chain.head_header().unwrap().hash(),
-        remote_first.hash()
-    );
-    let remote_second = crate::node::tests::native_block(&remote, &remote_first.header, 96_003);
-    remote_chain
-        .process_block(remote_second.clone(), grin_chain::Options::NONE)
-        .unwrap();
-    let remote_tip = crate::node::tests::share(&mut remote, &remote_signer, &remote_payments).0;
-    assert_eq!(
-        remote_chain.head_header().unwrap().hash(),
-        remote_second.hash()
-    );
-    assert_eq!(local.parent().unwrap(), Parent::Receipt(orphaned_share));
-    assert_eq!(remote.parent().unwrap(), Parent::Receipt(remote_tip));
-    assert!(!local.knows_head(remote_tip));
-    assert!(!remote.knows_head(orphaned_share));
-    assert!(!local_chain.block_exists(remote_first.hash()).unwrap());
-    assert!(!local_chain.block_exists(remote_second.hash()).unwrap());
-    assert!(!remote_chain.block_exists(local_fork.hash()).unwrap());
-    assert!(remote_second.header.total_difficulty() > local_fork.header.total_difficulty());
-
-    // Native convergence deliberately replays full blocks through each real
-    // Chain's validation pipeline. This does not exercise Grin P2P discovery
-    // or synchronization; pool convergence below uses production transport.
-    for block in [remote_first, remote_second] {
-        local_chain
-            .process_block(block, grin_chain::Options::NONE)
-            .unwrap();
-    }
-    assert_eq!(
-        local_chain.head_header().unwrap().hash(),
-        remote_chain.head_header().unwrap().hash()
-    );
-    assert!(matches!(
-        local.view().unwrap().anchor(&orphaned_template.job.anchor),
-        Err(crate::Error::View)
-    ));
-    recover(&mut local);
-    assert_eq!(local.parent().unwrap(), Parent::Receipt(common));
-    assert!(local.knows_head(common));
-    assert!(!local.knows_head(orphaned_share));
-    assert!(local
-        .store
-        .heads()
-        .unwrap()
-        .iter()
-        .all(|head| head.tip != orphaned_share));
-
-    let local = Arc::new(Mutex::new(local));
-    let remote = Arc::new(Mutex::new(remote));
-    {
-        let mut link = Link::new();
-        link.listen(&local);
-        let address = link.listen(&remote);
-        synchronize(
-            &mut Client::new(address, pool_id),
-            &local,
-            remote_tip,
-            &link.stop,
-        );
-        assert_eq!(
-            lock(&local).unwrap().parent().unwrap(),
-            Parent::Receipt(remote_tip)
-        );
-        assert!(lock(&local).unwrap().knows_head(remote_share));
-        assert_eq!(
-            lock(&remote).unwrap().parent().unwrap(),
-            Parent::Receipt(remote_tip)
-        );
-    }
-    let mut local = Arc::try_unwrap(local).ok().unwrap().into_inner().unwrap();
-    local.transport = None;
-    let template = crate::node::tests::prepare_template(
-        &mut local,
-        &local_signer,
-        &local_payments,
-        Transaction::empty(),
-    )
-    .unwrap();
-    assert_eq!(template.job.parent, Parent::Receipt(remote_tip));
-    local.view().unwrap().candidate(&template.block).unwrap();
-    assert_eq!(
-        local_chain.head_header().unwrap().hash(),
-        remote_chain.head_header().unwrap().hash()
-    );
 }

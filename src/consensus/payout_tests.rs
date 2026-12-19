@@ -4,10 +4,10 @@ use super::*;
 fn payout_clips_boundary_work_before_splitting_uncle_credit() {
     use crate::{
         consensus::tests::seed_payout_work,
-        node::tests::{native_block, setup},
+        node::tests::{native_block, test_node},
     };
 
-    let (node, _signer, _payments, _dir) = setup();
+    let (node, _dir) = test_node(None);
     let block = native_block(&node, &node.chain.head_header().unwrap(), 1);
     node.chain
         .process_block(block, grin_chain::Options::MINE)
@@ -205,17 +205,20 @@ fn owner_apportionment_conserves_units_and_rotates_rounding() {
             .collect()
     }
 
-    assert_eq!(allocate(832, 1, &[250 * 5, 250 * 5]), [416, 416]);
+    const UNITS: u16 = crate::codec::PUBLIC_UNIT_BUDGET;
+    let mut even = allocate(UNITS, 1, &[250 * 5, 250 * 5]);
+    even.sort_unstable();
+    assert_eq!(even, [UNITS / 2, UNITS / 2 + 1]);
     assert_eq!(allocate(9, 1, &[5; 4]), [2, 2, 2, 3]);
     assert_eq!(allocate(9, 2, &[5; 4]), [2, 2, 3, 2]);
-    let allocations = allocate(832, 1, &[5; 2048]);
-    assert_eq!(allocations.iter().sum::<u16>(), 832);
+    let allocations = allocate(UNITS, 1, &[5; UNITS as usize + 1]);
+    assert_eq!(allocations.iter().sum::<u16>(), UNITS);
     assert_eq!(
         allocations
             .iter()
             .map(|units| units.count_ones())
             .sum::<u32>(),
-        832
+        u32::from(UNITS)
     );
 
     // Adjacent accounts cover the same cumulative interval as one owner.

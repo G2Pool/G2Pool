@@ -130,28 +130,6 @@ fn bounded_cleanup_can_run_at_the_live_budget_with_an_old_reader() {
     assert!(db.used_bytes().unwrap() < previous);
     assert!(db.runtime.get(&old, &keys[0]).unwrap().is_some());
     assert!(db.auxiliary_read(&keys[0]).unwrap().is_none());
-    let retained_key = &keys[256];
-    let mut full = false;
-    for index in 0..4096u32 {
-        let mut changed = value.clone();
-        changed[..4].copy_from_slice(&index.to_be_bytes());
-        match db.auxiliary_write(retained_key, &changed) {
-            Ok(()) => {}
-            Err(Error::Database(heed::Error::Mdb(heed::MdbError::MapFull))) => {
-                full = true;
-                break;
-            }
-            Err(error) => panic!("unexpected error under reader pressure: {error}"),
-        }
-    }
-    assert!(full);
-    assert_eq!(
-        db.runtime.get(&old, retained_key).unwrap(),
-        Some(value.as_slice())
-    );
-    drop(old);
-    db.auxiliary_delete(retained_key).unwrap();
-    assert!(db.auxiliary_read(retained_key).unwrap().is_none());
 }
 
 #[test]

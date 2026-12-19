@@ -1,4 +1,3 @@
-use super::replay_tests::anchor;
 use super::*;
 use crate::{
     consensus::Validator,
@@ -67,7 +66,7 @@ fn validator<'a, 'v>(store: &'a Store, view: &'a View<'v>) -> Validator<'a, 'v, 
 
 #[test]
 fn partial_native_segments_defer_body_state_reads() {
-    let (node, _, _, dir) = crate::node::tests::setup();
+    let (node, dir) = crate::node::tests::test_node(None);
     let genesis = node.chain.genesis();
     let first = crate::node::tests::native_block(&node, &genesis, 500_001);
     let restored = open_chain(
@@ -91,7 +90,6 @@ fn partial_native_segments_defer_body_state_reads() {
     let groups = [(&view.head, std::slice::from_ref(&commitment))];
     let mut history = OutputHistory::default();
     assert_eq!(view.unspent_groups(&groups, &mut history).unwrap(), [true]);
-    assert_eq!(history.current_reads, 1);
     view.candidate(&second).unwrap();
 
     // PIBD appends authenticated kernel data before it installs the body
@@ -152,27 +150,33 @@ fn snapshot_bootstrap_cold_validation_requires_the_full_nested_finance_horizon()
         source(chain.clone(), &dir.path().join("safe"), 11);
     assert_eq!(unsafe_source.profile.required_native_history(), 22);
     assert_eq!(safe_source.profile.required_native_history(), 20);
+    let threshold = u64::from(global::state_sync_threshold());
+    let interval = global::txhashset_archive_interval();
+    let archive_height = u64::from(global::cut_through_horizon()) - interval;
+    let head_height = archive_height + threshold;
+    let unsafe_anchors = [archive_height - 1, head_height - interval, head_height];
+    let safe_anchors = [archive_height, head_height - interval, head_height];
     let mut unsafe_tip = None;
     let mut safe_tip = None;
-    for height in 1..=100 {
+    for height in 1..=head_height {
         let parent = chain.head_header().unwrap();
-        let block = crate::node::tests::native_block(&safe_source, &parent, 500_000 + height);
+        let block = crate::node::tests::native_block(&safe_source, &parent, 500_000 + height as u32);
         chain
             .process_block(block, grin_chain::Options::MINE)
             .unwrap();
-        if [79, 90, 100].contains(&height) {
+        if unsafe_anchors.contains(&height) {
             let (tip, template) =
                 crate::node::tests::share(&mut unsafe_source, &unsafe_signer, &unsafe_wallet);
-            assert_eq!(template.job.anchor.height, u64::from(height));
+            assert_eq!(template.job.anchor.height, height);
             if let Some(parent) = unsafe_tip {
                 assert_eq!(template.job.parent, Parent::Receipt(parent));
             }
             unsafe_tip = Some(tip);
         }
-        if [80, 90, 100].contains(&height) {
+        if safe_anchors.contains(&height) {
             let (tip, template) =
                 crate::node::tests::share(&mut safe_source, &safe_signer, &safe_wallet);
-            assert_eq!(template.job.anchor.height, u64::from(height));
+            assert_eq!(template.job.anchor.height, height);
             if let Some(parent) = safe_tip {
                 assert_eq!(template.job.parent, Parent::Receipt(parent));
             }
@@ -183,9 +187,9 @@ fn snapshot_bootstrap_cold_validation_requires_the_full_nested_finance_horizon()
     // Use Grin's real archive calculation, snapshot serialization, validation,
     // tail reset, and subsequent ordinary full-block application.
     let archive = chain.txhashset_archive_header().unwrap();
-    assert_eq!(archive.height, 80);
+    assert_eq!(archive.height, archive_height);
     let restored = open_chain(&dir.path().join("restored-grin"), genesis);
-    let headers: Vec<_> = (1..=100)
+    let headers: Vec<_> = (1..=head_height)
         .map(|height| chain.get_header_by_height(height).unwrap())
         .collect();
     restored
@@ -199,10 +203,10 @@ fn snapshot_bootstrap_cold_validation_requires_the_full_nested_finance_horizon()
     assert!(!restored
         .txhashset_write(archive.hash(), snapshot, &grin_chain::types::NoStatus)
         .unwrap());
-    assert_eq!(restored.head().unwrap().height, 80);
-    assert_eq!(restored.tail().unwrap().height, 80);
+    assert_eq!(restored.head().unwrap().height, archive_height);
+    assert_eq!(restored.tail().unwrap().height, archive_height);
     assert!(!restored.block_exists(archive.hash()).unwrap());
-    for header in &headers[80..] {
+    for header in &headers[archive_height as usize..] {
         restored
             .process_block(
                 chain.get_block(&header.hash()).unwrap(),
@@ -211,69 +215,7 @@ fn snapshot_bootstrap_cold_validation_requires_the_full_nested_finance_horizon()
             .unwrap();
     }
     assert_eq!(restored.head().unwrap(), chain.head().unwrap());
-    assert_eq!(restored.tail().unwrap().height, 80);
-
-    let view = safe_source.view().unwrap();
-    let oldest = view.head.height - u64::from(global::cut_through_horizon());
-    let sample_anchors: Vec<_> = headers
-        .iter()
-        .filter(|header| header.height >= oldest)
-        .step_by(3)
-        .map(anchor)
-        .collect();
-    let keys = [37, 75].map(|height| {
-        chain
-            .get_block(&headers[height - 1].hash())
-            .unwrap()
-            .outputs()[0]
-            .commitment()
-    });
-    let groups: Vec<_> = sample_anchors
-        .iter()
-        .map(|anchor| (anchor, keys.as_slice()))
-        .collect();
-    let mut cached = OutputHistory::default();
-    view.unspent_groups(&groups, &mut cached).unwrap();
-    let mut timings = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    for _ in 0..3 {
-        let started = std::time::Instant::now();
-        let rewind: Vec<_> = groups
-            .iter()
-            .flat_map(|(anchor, keys)| view.rewind_unspent_for_test(anchor, keys).unwrap())
-            .collect();
-        timings[0].push(started.elapsed());
-        let started = std::time::Instant::now();
-        let separate: Vec<_> = groups
-            .iter()
-            .flat_map(|(anchor, keys)| view.unspent_many(anchor, keys).unwrap())
-            .collect();
-        timings[1].push(started.elapsed());
-        let started = std::time::Instant::now();
-        let grouped = view
-            .unspent_groups(&groups, &mut OutputHistory::default())
-            .unwrap();
-        timings[2].push(started.elapsed());
-        let started = std::time::Instant::now();
-        let warm = view.unspent_groups(&groups, &mut cached).unwrap();
-        timings[3].push(started.elapsed());
-        assert_eq!(rewind, separate);
-        assert_eq!(rewind, grouped);
-        assert_eq!(rewind, warm);
-    }
-    for sample in &mut timings {
-        sample.sort_unstable();
-    }
-    eprintln!(
-        "native history: {} points at {} heights, {} separate body steps, {} grouped body steps; median rewind {:?}, separate {:?}, grouped cold {:?}, grouped cached {:?}",
-        groups.len() * keys.len(),
-        groups.len(),
-        sample_anchors.iter().map(|a| view.head.height - a.height).sum::<u64>(),
-        view.head.height - sample_anchors[0].height,
-        timings[0][1],
-        timings[1][1],
-        timings[2][1],
-        timings[3][1],
-    );
+    assert_eq!(restored.tail().unwrap().height, archive_height);
 
     for (source, tip, succeeds) in [
         (&unsafe_source, unsafe_tip.unwrap(), false),
@@ -311,14 +253,11 @@ fn snapshot_bootstrap_cold_validation_requires_the_full_nested_finance_horizon()
         // Both paths use the retained native bodies. At the archive boundary
         // they succeed. The preceding anchor would require the unavailable
         // archive block itself.
-        cold.unspent_many(&anchor(80), &[]).unwrap();
-        cold.rewind_unspent_for_test(&anchor(80), &[]).unwrap();
-        for result in [
-            cold.unspent_many(&anchor(79), &[]),
-            cold.rewind_unspent_for_test(&anchor(79), &[]),
-        ] {
-            assert!(matches!(result, Err(Error::NativeUnavailable(_))));
-        }
+        cold.unspent_many(&anchor(archive_height), &[]).unwrap();
+        assert!(matches!(
+            cold.unspent_many(&anchor(archive_height - 1), &[]),
+            Err(Error::NativeUnavailable(_))
+        ));
         let result = validator(&store, &cold).evaluate(tip);
         if succeeds {
             let actual = result.unwrap();

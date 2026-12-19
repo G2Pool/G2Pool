@@ -103,6 +103,13 @@ fn empty_transaction_proof_authenticates_every_reward_leaf() {
         proof.verify(&parent, &peaks, &header, &outputs, &misplaced_kernels),
         Err(Error::CandidateRejected("reward append roots"))
     ));
+    let mut miscounted = block.header.clone();
+    miscounted.output_mmr_size =
+        insertion_to_pmmr_index(n_leaves(miscounted.output_mmr_size) + 1);
+    assert!(matches!(
+        proof.verify(&parent, &peaks, &miscounted, &outputs, &kernels),
+        Err(Error::CandidateRejected("reward append roots"))
+    ));
 
     let mut changed = proof.clone();
     changed.output_slots.0.swap(0, 1);
@@ -128,7 +135,6 @@ fn transaction_kernel_codec_requires_complete_sorted_non_coinbase_kernels() {
     let mut sorted = [a, b];
     sorted.sort_unstable();
     let encoded = encode_kernels(&sorted).unwrap();
-    assert_eq!(encoded.0.len(), 2 + 106 + MAX_NATIVE_KERNEL_BYTES);
     let decoded: Vec<_> = decode_kernels(&encoded.0)
         .unwrap()
         .into_iter()
@@ -212,6 +218,18 @@ fn append_extracts_nrd_lookbacks_and_rejects_duplicate_excesses_at_relative_heig
             Err(Error::CandidateRejected("NRD kernel"))
         ));
     }
+    let locked = crate::wallet::kernel(
+        ONE_KEY,
+        KernelFeatures::HeightLocked {
+            fee: FeeFields::zero(),
+            lock_height: block.header.height + 1,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        verify(vec![locked], HeaderVersion(4)),
+        Err(Error::CandidateRejected("kernel lock height"))
+    ));
 }
 
 fn native_child(

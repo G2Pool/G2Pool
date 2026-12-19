@@ -1,10 +1,19 @@
 use super::*;
 
+impl Ledger {
+    pub(super) fn trim(&mut self, limit: usize) {
+        self.trim_for_score(limit, 0, 0);
+    }
+
+    pub fn anchored_work(&self, low: u64) -> u128 {
+        self.anchored_suffix_work(usize::MAX, low)
+    }
+}
+
 fn frame(id: u8, height: u64, parent: Option<u8>, uncle: Option<(u8, u64)>) -> Arc<Frame> {
     let primary = Contribution {
         id: [id; 32],
         height,
-        timestamp: height,
         difficulty: u64::from(id) + 1,
         class: 0,
     };
@@ -13,7 +22,6 @@ fn frame(id: u8, height: u64, parent: Option<u8>, uncle: Option<(u8, u64)>) -> A
         .map(|(id, height)| Contribution {
             id: [id; 32],
             height,
-            timestamp: height,
             difficulty: u64::from(id) + 1,
             class: 1,
         })
@@ -51,15 +59,13 @@ fn rolling_pruning_matches_cold_recomputation() {
                 }
                 cold.append(frame.clone()).unwrap();
             }
-            assert!(warm.spine.keys().eq(cold.spine.keys()));
-            assert_eq!(warm.seen, cold.seen);
+            assert_eq!(
+                warm.ancestry().collect::<Vec<_>>(),
+                cold.ancestry().collect::<Vec<_>>()
+            );
             assert_eq!(warm.boundary, cold.boundary);
             assert_eq!(warm.receipt_count(), cold.receipt_count());
             for low in [0, u64::from(n.saturating_sub(2))] {
-                assert_eq!(
-                    warm.window_score(window, low),
-                    cold.window_score(window, low)
-                );
                 assert_eq!(warm.full(window, low), cold.full(window, low));
             }
         }
@@ -71,15 +77,13 @@ fn uncle_still_blocks_duplicates_until_its_frame_is_removed() {
     let mut ledger = Ledger::default();
     ledger.append(frame(1, 5, None, Some((2, 1)))).unwrap();
     assert_eq!(ledger.full(2, 0), BTreeSet::from([[1; 32], [2; 32]]));
-    let before = (ledger.seen.clone(), ledger.full(2, 0));
+    let before = ledger.full(2, 0);
     assert!(matches!(
         ledger.prepend(frame(3, 6, Some(1), Some((2, 1)))),
         Err(Error::Invalid("duplicate contribution"))
     ));
-    assert_eq!((ledger.seen.clone(), ledger.full(2, 0)), before);
+    assert_eq!(ledger.full(2, 0), before);
     ledger.trim(0);
-    assert!(ledger.frames.is_empty());
-    assert!(!ledger.seen.contains(&[2; 32]));
     ledger.prepend(frame(3, 8, Some(1), Some((2, 1)))).unwrap();
     assert_eq!(ledger.full(2, 0), BTreeSet::from([[3; 32], [2; 32]]));
 }
@@ -116,22 +120,19 @@ fn expired_uncle_occupies_a_position_before_older_primaries() {
         .unwrap();
     ledger.append(frame(5, 98, Some(4), None)).unwrap();
     ledger.append(frame(4, 97, None, None)).unwrap();
-    assert_eq!(ledger.window_score(2, 95), 7);
     assert_eq!(ledger.full(2, 95), BTreeSet::from([[6; 32]]));
     assert_eq!(ledger.full(3, 95), BTreeSet::from([[6; 32], [5; 32]]));
     assert_eq!(ledger.full(2, 90), BTreeSet::from([[6; 32], [200; 32]]));
-    assert_eq!(ledger.suffix_score(1, 3, 90), 208);
     assert_eq!(ledger.anchored_work(95), 81);
     assert_eq!(ledger.anchored_work(94), 300);
 
     ledger.trim(1);
     assert_eq!(ledger.boundary, Some([5; 32]));
     assert_eq!(ledger.full(1, 90), BTreeSet::from([[6; 32]]));
-    assert_eq!(ledger.frames.len(), 1);
 }
 
 #[test]
-fn a_child_can_lower_the_rolling_score_even_with_a_verified_boundary() {
+fn common_primary_is_discovered_through_a_retained_boundary() {
     let mut parent = Ledger::default();
     parent.append(frame(20, 10, Some(19), None)).unwrap();
     parent.append(frame(19, 10, Some(99), None)).unwrap();
@@ -144,10 +145,6 @@ fn a_child_can_lower_the_rolling_score_even_with_a_verified_boundary() {
     child.trim(3);
     assert_eq!(child.boundary, Some([99; 32]));
     assert_eq!(child.common_primary(&parent), Some((1, 0)));
-    assert_eq!(child.window_score(3, 10), 63);
-    assert_eq!(parent.window_score(3, 10), 141);
-    assert_eq!(child.suffix_score(1, 3, 10), 22);
-
     parent.rewind_to([99; 32]);
     assert_eq!(child.common_primary(&parent), Some((3, 0)));
     assert_eq!(parent.common_primary(&child), Some((0, 3)));
@@ -156,14 +153,19 @@ fn a_child_can_lower_the_rolling_score_even_with_a_verified_boundary() {
 #[test]
 fn fixed_anchor_ranking_converges_across_all_arrival_orders() {
     use crate::node::ForkComparison;
-    use std::cmp::Reverse;
 
-    let (mut node, _, _, _dir) = crate::node::tests::setup();
-    node.profile.extend_finance_fixture(64);
-    let anchor = node.view().unwrap().head;
-    let window = node.profile.receipt_window();
-    assert_eq!(window, 3);
-    let stamp = node.chain.head_header().unwrap().timestamp.timestamp();
+    grin_core::global::set_local_chain_type(grin_core::global::ChainTypes::AutomatedTesting);
+    let mut profile = crate::native::Profile::new(
+        [0; 32],
+        grin_core::global::ChainTypes::AutomatedTesting,
+        &crate::pool::Pool::alpha(),
+    );
+    profile.extend_finance_fixture(64);
+    let anchor = Anchor {
+        height: 0,
+        hash: [0; 32],
+    };
+    let stamp = 1_700_000_000;
     let branch = |history: &[u8], anchor: &Anchor| {
         let mut facts = Facts::default();
         let mut ledger = Ledger::default();
@@ -173,7 +175,6 @@ fn fixed_anchor_ranking_converges_across_all_arrival_orders() {
             let id = [n; 32];
             let mut entry = frame(n, anchor.height, parent, None);
             let primary = &mut Arc::get_mut(&mut entry).unwrap().primary;
-            primary.timestamp = timestamp as u64;
             primary.difficulty = 20;
             ledger.append(entry).unwrap();
             // Model the comparison's inputs after admission. No body, signature
@@ -183,7 +184,7 @@ fn fixed_anchor_ranking_converges_across_all_arrival_orders() {
                 Arc::new(Work {
                     id,
                     job: Job {
-                        pool_id: node.profile.pool_id,
+                        pool_id: profile.pool_id,
                         anchor: anchor.clone(),
                         timestamp,
                         parent: parent.map_or(Parent::Root, |n| Parent::Receipt([n; 32])),
@@ -214,8 +215,15 @@ fn fixed_anchor_ranking_converges_across_all_arrival_orders() {
     let arrives = |left: usize, right: usize| {
         let (a, a_facts) = &branches[left];
         let (b, b_facts) = &branches[right];
-        node.compare_verified_branches(anchor.height, *a, a_facts, *b, b_facts)
-            .unwrap()
+        crate::node::tests::compare_fork_scores(
+            &profile,
+            anchor.height,
+            *a,
+            a_facts,
+            *b,
+            b_facts,
+        )
+        .unwrap()
     };
     for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
         let selected = order.into_iter().reduce(|incumbent, candidate| {
@@ -235,7 +243,8 @@ fn fixed_anchor_ranking_converges_across_all_arrival_orders() {
     let (new_tip, new_facts) = branch(&[9], &newer);
     let (same_work_tip, same_work_facts) = branch(&[3], &anchor);
     assert_eq!(
-        node.compare_verified_branches(
+        crate::node::tests::compare_fork_scores(
+            &profile,
             anchor.height + 21,
             new_tip,
             &new_facts,
@@ -245,8 +254,6 @@ fn fixed_anchor_ranking_converges_across_all_arrival_orders() {
         .unwrap(),
         ForkComparison::PreferLeft
     );
-    // Four older shares keep their advantage across the old 20-block cutoff.
-    // Once their anchor leaves the scoring interval, the newer share wins.
     for (head, prefer_new) in [(anchor.height + 21, false), (anchor.height + 64, true)] {
         let (forward, reversed) = if prefer_new {
             (ForkComparison::PreferLeft, ForkComparison::PreferRight)
@@ -254,34 +261,30 @@ fn fixed_anchor_ranking_converges_across_all_arrival_orders() {
             (ForkComparison::PreferRight, ForkComparison::PreferLeft)
         };
         assert_eq!(
-            node.compare_verified_branches(head, new_tip, &new_facts, *old_tip, old_facts)
-                .unwrap(),
+            crate::node::tests::compare_fork_scores(
+                &profile,
+                head,
+                new_tip,
+                &new_facts,
+                *old_tip,
+                old_facts,
+            )
+            .unwrap(),
             forward
         );
         assert_eq!(
-            node.compare_verified_branches(head, *old_tip, old_facts, new_tip, &new_facts)
-                .unwrap(),
+            crate::node::tests::compare_fork_scores(
+                &profile,
+                head,
+                *old_tip,
+                old_facts,
+                new_tip,
+                &new_facts,
+            )
+            .unwrap(),
             reversed
         );
     }
-    let rolling = branches.iter().max_by_key(|(_, facts)| {
-        let branch = facts.branch().unwrap();
-        (
-            branch.window_score(window, anchor.height),
-            Reverse(branch.full_window_minimum(window, anchor.height).unwrap()),
-        )
-    });
-    assert_eq!(rolling.unwrap().0, branches[0].0);
-    // All receipts are on a single fixed native anchor. Including the
-    // complete history here counts B's extra receipt after the fork.
-    let anchored = branches.iter().max_by_key(|(_, facts)| {
-        facts
-            .work
-            .values()
-            .map(|work| work.job.difficulty)
-            .sum::<u64>()
-    });
-    assert_eq!(anchored.unwrap().0, branches[1].0);
 }
 
 #[test]

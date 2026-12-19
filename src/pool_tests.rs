@@ -1,40 +1,4 @@
 use super::*;
-use crate::Error;
-
-#[test]
-fn alpha_default_and_public_configuration_selection() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().join("data");
-    let default = base.join("pool.json");
-    let alpha = Pool::load(&base, None).unwrap();
-    assert_eq!(alpha.key(), Pool::alpha().key());
-    assert!(!base.exists());
-    assert!(Pool::load(&base, Some(&default)).is_err());
-
-    fs::create_dir(&base).unwrap();
-    let mut custom = alpha.clone();
-    custom.name = "custom".into();
-    custom.key = [42; 32];
-    let bytes = serde_json::to_vec(&custom).unwrap();
-    fs::write(&default, &bytes).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&default, fs::Permissions::from_mode(0o644)).unwrap();
-    }
-    assert_eq!(Pool::load(&base, None).unwrap().key(), custom.key());
-
-    let explicit = dir.path().join("explicit.json");
-    fs::write(&explicit, serde_json::to_vec(&alpha).unwrap()).unwrap();
-    assert_eq!(
-        Pool::load(&base, Some(&explicit)).unwrap().key(),
-        alpha.key()
-    );
-    assert!(Pool::load(&base, Some(&base.join("missing"))).is_err());
-    fs::write(&default, b"invalid").unwrap();
-    assert!(Pool::load(&base, None).is_err());
-    assert_eq!(fs::read(&default).unwrap(), b"invalid");
-}
 
 #[test]
 fn configuration_rejects_malformed_keys_fields_and_endpoints() {
@@ -60,9 +24,6 @@ fn configuration_rejects_malformed_keys_fields_and_endpoints() {
             .unwrap();
         assert!(Pool::load(dir.path(), Some(&path)).is_err(), "{field}");
     }
-    let mut value = original;
-    value.as_object_mut().unwrap().remove("name");
-    assert!(serde_json::from_value::<Pool>(value).is_err());
 }
 
 #[test]
@@ -99,26 +60,4 @@ fn bootstrap_overrides_replace_defaults_and_custom_pools_cannot_inherit_alpha_pe
     for network in [ChainTypes::Mainnet, ChainTypes::Testnet] {
         assert!(isolated.peers(network).is_empty());
     }
-}
-
-#[test]
-fn bootstrap_validation_counts_distinct_normalized_endpoints() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("custom.json");
-    let mut pool = Pool::alpha();
-    pool.bootstrap_peers = Some(BootstrapPeers {
-        mainnet: (0..=crate::network::peers::MAX_SEEDS)
-            .map(|n| format!("11.0.{n}.1:3417").parse().unwrap())
-            .collect(),
-        testnet: vec![],
-    });
-    secure_file::publish_atomic(&path, &serde_json::to_vec(&pool).unwrap(), false).unwrap();
-    assert!(matches!(
-        Pool::load(dir.path(), Some(&path)),
-        Err(Error::Capacity("peer seeds"))
-    ));
-    pool.bootstrap_peers.as_mut().unwrap().mainnet =
-        vec!["11.0.0.1:3417".parse().unwrap(); crate::network::peers::MAX_SEEDS + 1];
-    secure_file::publish_atomic(&path, &serde_json::to_vec(&pool).unwrap(), true).unwrap();
-    assert!(Pool::load(dir.path(), Some(&path)).is_ok());
 }

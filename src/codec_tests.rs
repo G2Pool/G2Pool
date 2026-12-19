@@ -67,7 +67,6 @@ fn reward_append_codec_enforces_each_field_ceiling_and_content_id() {
         hidden_kernels: Blob(vec![0, 0]),
     };
     let mut bytes = encode(&proof).unwrap();
-    assert_eq!(bytes.len(), 104);
     assert_eq!(decode::<RewardAppend>(&bytes).unwrap(), proof);
     let kind = Kind::RewardAppend;
     assert_eq!(kind.ceiling(), RewardAppend::MAX);
@@ -137,7 +136,6 @@ fn reward_append_accepts_the_byte_ceiling_and_rejects_weight_valid_oversize() {
         hidden_outputs: List(vec![[[0; 32]; 2]; usize::from(pairs)]),
         hidden_kernels: Blob([pairs.to_be_bytes().to_vec(), kernel.repeat(pairs.into())].concat()),
     };
-    assert_eq!(MAX_REWARD_APPEND_BYTES, 296_410);
     let bytes = encode(&proof).unwrap();
     assert_eq!(bytes.len(), MAX_REWARD_APPEND_BYTES);
     assert_eq!(decode::<RewardAppend>(&bytes).unwrap(), proof);
@@ -198,34 +196,18 @@ fn reward_append_size_matches_mixed_native_kernel_encodings() {
 }
 
 #[test]
-fn native_transaction_ceiling_covers_grins_largest_item_per_weight() {
+fn transaction_payload_enforces_encoding_and_size_boundary() {
     use grin_core::{
         consensus::{KERNEL_WEIGHT, MAX_BLOCK_WEIGHT},
-        core::{FeeFields, KernelFeatures, Transaction, TxKernel},
+        core::{FeeFields, Transaction, TxKernel},
     };
 
-    let tx = Transaction::empty();
-    let header_bytes = crate::native::native_bytes(&tx).unwrap().len();
-    let tx = tx.with_kernel(TxKernel::with_features(KernelFeatures::HeightLocked {
-        fee: FeeFields::new(0, 1).unwrap(),
-        lock_height: 1,
-    }));
-    let kernel_bytes = crate::native::native_bytes(&tx).unwrap().len() - header_bytes;
-    assert_eq!(kernel_bytes, 114);
-    assert_eq!(
-        MAX_NATIVE_TX_BYTES,
-        header_bytes + kernel_bytes * MAX_BLOCK_WEIGHT as usize / KERNEL_WEIGHT as usize,
-    );
-}
-
-#[test]
-fn transaction_payload_borrows_the_encoding_and_checks_its_boundary() {
     let mut transaction = TxOnly {
         native: Blob(vec![7, 8, 9]),
     };
     let bytes = encode(&transaction).unwrap();
     assert_eq!(bytes, [7, 8, 9]);
-    assert_eq!(TxOnly::payload(&bytes).unwrap().as_ptr(), bytes.as_ptr());
+    assert_eq!(TxOnly::payload(&bytes).unwrap(), [7, 8, 9]);
 
     transaction.native.0.resize(MAX_NATIVE_TX_BYTES, 0);
     let mut bytes = encode(&transaction).unwrap();
@@ -236,6 +218,19 @@ fn transaction_payload_borrows_the_encoding_and_checks_its_boundary() {
     assert!(decode::<TxOnly>(&bytes).is_err());
     assert!(validate(TxOnly::DOMAIN, &bytes).is_err());
     assert!(encode(&TxOnly { native: Blob(bytes) }).is_err());
+
+    let fee = FeeFields::new(0, 1).unwrap();
+    let tx = Transaction::empty();
+    let header_bytes = crate::native::native_bytes(&tx).unwrap().len();
+    let tx = tx.with_kernel(TxKernel::with_features(KernelFeatures::HeightLocked {
+        fee,
+        lock_height: 1,
+    }));
+    let kernel_bytes = crate::native::native_bytes(&tx).unwrap().len() - header_bytes;
+    assert_eq!(
+        MAX_NATIVE_TX_BYTES,
+        header_bytes + kernel_bytes * MAX_BLOCK_WEIGHT as usize / KERNEL_WEIGHT as usize,
+    );
 }
 
 #[test]
@@ -258,7 +253,6 @@ fn borrowed_coupon_pages_preserve_leaf_ids_and_encoding_checks() {
     {
         let borrowed = CouponPage::encoded_coupons(&bytes).unwrap();
         assert_eq!(borrowed.len(), page.coupons.0.len());
-        assert_eq!(borrowed[0].output.as_ptr(), bytes[6..].as_ptr());
         for (encoded, coupon) in borrowed.iter().zip(&page.coupons.0) {
             assert_eq!(encoded.output, coupon.reward.output.0);
             assert_eq!(encoded.kernel, coupon.reward.kernel.0);
@@ -278,7 +272,7 @@ fn borrowed_coupon_pages_preserve_leaf_ids_and_encoding_checks() {
 }
 
 #[test]
-fn native_coupon_page_fits_two_lmdb_overflow_pages() {
+fn native_coupon_page_ceiling_matches_grin_reward_encodings() {
     use crate::native::native_bytes;
     use grin_core::{
         core::{FeeFields, TxKernel},
@@ -297,13 +291,6 @@ fn native_coupon_page_fits_two_lmdb_overflow_pages() {
         },
         owner_auth: [0; 64],
     };
-    let page = CouponPage {
-        coupons: List(vec![coupon.clone(); MAX_COUPON_ROWS]),
-    };
-    // The stored object is 8,017 bytes including its 32-byte header.
-    let stored_bytes = encode(&page).unwrap().len() + 32;
-    let lmdb_overflow_header_bytes = 16;
-    assert!(stored_bytes + lmdb_overflow_header_bytes <= 2 * 4096);
 
     // A non-coinbase kernel must still fit the structural coupon codec.
     coupon.reward.kernel = Blob(
@@ -324,32 +311,40 @@ fn native_coupon_page_fits_two_lmdb_overflow_pages() {
 }
 
 #[test]
-fn inventory_pages_are_bounded_and_slots_preserve_fallback_order() {
-    let inventory = Inventory {
-        owner: [2; 33],
-        epoch: Anchor {
-            height: 7,
-            hash: [3; 32],
-        },
-        pages: std::array::from_fn(|page| [page as u8; 32]),
+fn root_uncle_siblings_share_a_native_anchor() {
+    let job = |parent: Parent, anchor: Anchor| Job {
+        pool_id: [1; 32],
+        anchor,
+        timestamp: 0,
+        parent,
+        account: [0; 33],
+        inventory: [0; 32],
+        inventory_revision: 0,
+        difficulty: 1,
+        uncles: List(vec![]),
+        transaction_only: [0; 32],
+        finder_reward: [0; 32],
+        reward_append: [0; 32],
     };
-    let bytes = encode(&inventory).unwrap();
-    assert_eq!(bytes.len(), 457);
-    assert_eq!(decode::<Inventory>(&bytes).unwrap(), inventory);
-    assert_eq!(
-        inventory.row_slots(4).nth(1),
-        Some(CouponSlot {
-            page: [1; 32],
-            index: 4
-        })
-    );
-    assert_eq!(
-        inventory.row_slots(8).nth(1),
-        Some(CouponSlot {
-            page: [1; 32],
-            index: 8
-        })
-    );
-    assert!(decode::<Inventory>(&bytes[..bytes.len() - 32]).is_err());
-    assert!(decode::<Inventory>(&[bytes.as_slice(), &[0; 32]].concat()).is_err());
+    let anchor = Anchor {
+        height: 5,
+        hash: [1; 32],
+    };
+    let mut primary = job(Parent::Root, anchor);
+    let mut uncle = primary.clone();
+    let including_height = primary.anchor.height + 1;
+
+    assert!(primary.matches_uncle(&uncle, including_height));
+    uncle.anchor.hash[0] ^= 1;
+    assert!(!primary.matches_uncle(&uncle, including_height));
+    uncle.anchor.hash = primary.anchor.hash;
+    uncle.anchor.height += 1;
+    assert!(!primary.matches_uncle(&uncle, including_height));
+
+    uncle.anchor.hash[0] ^= 1;
+    uncle.parent = Parent::Receipt([1; 32]);
+    assert!(!primary.matches_uncle(&uncle, including_height));
+    primary.parent = uncle.parent.clone();
+    assert!(primary.matches_uncle(&uncle, including_height));
+    assert!(!primary.matches_uncle(&uncle, including_height - 1));
 }

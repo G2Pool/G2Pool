@@ -5,8 +5,6 @@ use imbl::{OrdMap, OrdSet, Vector};
 pub(crate) struct Contribution {
     pub id: Id,
     pub height: u64,
-    #[cfg(test)]
-    pub timestamp: u64,
     pub difficulty: u64,
     pub class: u8,
 }
@@ -115,10 +113,6 @@ impl Ledger {
     pub fn full(&self, limit: usize, low: u64) -> BTreeSet<Id> {
         self.recent(limit, low).map(|entry| entry.id).collect()
     }
-    #[cfg(test)]
-    pub(super) fn trim(&mut self, limit: usize) {
-        self.trim_for_score(limit, 0, 0);
-    }
     pub(super) fn trim_for_score(&mut self, window: usize, score_low: u64, score_limit: usize) {
         while let Some(frame) = self.frames.back() {
             let preceding = self.seen.len() - frame.contributions().count();
@@ -141,10 +135,6 @@ impl Ledger {
             .take(limit)
             .filter(move |entry| entry.height >= low)
     }
-    #[cfg(test)]
-    pub fn anchored_work(&self, low: u64) -> u128 {
-        self.anchored_suffix_work(usize::MAX, low)
-    }
     pub fn anchored_suffix_work(&self, frames: usize, low: u64) -> u128 {
         self.frames
             .iter()
@@ -155,25 +145,6 @@ impl Ledger {
                 let distance = entry.height.checked_sub(low)?;
                 Some(u128::from(entry.difficulty) * native::Profile::score_weight(distance))
             })
-            .sum()
-    }
-
-    #[cfg(test)]
-    pub fn window_score(&self, limit: usize, low: u64) -> u128 {
-        self.suffix_score(usize::MAX, limit, low)
-    }
-    #[cfg(test)]
-    pub fn full_window_minimum(&self, limit: usize, low: u64) -> Option<Id> {
-        let mut work = self.recent(limit, low).map(|entry| entry.id);
-        let first = work.next()?;
-        let (count, smallest) =
-            work.fold((1, first), |(count, id), next| (count + 1, id.min(next)));
-        (count == limit).then_some(smallest)
-    }
-    #[cfg(test)]
-    pub fn suffix_score(&self, frames: usize, limit: usize, low: u64) -> u128 {
-        self.suffix(frames, limit, low)
-            .map(|entry| u128::from(entry.difficulty))
             .sum()
     }
 
@@ -240,9 +211,6 @@ impl<S: Source> Validator<'_, '_, S> {
             Ok(Contribution {
                 id: work.id(),
                 height: work.job().anchor.height,
-                #[cfg(test)]
-                timestamp: u64::try_from(work.job().timestamp)
-                    .map_err(|_| Error::Invalid("share timestamp"))?,
                 difficulty: work.job().difficulty,
                 class,
             })

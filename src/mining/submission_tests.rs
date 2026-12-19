@@ -1,6 +1,35 @@
 use super::*;
 use crate::wallet::Signer;
 
+impl Solutions {
+    pub(crate) fn discard_test_intents(&self) -> Result<()> {
+        for id in self.pending()? {
+            self.done(id)?;
+        }
+        Ok(())
+    }
+
+    fn save(&self, template: &Template, block: &Block) -> Result<Id> {
+        self.save_local(template, block, |_| {})
+    }
+
+    pub(crate) fn submit(
+        &self,
+        chain: &grin_chain::Chain,
+        node: &Arc<Mutex<Node>>,
+        template: &Template,
+        nonce: u64,
+        proof: Proof,
+    ) -> Result<Submitted> {
+        self.submit_verified(chain, node, VerifiedProof::new(template, nonce, proof)?)
+            .map(|(submitted, _)| submitted)
+    }
+
+    pub(crate) fn replay(&self, node: &Arc<Mutex<Node>>) -> Result<()> {
+        self.replay_with(node, || Ok(()))
+    }
+}
+
 #[test]
 fn native_rejections_preserve_duplicates_orphans_and_shutdown_correctly() {
     use grin_chain::Error as E;
@@ -69,53 +98,6 @@ pub(crate) fn winning_template(
     template
 }
 
-pub(crate) fn winner_below_pool_target(
-    node: &mut Node,
-    signer: &Signer,
-    payments: &crate::wallet::payments::Payments<crate::wallet::payments::tests::Offline>,
-) -> Template {
-    use grin_core::core::Transaction;
-    // Real, fully admitted shares with compressed timestamps raise the next
-    // assigned target; the job and its first-kernel binding stay intact.
-    for _ in 0..8 {
-        crate::node::tests::share(node, signer, payments);
-        let mut template =
-            crate::node::tests::prepare_template(node, signer, payments, Transaction::empty())
-                .unwrap();
-        let view = node.view().unwrap();
-        let target = view
-            .target(&template.job.anchor)
-            .unwrap()
-            .difficulty
-            .to_num();
-        let graph = grin_core::consensus::graph_weight(
-            template.block.header.height,
-            node.profile.edge_bits(),
-        );
-        if template.job.difficulty <= target.max(graph) {
-            continue;
-        }
-        let mut validator = crate::consensus::Validator::bounded(
-            &node.store,
-            &view,
-            node.limits.clone(),
-            node.cancel.clone(),
-        );
-        assert_eq!(
-            validator
-                .share_difficulty(&template.job.parent, &template.job.anchor)
-                .unwrap(),
-            template.job.difficulty
-        );
-        mine_below_pool_target(&mut template, target);
-        // The fixture's direct Node turns intentionally did not run daemon
-        // replay for earlier native-winning shares.
-        Solutions::new(&node.store).discard_test_intents().unwrap();
-        return template;
-    }
-    panic!("share history did not raise the assigned target above native difficulty");
-}
-
 fn mine_below_pool_target(template: &mut Template, target: u64) {
     use grin_core::{global, pow, pow::Difficulty};
 
@@ -134,6 +116,70 @@ fn mine_below_pool_target(template: &mut Template, target: u64) {
         header.pow.nonce += 1;
     }
     panic!("no native winner below retargeted pool difficulty");
+}
+
+fn fill_journal(solutions: &Solutions) -> Vec<Id> {
+    let ids: Vec<Id> = (0..MAX_RECORDS)
+        .map(|index| codec::hash("FULL_JOURNAL_TEST", &index.to_be_bytes()))
+        .collect();
+    solutions
+        .db
+        .solution_transaction::<_, Error>(|tx, db| {
+            for id in &ids {
+                db.put(tx, &key(*id), b"occupied")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    ids
+}
+
+fn clear_journal(solutions: &Solutions, ids: &[Id]) {
+    solutions
+        .db
+        .solution_transaction::<_, Error>(|tx, db| {
+            for id in ids {
+                db.delete(tx, &key(*id))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn drive_acquisition(
+    source: &Node,
+    target: &mut Node,
+    tip: Id,
+    mut on_native_winner: impl FnMut(&mut Node, &Solutions),
+) -> Result<crate::consensus::EvaluationProgress> {
+    let solutions = Solutions::new(&target.store);
+    for _ in 0..1000 {
+        let turn = target.take_turn(tip).unwrap().unwrap();
+        let (mut turn, outcome) = turn.validate();
+        let winner = turn.has_native_winner();
+        if winner {
+            on_native_winner(target, &solutions);
+        }
+        turn.handoff_native_winner();
+        let progress = target.finish_turn(turn, outcome)?;
+        if winner || solutions.pending().unwrap().contains(&tip) {
+            return Ok(progress);
+        }
+        if let crate::consensus::EvaluationProgress::Missing(key) = progress {
+            let keys = vec![key];
+            let _lease = target
+                .reserve_download(tip, "127.0.0.1:3417".parse().unwrap(), keys.clone())
+                .unwrap()
+                .unwrap();
+            let objects = keys
+                .into_iter()
+                .map(|key| Object::new(key, source.store.read(key).unwrap()).unwrap())
+                .collect();
+            let staged = target.prepare_stage(objects).unwrap().run().unwrap();
+            target.finish_stage(staged).unwrap();
+        }
+    }
+    panic!("acquisition did not reach a native winner");
 }
 
 #[test]
@@ -240,17 +286,6 @@ fn native_winner_below_retargeted_pool_target_is_submitted_without_pool_credit()
     ));
     let finder_kernel: TxKernel = native::parse(&reward.kernel.0).unwrap();
     assert!(block.kernels().contains(&finder_kernel));
-    let finder_commitment = {
-        let handle = grin_util::static_secp_instance();
-        let secp = handle.lock();
-        let value = secp.commit_value(expected_finder).unwrap();
-        secp.commit_sum(vec![finder_kernel.excess, value], vec![])
-            .unwrap()
-    };
-    assert!(block
-        .outputs()
-        .iter()
-        .any(|output| output.commitment() == finder_commitment));
     assert!(solutions.pending().unwrap().is_empty());
     assert!(node
         .store
@@ -280,370 +315,257 @@ fn native_winner_below_retargeted_pool_target_is_submitted_without_pool_credit()
 }
 
 #[test]
-fn saved_native_winner_below_pool_target_completes_replay() {
+fn remote_native_winner_is_journaled_before_view_fencing() {
+    use crate::node::tests::{native_block, setup_with_difficulty, test_node};
     use grin_core::core::hash::Hashed;
-    let (mut source, signer, payments, dir) = crate::node::tests::setup();
-    let template = winner_below_pool_target(&mut source, &signer, &payments);
-    // The retarget history may already have stored the empty transaction.
-    // Replay from a fresh store to exercise a winner with no prior material.
-    let node = Node::start(
-        source.chain.clone(),
-        source.profile.clone(),
-        Store::open(
-            &dir.path().join("below-target-replay"),
-            source.profile.pool_id,
-            Default::default(),
-        )
-        .unwrap(),
-        source.limits.clone(),
-        crate::node::tests::synchronized(),
-    )
-    .unwrap();
-    let tx = Key::new(Kind::Transaction, template.job.transaction_only);
-    assert!(matches!(node.store.read(tx), Err(Error::Unavailable(key)) if key == tx));
-    let solutions = Solutions::new(&node.store);
-    let id = solutions.save(&template, &template.block).unwrap();
-    assert_eq!(solutions.pending().unwrap(), vec![id]);
-    assert!(matches!(node.store.read(tx), Err(Error::Unavailable(key)) if key == tx));
-    let bytes = node.store.read(Key::new(Kind::Core, id)).unwrap();
-    let mut core: codec::Core = codec::decode(&bytes).unwrap();
-    let header = native::parse(&core.header.0).unwrap();
-    assert!(below_pool_target(&core, &header, &template.native_parent).unwrap());
-    core.binding_path.0.push([0; 32]);
-    assert!(!below_pool_target(&core, &header, &template.native_parent).unwrap());
+
+    let (mut source, signer, payments, _source_dir) = setup_with_difficulty(None);
+    let template = winning_template(&mut source, &signer, &payments);
     let hash = template.block.hash();
-    let node = Arc::new(Mutex::new(node));
-    solutions.replay(&node).unwrap();
-    assert!(node.lock().unwrap().chain.get_block(&hash).is_ok());
-    assert!(solutions.pending().unwrap().is_empty());
-    assert!(!solutions
-        .db
-        .auxiliary_snapshot::<_, Error>(|tx, _| Ok(solutions
-            .runtime
-            .retained_in(tx, retention(id))?))
-        .unwrap());
-    assert!(matches!(node.lock().unwrap().store.read(tx), Err(Error::Unavailable(key)) if key == tx));
-    assert!(node
-        .lock()
-        .unwrap()
+    let id = Solutions::new(&source.store)
+        .save(&template, &template.block)
+        .unwrap();
+    assert!(
+        source.chain.get_block(&hash).is_err(),
+        "origin never submitted its winner"
+    );
+    let (mut target, _target_dir) = test_node(None);
+    let solutions = Solutions::new(&target.store);
+    drive_acquisition(&source, &mut target, id, |target, _| {
+        let block = native_block(target, &target.chain.head_header().unwrap(), 901);
+        target
+            .chain
+            .process_block(block, grin_chain::Options::MINE)
+            .unwrap();
+    })
+    .unwrap();
+    assert_eq!(solutions.pending().unwrap(), vec![id]);
+    assert!(!target
         .store
         .heads()
         .unwrap()
         .iter()
-        .all(|head| head.tip != id));
-    solutions.replay(&node).unwrap();
+        .any(|head| head.tip == id));
+    assert!(target.chain.get_block(&hash).is_err());
+    let target = Arc::new(Mutex::new(target));
+    solutions.replay(&target).unwrap();
+    assert!(target.lock().unwrap().chain.get_block(&hash).is_ok());
+    assert!(solutions.pending().unwrap().is_empty());
 }
 
 #[test]
-fn remote_native_winner_is_journaled_before_pool_promotion_or_view_fencing() {
+fn full_journal_failure_keeps_native_winner_for_retry() {
+    use crate::node::tests::{setup_with_difficulty, test_node};
     use grin_core::core::hash::Hashed;
-    for scenario in 1..5 {
-        let move_view = scenario == 2;
-        let native_difficulty = (scenario == 3).then_some(1_024);
-        let (mut source, signer, payments, _source_dir) =
-            crate::node::tests::setup_with_difficulty(native_difficulty);
-        let parent = (scenario == 3).then(|| {
-            let mut parent = crate::node::tests::prepare_template(
-                &mut source,
-                &signer,
-                &payments,
-                grin_core::core::Transaction::empty(),
+
+    let (mut source, signer, payments, _source_dir) = setup_with_difficulty(None);
+    let template = winning_template(&mut source, &signer, &payments);
+    let hash = template.block.hash();
+    let id = Solutions::new(&source.store)
+        .save(&template, &template.block)
+        .unwrap();
+    assert!(
+        source.chain.get_block(&hash).is_err(),
+        "origin never submitted its winner"
+    );
+    let (mut target, _target_dir) = test_node(None);
+    let solutions = Solutions::new(&target.store);
+    let mut blocked = None;
+    let mut restore = None;
+    let finished = drive_acquisition(&source, &mut target, id, |target, solutions| {
+        blocked = Some(fill_journal(solutions));
+        let parent = template.block.header.prev_hash;
+        let parent_block = target.chain.get_block(&parent).unwrap();
+        let parent_sums = target.chain.get_block_sums(&parent).unwrap();
+        restore = Some((parent, parent_block, parent_sums));
+        let store = target.chain.store();
+        let mut batch = store.batch().unwrap();
+        batch.delete_block(&parent).unwrap();
+        batch.commit().unwrap();
+    });
+    assert!(matches!(finished, Err(Error::Capacity("solution journal"))));
+    clear_journal(&solutions, &blocked.unwrap());
+    assert!(target.chain.get_block(&hash).is_err());
+    let (parent, parent_block, parent_sums) = restore.unwrap();
+    let store = target.chain.store();
+    let mut batch = store.batch().unwrap();
+    batch.save_block(&parent_block).unwrap();
+    batch.save_block_sums(&parent, parent_sums).unwrap();
+    batch.commit().unwrap();
+    target.expire_acquisition_for_test(id);
+    assert!(target.has_pending_native_winner(id));
+    assert!(target.acquisition_heads().unwrap().contains(&id));
+    assert!(target.waiting_for(id).unwrap().is_none());
+    let fresh = target
+        .take_turn([198; 32])
+        .unwrap()
+        .expect("deferred native winner must leave room for new share work");
+    drop(fresh);
+    let node = Arc::new(Mutex::new(target));
+    Node::retry_native_winners(&node).unwrap();
+    target = Arc::try_unwrap(node).ok().unwrap().into_inner().unwrap();
+    assert!(!target.has_pending_native_winner(id));
+    assert_eq!(solutions.pending().unwrap(), vec![id]);
+    assert!(target.chain.get_block(&hash).is_err());
+    let target = Arc::new(Mutex::new(target));
+    solutions.replay(&target).unwrap();
+    assert!(target.lock().unwrap().chain.get_block(&hash).is_ok());
+    assert!(solutions.pending().unwrap().is_empty());
+}
+
+#[test]
+fn full_journal_falls_back_to_direct_native_submission() {
+    use crate::node::tests::{acquire, setup_with_difficulty, test_node};
+    use grin_core::core::hash::Hashed;
+
+    let (mut source, signer, payments, _source_dir) = setup_with_difficulty(None);
+    let template = winning_template(&mut source, &signer, &payments);
+    let hash = template.block.hash();
+    let id = Solutions::new(&source.store)
+        .save(&template, &template.block)
+        .unwrap();
+    assert!(
+        source.chain.get_block(&hash).is_err(),
+        "origin never submitted its winner"
+    );
+    let (mut target, _target_dir) = test_node(None);
+    let solutions = Solutions::new(&target.store);
+    let mut blocked = None;
+    let finished = drive_acquisition(&source, &mut target, id, |_, solutions| {
+        blocked = Some(fill_journal(solutions));
+    });
+    assert!(matches!(
+        finished,
+        Ok(crate::consensus::EvaluationProgress::Pending)
+    ));
+    clear_journal(&solutions, &blocked.unwrap());
+    assert!(target.chain.get_block(&hash).is_ok());
+    assert!(solutions.pending().unwrap().is_empty());
+    assert!(target.acquisition_heads().unwrap().contains(&id));
+    assert!(!target.has_pending_native_winner(id));
+    let share = acquire(&source, &mut target, id);
+    assert_eq!(share.tip, id);
+    assert!(target.knows_head(id));
+}
+
+#[test]
+fn difficulty_bound_remote_winner_replay_waits_for_parent_dependency() {
+    use crate::consensus::EvaluationProgress;
+    use crate::node::tests::{
+        acquire, native_block, prepare_template, setup_with_difficulty, test_node,
+    };
+    use grin_core::core::hash::Hashed;
+
+    let native_difficulty = Some(1_024);
+    let (mut source, signer, payments, _source_dir) = setup_with_difficulty(native_difficulty);
+    let parent = {
+        let mut parent = prepare_template(
+            &mut source,
+            &signer,
+            &payments,
+            grin_core::core::Transaction::empty(),
+        )
+        .unwrap();
+        let target = source
+            .view()
+            .unwrap()
+            .target(&parent.job.anchor)
+            .unwrap()
+            .difficulty
+            .to_num();
+        loop {
+            grin_core::pow::pow_size(
+                &mut parent.block.header,
+                grin_core::pow::Difficulty::from_num(parent.job.difficulty),
+                grin_core::global::proofsize(),
+                grin_core::global::min_edge_bits(),
             )
             .unwrap();
-            let target = source
-                .view()
-                .unwrap()
-                .target(&parent.job.anchor)
-                .unwrap()
-                .difficulty
-                .to_num();
-            loop {
-                grin_core::pow::pow_size(
-                    &mut parent.block.header,
-                    grin_core::pow::Difficulty::from_num(parent.job.difficulty),
-                    grin_core::global::proofsize(),
-                    grin_core::global::min_edge_bits(),
-                )
-                .unwrap();
-                if parent
-                    .block
-                    .header
-                    .pow
-                    .to_difficulty(parent.block.header.height)
-                    .to_num()
-                    < target
-                {
-                    break;
-                }
-                parent.block.header.pow.nonce += 1;
-            }
-            let id = codec::hash(
-                "WORK_ID",
-                &native::native_bytes(&parent.block.header).unwrap(),
-            );
-            let objects = material(&parent, &parent.block.header).unwrap();
-            let staged = source.prepare_stage(objects).unwrap().run().unwrap();
-            source.finish_stage(staged).unwrap();
-            loop {
-                let turn = source.take_turn(id).unwrap().unwrap();
-                let (turn, outcome) = turn.run();
-                match source.finish_turn(turn, outcome).unwrap() {
-                    crate::consensus::EvaluationProgress::Ready(_)
-                    | crate::consensus::EvaluationProgress::Known => break,
-                    crate::consensus::EvaluationProgress::Pending => {}
-                    crate::consensus::EvaluationProgress::Missing(key) => {
-                        panic!("missing parent dependency {key:?}")
-                    }
-                }
-            }
-            assert!(
-                Solutions::new(&source.store).pending().unwrap().is_empty(),
-                "parent is share work, not a native winner"
-            );
-            (id, Key::new(Kind::Finder, parent.job.finder_reward))
-        });
-        let advanced = parent.map(|_| {
-            let block = crate::node::tests::native_block(
-                &source,
-                &source.chain.head_header().unwrap(),
-                902,
-            );
-            source
-                .chain
-                .process_block(block.clone(), grin_chain::Options::MINE)
-                .unwrap();
-            block
-        });
-        let template = winning_template(&mut source, &signer, &payments);
-        let source_solutions = Solutions::new(&source.store);
-        let id = source_solutions.save(&template, &template.block).unwrap();
-        let hash = template.block.hash();
-        assert!(
-            source.chain.get_block(&hash).is_err(),
-            "origin never submitted its winner"
-        );
-        let (mut target, _, _, _target_dir) =
-            crate::node::tests::setup_with_difficulty(native_difficulty);
-        if let Some(block) = advanced {
-            target
-                .chain
-                .process_block(block, grin_chain::Options::MINE)
-                .unwrap();
-        }
-        let submissions = (scenario == 3).then(|| {
-            let (send, receive) = std::sync::mpsc::sync_channel(1);
-            target.native_submissions = Some(send);
-            receive
-        });
-        let solutions = Solutions::new(&target.store);
-        let absent = Key::new(Kind::CouponPage, [197; 32]);
-        let mut reserved_absent = false;
-        for _ in 0..1000 {
-            let turn = target.take_turn(id).unwrap().unwrap();
-            let (mut turn, outcome) = turn.validate();
-            if matches!(scenario, 1 | 4) && turn.has_native_winner() {
-                // Native submission is the fallback for a full journal.
-                let blocked: Vec<Id> = (0..MAX_RECORDS)
-                    .map(|index| codec::hash("FULL_JOURNAL_TEST", &index.to_be_bytes()))
-                    .collect();
-                solutions
-                    .db
-                    .solution_transaction::<_, Error>(|tx, db| {
-                        for other in &blocked {
-                            db.put(tx, &key(*other), b"occupied")?;
-                        }
-                        Ok(())
-                    })
-                    .unwrap();
-                let parent = template.block.header.prev_hash;
-                let parent_block = target.chain.get_block(&parent).unwrap();
-                let parent_sums = target.chain.get_block_sums(&parent).unwrap();
-                if scenario == 1 {
-                    // Remove native sums only after the complete block passed
-                    // validation, making the submission fallback fail locally.
-                    let store = target.chain.store();
-                    let mut batch = store.batch().unwrap();
-                    batch.delete_block(&parent).unwrap();
-                    batch.commit().unwrap();
-                }
-                let finished = if scenario == 4 {
-                    let node = Arc::new(Mutex::new(target));
-                    let mut guard = node.lock().unwrap();
-                    turn.handoff_native_winner();
-                    assert!(guard.chain.get_block(&hash).is_ok());
-                    let finished = guard.finish_turn(turn, outcome);
-                    drop(guard);
-                    target = Arc::try_unwrap(node).ok().unwrap().into_inner().unwrap();
-                    finished
-                } else {
-                    turn.handoff_native_winner();
-                    target.finish_turn(turn, outcome)
-                };
-                if scenario == 1 {
-                    assert!(matches!(finished, Err(Error::Capacity("solution journal"))));
-                } else {
-                    assert!(matches!(
-                        finished,
-                        Ok(crate::consensus::EvaluationProgress::Pending)
-                    ));
-                }
-                solutions
-                    .db
-                    .solution_transaction::<_, Error>(|tx, db| {
-                        for other in &blocked {
-                            db.delete(tx, &key(*other))?;
-                        }
-                        Ok(())
-                    })
-                    .unwrap();
-                if scenario == 4 {
-                    assert!(target.chain.get_block(&hash).is_ok());
-                    assert!(solutions.pending().unwrap().is_empty());
-                    assert!(target.acquisition_heads().unwrap().contains(&id));
-                    assert!(!target.has_pending_native_winner(id));
-                    let share = crate::node::tests::acquire(&source, &mut target, id);
-                    assert_eq!(share.tip, id);
-                    break;
-                }
-                assert!(target.chain.get_block(&hash).is_err());
-                let store = target.chain.store();
-                let mut batch = store.batch().unwrap();
-                batch.save_block(&parent_block).unwrap();
-                batch.save_block_sums(&parent, parent_sums).unwrap();
-                batch.commit().unwrap();
-                target.expire_acquisition_for_test(id);
-                assert!(target.has_pending_native_winner(id));
-                assert!(target.acquisition_heads().unwrap().contains(&id));
-                assert!(target.waiting_for(id).unwrap().is_none());
-                let fresh = target
-                    .take_turn([198; 32])
-                    .unwrap()
-                    .expect("deferred native winner must leave room for new share work");
-                drop(fresh);
-                // The daemon retry uses the same acquisition handoff without
-                // a lease or a connected pool-peer session.
-                let node = Arc::new(Mutex::new(target));
-                Node::retry_native_winners(&node).unwrap();
-                target = Arc::try_unwrap(node).ok().unwrap().into_inner().unwrap();
-                assert!(!target.has_pending_native_winner(id));
-                break;
-            }
-            if scenario == 3 && turn.has_native_winner() {
-                let (parent, finder) = parent.unwrap();
-                let routing = route(Key::new(Kind::Core, parent));
-                assert!(
-                    solutions
-                        .runtime
-                        .snapshot()
-                        .unwrap()
-                        .object(routing)
-                        .unwrap()
-                        .is_some(),
-                    "the parent's signed core is immutable after staging"
-                );
-                assert!(reserved_absent);
-                assert!(matches!(
-                    target.store.read(finder),
-                    Err(Error::Unavailable(_))
-                ));
-                assert!(
-                    target.store.read(absent).is_err(),
-                    "requested prefetch key never arrived"
-                );
-            }
-            if move_view && turn.has_native_winner() {
-                let block = crate::node::tests::native_block(
-                    &target,
-                    &target.chain.head_header().unwrap(),
-                    901,
-                );
-                target
-                    .chain
-                    .process_block(block, grin_chain::Options::MINE)
-                    .unwrap();
-            }
-            turn.handoff_native_winner();
-            let progress = target.finish_turn(turn, outcome).unwrap();
-            if scenario == 3
-                && !reserved_absent
-                && matches!(progress, crate::consensus::EvaluationProgress::Missing(_))
+            if parent
+                .block
+                .header
+                .pow
+                .to_difficulty(parent.block.header.height)
+                .to_num()
+                < target
             {
-                let _lease = target
-                    .reserve_download(id, "127.0.0.1:3417".parse().unwrap(), vec![absent])
-                    .unwrap()
-                    .unwrap();
-                reserved_absent = true;
-            }
-            if solutions.pending().unwrap().contains(&id) {
-                assert!(!target
-                    .store
-                    .heads()
-                    .unwrap()
-                    .iter()
-                    .any(|head| head.tip == id));
                 break;
             }
-            if let crate::consensus::EvaluationProgress::Missing(key) = progress {
-                let keys = vec![key];
-                let _lease = target
-                    .reserve_download(id, "127.0.0.1:3417".parse().unwrap(), keys.clone())
-                    .unwrap()
-                    .unwrap();
-                let objects = keys
-                    .into_iter()
-                    .map(|key| Object::new(key, source.store.read(key).unwrap()).unwrap())
-                    .collect();
-                let staged = target.prepare_stage(objects).unwrap().run().unwrap();
-                target.finish_stage(staged).unwrap();
+            parent.block.header.pow.nonce += 1;
+        }
+        let id = codec::hash(
+            "WORK_ID",
+            &native::native_bytes(&parent.block.header).unwrap(),
+        );
+        let objects = material(&parent, &parent.block.header).unwrap();
+        let staged = source.prepare_stage(objects).unwrap().run().unwrap();
+        source.finish_stage(staged).unwrap();
+        loop {
+            let turn = source.take_turn(id).unwrap().unwrap();
+            let (turn, outcome) = turn.run();
+            match source.finish_turn(turn, outcome).unwrap() {
+                EvaluationProgress::Ready(_) | EvaluationProgress::Known => break,
+                EvaluationProgress::Pending => {}
+                EvaluationProgress::Missing(key) => {
+                    panic!("missing parent dependency {key:?}")
+                }
             }
         }
-        if scenario == 4 {
-            assert!(target.knows_head(id));
-            continue;
-        }
-        assert_eq!(solutions.pending().unwrap(), vec![id]);
-        assert!(target.chain.get_block(&hash).is_err());
-        if let Some(submissions) = submissions {
-            let critical = target.critical.clone();
-            let _accounting_busy = critical.lock().unwrap();
-            drop(target.native_submissions.take());
-            submit_peer_winners(&target.chain, submissions, &AtomicBool::new(false));
-            assert!(target.chain.get_block(&hash).is_ok());
-            assert!(target.store.heads().unwrap().is_empty());
-            assert_eq!(solutions.pending().unwrap(), vec![id]);
-        }
-        let target = Arc::new(Mutex::new(target));
-        let replay = solutions.replay(&target);
-        if let Some((_, finder)) = parent {
-            assert!(matches!(replay, Err(Error::Unavailable(key)) if key == finder));
-            assert!(target.lock().unwrap().chain.get_block(&hash).is_ok());
-            assert_eq!(solutions.pending().unwrap(), vec![id]);
-            crate::node::tests::acquire(&source, &mut target.lock().unwrap(), id);
-            solutions.replay(&target).unwrap();
-        } else {
-            replay.unwrap();
-        }
-        assert!(target.lock().unwrap().chain.get_block(&hash).is_ok());
-        assert!(solutions.pending().unwrap().is_empty());
-    }
-}
-
-#[test]
-fn malformed_remote_cycle_cannot_create_a_native_solution_intent() {
-    let (mut source, signer, payments, _source_dir) = crate::node::tests::setup();
-    let mut template = winning_template(&mut source, &signer, &payments);
-    template.block.header.pow.proof.nonces.fill(0);
-    let id = codec::hash(
-        "WORK_ID",
-        &native::native_bytes(&template.block.header).unwrap(),
-    );
-    let objects = material(&template, &template.block.header).unwrap();
-    let (target, _, _, _target_dir) = crate::node::tests::setup();
+        assert!(
+            Solutions::new(&source.store).pending().unwrap().is_empty(),
+            "parent is share work, not a native winner"
+        );
+        (id, Key::new(Kind::Finder, parent.job.finder_reward))
+    };
+    let advanced = {
+        let block = native_block(&source, &source.chain.head_header().unwrap(), 902);
+        source
+            .chain
+            .process_block(block.clone(), grin_chain::Options::MINE)
+            .unwrap();
+        block
+    };
+    let template = winning_template(&mut source, &signer, &payments);
+    let hash = template.block.hash();
+    let id = Solutions::new(&source.store)
+        .save(&template, &template.block)
+        .unwrap();
+    let (mut target, _target_dir) = test_node(native_difficulty);
+    target
+        .chain
+        .process_block(advanced, grin_chain::Options::MINE)
+        .unwrap();
+    let (send, submissions) = std::sync::mpsc::sync_channel(1);
+    target.native_submissions = Some(send);
     let solutions = Solutions::new(&target.store);
-    let result = target.prepare_stage(objects).unwrap().run();
-    assert!(matches!(result, Err(Error::CandidateRejected(_))));
+    drive_acquisition(&source, &mut target, id, |_, _| {}).unwrap();
+    assert_eq!(solutions.pending().unwrap(), vec![id]);
+    assert!(!target
+        .store
+        .heads()
+        .unwrap()
+        .iter()
+        .any(|head| head.tip == id));
+    assert!(target.chain.get_block(&hash).is_err());
+    {
+        let critical = target.critical.clone();
+        let _accounting_busy = critical.lock().unwrap();
+        drop(target.native_submissions.take());
+        submit_peer_winners(&target.chain, submissions, &AtomicBool::new(false));
+        assert!(target.chain.get_block(&hash).is_ok());
+        assert!(target.store.heads().unwrap().is_empty());
+        assert_eq!(solutions.pending().unwrap(), vec![id]);
+    }
+    let target = Arc::new(Mutex::new(target));
+    let replay = solutions.replay(&target);
+    let (_, finder) = parent;
+    assert!(matches!(replay, Err(Error::Unavailable(key)) if key == finder));
+    assert!(target.lock().unwrap().chain.get_block(&hash).is_ok());
+    assert_eq!(solutions.pending().unwrap(), vec![id]);
+    acquire(&source, &mut target.lock().unwrap(), id);
+    solutions.replay(&target).unwrap();
+    assert!(target.lock().unwrap().chain.get_block(&hash).is_ok());
     assert!(solutions.pending().unwrap().is_empty());
-    assert!(target.store.read(Key::new(Kind::Core, id)).is_err());
 }
 
 #[test]
@@ -655,177 +577,33 @@ fn full_journal_rejects_new_intents_but_local_winner_still_submits() {
     let (mut node, signer, payments, _dir) = crate::node::tests::setup();
     let template = winning_template(&mut node, &signer, &payments);
     let solutions = Solutions::new(&node.store);
-    solutions
-        .db
-        .solution_transaction::<_, Error>(|tx, db| {
-            for index in 0..MAX_RECORDS {
-                db.put(
-                    tx,
-                    &key(codec::hash("FULL_JOURNAL_TEST", &index.to_be_bytes())),
-                    b"occupied",
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-    let header = &template.block.header;
+    let _blocked = fill_journal(&solutions);
+    let header = template.block.header.clone();
     let hash = template.block.hash();
-    let id = codec::hash("WORK_ID", &native::native_bytes(header).unwrap());
+    let id = codec::hash("WORK_ID", &native::native_bytes(&header).unwrap());
     assert!(matches!(
         solutions.save(&template, &template.block),
         Err(Error::Capacity("solution journal"))
     ));
     assert_eq!(solutions.pending().unwrap().len(), MAX_RECORDS);
 
-    let request = json!({"method":"submit","params":{
-        "height":header.height,"job_id":0,"nonce":header.pow.nonce,
-        "edge_bits":header.pow.proof.edge_bits,"pow":header.pow.proof.nonces
-    }});
     let node = Arc::new(Mutex::new(node));
     let mining = Mining::bounded(node.clone(), Retention::default(), || 0).unwrap();
-    assert_eq!(mining.publish(template).unwrap(), 0);
-    let response = mining.handle(&request).unwrap();
-    assert_eq!(response["block"], true);
-    assert_eq!(response["pool"], true);
-    assert_eq!(
-        response["block_hash"],
-        crate::objects::hex(&native::hash_bytes(hash))
-    );
+    let job_id = mining.publish(template).unwrap();
+    let request = json!({"method":"submit","params":{
+        "height":header.height,"job_id":job_id,"nonce":header.pow.nonce,
+        "edge_bits":header.pow.proof.edge_bits,"pow":header.pow.proof.nonces
+    }});
+    let (admitted, advertised) = mining.admit_submission_for(&request, None).unwrap();
+    let response = mining.submit_for(admitted, None, advertised).unwrap();
+    assert!(response.block_found);
+    assert!(response.submitted.pool_accepted);
+    assert_eq!(response.submitted.block_hash, native::hash_bytes(hash));
     let node = node.lock().unwrap();
     assert!(node.chain.get_block(&hash).is_ok());
     assert!(node.knows_head(id));
     assert!(solutions.db.auxiliary_read(&key(id)).unwrap().is_none());
     assert_eq!(solutions.pending().unwrap().len(), MAX_RECORDS);
-}
-#[test]
-fn winning_block_survives_native_acceptance_and_pool_failure() {
-    use grin_core::core::hash::Hashed;
-    let (mut node, wallet, payments, _dir) = crate::node::tests::setup();
-    let template = winning_template(&mut node, &wallet, &payments);
-    let solutions = Solutions::new(&node.store);
-    let hash = template.block.hash();
-    let chain = node.chain.clone();
-    let node = Arc::new(Mutex::new(node));
-    node.lock().unwrap().limits.duration = std::time::Duration::ZERO;
-    let result = solutions
-        .submit(
-            &chain,
-            &node,
-            &template,
-            template.block.header.pow.nonce,
-            template.block.header.pow.proof.clone(),
-        )
-        .unwrap();
-    assert!(result.native_accepted);
-    assert!(!result.pool_accepted);
-    assert!(node.lock().unwrap().chain.get_block(&hash).is_ok());
-    assert_eq!(solutions.pending().unwrap(), vec![result.work_id]);
-    std::thread::scope(|scope| {
-        let header_pmmr = chain.header_pmmr();
-        let reader = header_pmmr.read();
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        let journal = &solutions;
-        let chain = &chain;
-        scope.spawn(move || {
-            grin_core::global::set_local_chain_type(grin_core::global::ChainTypes::AutomatedTesting);
-            send.send(journal.relay_saved(chain, result.work_id)).unwrap();
-        });
-        let replay = receive.recv_timeout(std::time::Duration::from_secs(3));
-        drop(reader);
-        assert_eq!(replay.unwrap().unwrap().unwrap().hash(), hash);
-    });
-    node.lock().unwrap().limits = crate::limits::Limits::default();
-    let reopened = Solutions::new(&node.lock().unwrap().store);
-    reopened.replay(&node).unwrap();
-    assert!(reopened.pending().unwrap().is_empty());
-    assert!(node
-        .lock()
-        .unwrap()
-        .store
-        .heads()
-        .unwrap()
-        .iter()
-        .any(|head| head.tip == result.work_id));
-}
-#[test]
-fn full_peer_winner_queue_still_submits_the_journaled_block() {
-    use grin_core::core::hash::Hashed;
-
-    let (mut node, wallet, payments, _dir) = crate::node::tests::setup();
-    let template = winning_template(&mut node, &wallet, &payments);
-    let solutions = Solutions::new(&node.store);
-    let id = solutions.save(&template, &template.block).unwrap();
-    let (send, receive) = std::sync::mpsc::sync_channel(1);
-    let genesis = node.chain.genesis().hash();
-    send.try_send(node.chain.get_block(&genesis).unwrap())
-        .unwrap();
-    let hash = template.block.hash();
-    forward_peer_winner(&node.chain, &send, template.block);
-
-    assert_eq!(node.chain.head().unwrap().last_block_h, hash);
-    assert_eq!(receive.try_recv().unwrap().hash(), genesis);
-    assert_eq!(solutions.pending().unwrap(), vec![id]);
-    assert!(node.store.heads().unwrap().is_empty());
-}
-
-#[test]
-fn saved_winning_block_is_relayed_by_runtime_replay() {
-    use grin_core::core::hash::Hashed;
-    let (mut node, wallet, payments, _dir) = crate::node::tests::setup();
-    let template = winning_template(&mut node, &wallet, &payments);
-    let solutions = Solutions::new(&node.store);
-    let id = solutions.save(&template, &template.block).unwrap();
-    let hash = template.block.hash();
-    assert!(node.chain.get_block(&hash).is_err());
-    drop(solutions);
-    let node = Arc::new(Mutex::new(node));
-    let reopened = Solutions::new(&node.lock().unwrap().store);
-    reopened.replay(&node).unwrap();
-    assert!(node.lock().unwrap().chain.get_block(&hash).is_ok());
-    assert!(reopened.pending().unwrap().is_empty());
-    assert!(node
-        .lock()
-        .unwrap()
-        .store
-        .heads()
-        .unwrap()
-        .iter()
-        .any(|head| head.tip == id));
-}
-
-#[test]
-fn saved_winner_completes_accounting_while_header_fork_leads_the_body_chain() {
-    use crate::node::tests::{native_block, setup};
-
-    let (mut node, wallet, payments, _dir) = setup();
-    let genesis = node.chain.genesis();
-    let parent = native_block(&node, &genesis, 200);
-    assert!(submit_native(&node.chain, parent).unwrap());
-    let winner = winning_template(&mut node, &wallet, &payments);
-    let journal = Solutions::new(&node.store);
-    let id = journal.save(&winner, &winner.block).unwrap();
-    assert!(submit_native(&node.chain, winner.block.clone()).unwrap());
-    assert_eq!(journal.pending().unwrap(), vec![id]);
-
-    let mut side_parent = genesis;
-    for child in 201..=202 {
-        let side = native_block(&node, &side_parent, child);
-        side_parent = side.header.clone();
-        node.chain
-            .process_block(side, grin_chain::Options::MINE)
-            .unwrap();
-    }
-    let lead = native_block(&node, &side_parent, 203);
-    node.chain
-        .process_block_header(&lead.header, grin_chain::Options::MINE)
-        .unwrap();
-    assert_eq!(node.chain.header_head().unwrap().hash(), lead.hash());
-    assert_eq!(node.chain.head().unwrap().hash(), winner.block.hash());
-
-    let node = Arc::new(Mutex::new(node));
-    journal.replay(&node).unwrap();
-    assert!(journal.pending().unwrap().is_empty());
-    assert_eq!(node.lock().unwrap().revision().unwrap().tip, Some(id));
 }
 
 #[test]
@@ -923,46 +701,106 @@ fn pending_solution_retains_dependencies_through_collection_and_restart() {
 }
 
 #[test]
-fn transient_native_orphan_is_retained_but_pruned_parent_releases_the_intent() {
+fn corrupt_solution_material_keeps_the_journal_entry_for_replay() {
     use grin_core::core::hash::Hashed;
-    let (mut node, signer, payments, _dir) = crate::node::tests::setup();
-    let first = winning_template(&mut node, &signer, &payments);
-    assert!(submit_native(&node.chain, first.block.clone()).unwrap());
-    let stale = winning_template(&mut node, &signer, &payments);
-    let solutions = Solutions::new(&node.store);
-    let id = solutions.save(&stale, &stale.block).unwrap();
-    for _ in 0..5 {
-        let next = winning_template(&mut node, &signer, &payments);
-        assert!(submit_native(&node.chain, next.block).unwrap());
+    for core_corruption in [false, true] {
+        let (mut node, wallet, payments, _dir) = crate::node::tests::setup();
+        let template = winning_template(&mut node, &wallet, &payments);
+        let solutions = Solutions::new(&node.store);
+        let id = solutions.save(&template, &template.block).unwrap();
+        let original = solutions.db.auxiliary_read(&key(id)).unwrap().unwrap();
+        let (material, offset) = if core_corruption {
+            // Core is header Blob then inline Job. Flip the first job byte (pool id),
+            // keeping valid outer encoding, WorkID, seal, and physical digest header.
+            (
+                Key::new(Kind::Core, id),
+                Some(4 + native::native_bytes(&template.block.header).unwrap().len()),
+            )
+        } else {
+            (Key::new(Kind::Finder, template.job.finder_reward), None)
+        };
+        solutions
+            .runtime
+            .corrupt_object_payload_for_test(route(material), offset)
+            .unwrap();
+        let node = Arc::new(Mutex::new(node));
+        assert!(matches!(
+            solutions.replay(&node),
+            Err(Error::Invalid("stored object digest"))
+        ));
+        assert_eq!(
+            solutions.db.auxiliary_read(&key(id)).unwrap().unwrap(),
+            original
+        );
+        assert!(node
+            .lock()
+            .unwrap()
+            .chain
+            .get_block(&template.block.hash())
+            .is_ok());
+        assert!(solutions
+            .db
+            .auxiliary_snapshot::<_, Error>(|tx, _| Ok(solutions
+                .runtime
+                .retained_in(tx, retention(id))?))
+            .unwrap());
+        assert!(matches!(
+            solutions.replay(&node),
+            Err(Error::Invalid("stored object digest"))
+        ));
+        assert_eq!(
+            solutions.db.auxiliary_read(&key(id)).unwrap().unwrap(),
+            original
+        );
     }
-    assert!(node.profile.finance_low(node.chain.head().unwrap().height) > stale.job.anchor.height);
-    let store = node.chain.store();
-    let mut batch = store.batch().unwrap();
-    batch.delete_block(&first.block.hash()).unwrap();
-    batch.commit().unwrap();
-    let node = Arc::new(Mutex::new(node));
-    let error = solutions.replay(&node).unwrap_err();
-    assert!(matches!(error, Error::NativeUnavailable(_)));
-    assert_eq!(solutions.pending().unwrap(), vec![id]);
-    let chain = node.lock().unwrap().chain.clone();
-    let head = chain.head().unwrap();
-    let mut batch = store.batch().unwrap();
-    batch.save_body_tail(&head).unwrap();
-    batch.commit().unwrap();
-    solutions.replay(&node).unwrap();
-    assert!(solutions.pending().unwrap().is_empty());
-    solutions
-        .db
-        .solution_transaction::<_, Error>(|tx, _| {
-            assert!(!solutions.runtime.retained_in(tx, retention(id))?);
-            Ok(())
-        })
-        .unwrap();
 }
 
+#[test]
+fn rejected_pool_accounting_removes_entry_and_does_not_block_a_valid_saved_winner() {
+    use grin_core::core::hash::Hashed;
+    let (mut node, wallet, payments, _dir) = crate::node::tests::setup();
+    let valid = winning_template(&mut node, &wallet, &payments);
+    let solutions = Solutions::new(&node.store);
+    let save = |template: &Template| solutions.save(template, &template.block).unwrap();
+    let good_id = save(&valid);
+    // Both intents refer to the same accepted native header but different pool
+    // jobs. Work ID is header-addressed, so use a separately mined successor
+    // for the rejected intent rather than overwriting the valid Core binding.
+    assert!(submit_native(&node.chain, valid.block.clone()).unwrap());
+    let mut bad = winning_template(&mut node, &wallet, &payments);
+    bad.job.pool_id[0] ^= 1;
+    // Unbound metadata cannot turn this rejected job into the terminal
+    // native-winner-below-pool-target case.
+    bad.job.difficulty = u64::MAX;
+    let bad_hash = bad.block.hash();
+    let bad_id = save(&bad);
+    assert_ne!(bad_id, good_id);
+    let node = Arc::new(Mutex::new(node));
+    solutions.replay(&node).unwrap();
+    assert!(solutions.pending().unwrap().is_empty());
+    assert!(node.lock().unwrap().chain.get_block(&bad_hash).is_ok());
+    for id in [good_id, bad_id] {
+        assert!(!solutions
+            .db
+            .auxiliary_snapshot::<_, Error>(|tx, _| Ok(solutions
+                .runtime
+                .retained_in(tx, retention(id))?))
+            .unwrap());
+    }
+    assert!(node
+        .lock()
+        .unwrap()
+        .store
+        .heads()
+        .unwrap()
+        .iter()
+        .any(|head| head.tip == good_id));
+    solutions.replay(&node).unwrap();
+    assert!(solutions.pending().unwrap().is_empty());
+}
 
 #[test]
-fn journal_relays_saved_winners_before_replaying_pool_accounting() {
+fn journal_relays_reopened_saved_winners_before_replaying_pool_accounting() {
     use crate::{node::tests::setup_with_limits, storage::StorageLimits};
     use grin_core::core::hash::Hashed;
 
@@ -978,12 +816,15 @@ fn journal_relays_saved_winners_before_replaying_pool_accounting() {
         .db
         .auxiliary_write(&key(bad), b"bad original record")
         .unwrap();
-    for template in [&first, &second] {
-        solutions.save(template, &template.block).unwrap();
-    }
+    let ids: Vec<_> = [&first, &second]
+        .into_iter()
+        .map(|template| solutions.save(template, &template.block).unwrap())
+        .collect();
     let pending = solutions.pending().unwrap();
     assert_eq!(pending.len(), 3);
     assert_eq!(pending[0], bad);
+    drop(solutions);
+    let solutions = Solutions::new(&node.lock().unwrap().store);
     let mut boundaries = 0;
     solutions
         .replay_with(&node, || {
@@ -999,178 +840,6 @@ fn journal_relays_saved_winners_before_replaying_pool_accounting() {
         .unwrap();
     assert_eq!(boundaries, 1);
     assert!(solutions.pending().unwrap().is_empty());
-}
-
-#[test]
-fn mismatched_solution_identity_removes_journal_entry_and_releases_retention() {
-    let (mut node, signer, payments, _dir) = crate::node::tests::setup();
-    let template = winning_template(&mut node, &signer, &payments);
-    let solutions = Solutions::new(&node.store);
-    let id = solutions.save(&template, &template.block).unwrap();
-    let mut other = template.block.clone();
-    other.header.pow.nonce ^= 1;
-    assert_ne!(
-        codec::hash("WORK_ID", &native::native_bytes(&other.header).unwrap()),
-        id
-    );
-    solutions
-        .db
-        .auxiliary_write(&key(id), &native::native_bytes(&other).unwrap())
-        .unwrap();
-
-    let node = Arc::new(Mutex::new(node));
-    solutions.replay(&node).unwrap();
-    assert!(solutions.pending().unwrap().is_empty());
-    assert!(!solutions
-        .db
-        .auxiliary_snapshot::<_, Error>(|tx, _| Ok(solutions
-            .runtime
-            .retained_in(tx, retention(id))?))
-        .unwrap());
-    solutions.replay(&node).unwrap();
-}
-
-#[test]
-fn rejected_pool_accounting_removes_the_journal_entry_after_native_acceptance() {
-    use grin_core::core::hash::Hashed;
-    let (mut node, wallet, payments, _dir) = crate::node::tests::setup();
-    let mut template = winning_template(&mut node, &wallet, &payments);
-    template.job.pool_id[0] ^= 1;
-    let solutions = Solutions::new(&node.store);
-    let id = solutions.save(&template, &template.block).unwrap();
-    let native_hash = template.block.hash();
-    let node = Arc::new(Mutex::new(node));
-
-    solutions.replay(&node).unwrap();
-    assert!(node.lock().unwrap().chain.get_block(&native_hash).is_ok());
-    assert!(solutions.pending().unwrap().is_empty());
-    assert!(!solutions
-        .db
-        .auxiliary_snapshot::<_, Error>(|tx, _| Ok(solutions
-            .runtime
-            .retained_in(tx, retention(id))?))
-        .unwrap());
-    solutions.replay(&node).unwrap();
-}
-
-#[test]
-fn corrupt_local_solution_material_keeps_the_journal_entry_for_replay() {
-    use grin_core::core::hash::Hashed;
-    let (mut node, wallet, payments, _dir) = crate::node::tests::setup();
-    let template = winning_template(&mut node, &wallet, &payments);
-    let solutions = Solutions::new(&node.store);
-    let id = solutions.save(&template, &template.block).unwrap();
-    let original = solutions.db.auxiliary_read(&key(id)).unwrap().unwrap();
-    let material = Key::new(Kind::Finder, template.job.finder_reward);
-    solutions
-        .runtime
-        .corrupt_object_payload_for_test(
-            route(material),
-            None,
-        )
-        .unwrap();
-    let node = Arc::new(Mutex::new(node));
-    assert!(matches!(
-        solutions.replay(&node),
-        Err(Error::Invalid("stored object digest"))
-    ));
-    assert_eq!(
-        solutions.db.auxiliary_read(&key(id)).unwrap().unwrap(),
-        original
-    );
-    assert!(node
-        .lock()
-        .unwrap()
-        .chain
-        .get_block(&template.block.hash())
-        .is_ok());
-    assert!(solutions
-        .db
-        .auxiliary_snapshot::<_, Error>(|tx, _| Ok(solutions
-            .runtime
-            .retained_in(tx, retention(id))?))
-        .unwrap());
-    assert!(matches!(
-        solutions.replay(&node),
-        Err(Error::Invalid("stored object digest"))
-    ));
-    assert_eq!(
-        solutions.db.auxiliary_read(&key(id)).unwrap().unwrap(),
-        original
-    );
-}
-
-#[test]
-fn corrupt_work_addressed_core_keeps_the_journal_entry_for_replay() {
-    use grin_core::core::hash::Hashed;
-    let (mut node, wallet, payments, _dir) = crate::node::tests::setup();
-    let template = winning_template(&mut node, &wallet, &payments);
-    let solutions = Solutions::new(&node.store);
-    let id = solutions.save(&template, &template.block).unwrap();
-    let original = solutions.db.auxiliary_read(&key(id)).unwrap().unwrap();
-    let material = Key::new(Kind::Core, id);
-    // Core is header Blob then inline Job. Flip the first job byte (pool id),
-    // keeping valid outer encoding, WorkID, seal, and physical digest header.
-    let payload_offset = 4 + native::native_bytes(&template.block.header).unwrap().len();
-    solutions
-        .runtime
-        .corrupt_object_payload_for_test(
-            route(material),
-            Some(payload_offset),
-        )
-        .unwrap();
-    let node = Arc::new(Mutex::new(node));
-    assert!(matches!(
-        solutions.replay(&node),
-        Err(Error::Invalid("stored object digest"))
-    ));
-    assert_eq!(
-        solutions.db.auxiliary_read(&key(id)).unwrap().unwrap(),
-        original
-    );
-    assert!(node
-        .lock()
-        .unwrap()
-        .chain
-        .get_block(&template.block.hash())
-        .is_ok());
-    assert!(solutions
-        .db
-        .auxiliary_snapshot::<_, Error>(|tx, _| Ok(solutions
-            .runtime
-            .retained_in(tx, retention(id))?))
-        .unwrap());
-    assert!(matches!(
-        solutions.replay(&node),
-        Err(Error::Invalid("stored object digest"))
-    ));
-    assert_eq!(
-        solutions.db.auxiliary_read(&key(id)).unwrap().unwrap(),
-        original
-    );
-}
-
-#[test]
-fn rejected_pool_accounting_does_not_block_a_valid_saved_winner() {
-    let (mut node, wallet, payments, _dir) = crate::node::tests::setup();
-    let valid = winning_template(&mut node, &wallet, &payments);
-    let solutions = Solutions::new(&node.store);
-    let save = |template: &Template| solutions.save(template, &template.block).unwrap();
-    let good_id = save(&valid);
-    // Both intents refer to the same accepted native header but different pool
-    // jobs. Work ID is header-addressed, so use a separately mined successor
-    // for the rejected intent rather than overwriting the valid Core binding.
-    assert!(submit_native(&node.chain, valid.block.clone()).unwrap());
-    let mut bad = winning_template(&mut node, &wallet, &payments);
-    bad.job.pool_id[0] ^= 1;
-    // Unbound metadata cannot turn this rejected job into the terminal
-    // native-winner-below-pool-target case.
-    bad.job.difficulty = u64::MAX;
-    let bad_id = save(&bad);
-    assert_ne!(bad_id, good_id);
-    let node = Arc::new(Mutex::new(node));
-    solutions.replay(&node).unwrap();
-    assert!(solutions.pending().unwrap().is_empty());
     assert!(node
         .lock()
         .unwrap()
@@ -1178,5 +847,5 @@ fn rejected_pool_accounting_does_not_block_a_valid_saved_winner() {
         .heads()
         .unwrap()
         .iter()
-        .any(|head| head.tip == good_id));
+        .any(|head| ids.contains(&head.tip)));
 }

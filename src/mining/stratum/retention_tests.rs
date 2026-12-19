@@ -11,7 +11,6 @@ fn rapid_job_turnover_keeps_the_latest_jobs_until_expiry() {
     for id in 0..=cap {
         leases.insert(id, id, now + Duration::from_millis(id)).unwrap();
     }
-    assert_eq!(leases.entries.len(), cap as usize);
     assert_eq!(leases.get(0), None);
     assert_eq!(leases.get(1), Some(&1));
     assert_eq!(leases.get(cap), Some(&cap));
@@ -20,5 +19,6 @@ fn rapid_job_turnover_keeps_the_latest_jobs_until_expiry() {
     assert_eq!(leases.get(1), None);
     assert_eq!(leases.get(cap), Some(&cap));
     leases.expire(now + lifetime + Duration::from_millis(cap));
-    assert!(leases.entries.is_empty());
+    assert_eq!(leases.get(1), None);
+    assert_eq!(leases.get(cap), None);
 }

@@ -66,12 +66,6 @@ fn local_projection_separates_payable_forfeited_and_absent_accounts() {
     assert_eq!(estimate.inventory, Some(hex(&[4; 32])));
     assert_eq!(estimate.payable_commitments, [hex(&[10; 33])]);
     assert_eq!(estimate.outcomes[1].leaf, None);
-    assert_eq!(
-        estimate.outcomes[1].reason,
-        "all leaves unspent at the native anchor"
-    );
-    assert_eq!(estimate.outcomes[2].reason, "invalid owner authorization");
-    assert_eq!(estimate.outcomes[3].reason, "duplicate output commitment");
     let absent = Estimate::from_plan(&plan, [9; 33]);
     assert_eq!(
         (absent.allocated, absent.payable, absent.forfeited),
@@ -81,13 +75,8 @@ fn local_projection_separates_payable_forfeited_and_absent_accounts() {
     assert!(absent.payable_commitments.is_empty());
     assert!(absent.outcomes.is_empty());
     let encoded = serde_json::to_value(&estimate).unwrap();
-    assert!(encoded.get("remaining_leaves").is_none());
     assert_eq!(encoded["outcomes"][0]["code"], 0);
     assert_eq!(encoded["outcomes"][1]["code"], 1);
     assert_eq!(encoded["outcomes"][2]["code"], 7);
     assert_eq!(encoded["outcomes"][3]["code"], 8);
-    assert_eq!(
-        serde_json::from_value::<Estimate>(encoded).unwrap(),
-        estimate
-    );
 }

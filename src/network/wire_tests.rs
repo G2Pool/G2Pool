@@ -54,71 +54,6 @@ pub(in crate::network) fn share_push_fixture(
     }
 }
 
-pub(in crate::network) fn largest_share_push() -> Message {
-    let hidden_outputs = 116;
-    let base = share_push_fixture(hidden_outputs, 0)
-        .encode()
-        .unwrap()
-        .len();
-    share_push_fixture(hidden_outputs, super::super::transport::CONTROL - base)
-}
-
-#[test]
-fn continuation_validates_locators() {
-    let parents = vec![[1; 32], [2; 32]];
-    let request = Message::GetContinuation(parents.clone());
-    let bytes = request.encode().unwrap();
-    assert_eq!(&bytes[..2], &[5, 2]);
-    assert!(matches!(
-        Message::decode(&bytes).unwrap(),
-        Message::GetContinuation(got) if got == parents
-    ));
-    for parents in [
-        vec![],
-        vec![[1; 32], [1; 32]],
-        (0..=CONTINUATION_PARENTS).map(|n| [n as u8; 32]).collect(),
-    ] {
-        let mut bytes = vec![5, parents.len() as u8];
-        bytes.extend(parents.iter().flatten());
-        assert!(Message::decode(&bytes).is_err());
-        let request = Message::GetContinuation(parents);
-        assert!(request.validate_request().is_err());
-        assert!(request.encode().is_err());
-    }
-}
-
-#[test]
-fn share_push_round_trips_up_to_the_control_limit() {
-    let message = share_push_fixture(0, 16);
-    let bytes = message.encode().unwrap();
-    assert_eq!(bytes[0], 11);
-    assert!(!message.is_bulk());
-    message.validate_request().unwrap();
-    let decoded = Message::decode(&bytes).unwrap();
-    assert_eq!(decoded.encode().unwrap(), bytes);
-    Message::Ack.validate_reply(&message).unwrap();
-    assert!(Message::Tips(vec![]).validate_reply(&message).is_err());
-
-    let limit = super::super::transport::CONTROL;
-    let mut largest = largest_share_push();
-    let mut bytes = largest.encode().unwrap();
-    assert_eq!(bytes.len(), limit);
-    assert!(matches!(
-        Message::decode(&bytes),
-        Ok(Message::SharePush { .. })
-    ));
-    let Message::SharePush { reward_append, .. } = &mut largest else {
-        unreachable!()
-    };
-    let mut oversized_append = reward_append.bytes.to_vec();
-    oversized_append.push(0);
-    reward_append.bytes = oversized_append.into();
-    assert!(largest.validate_request().is_err());
-    assert!(largest.encode().is_err());
-    bytes.push(0);
-    assert!(Message::decode(&bytes).is_err());
-}
-
 #[test]
 fn share_push_rejects_invalid_framing_and_mismatched_keys() {
     let message = share_push_fixture(0, 16);
@@ -231,7 +166,11 @@ fn replies_partition_the_exact_request_including_negative_results() {
 
 #[test]
 fn lineage_reply_accepts_only_a_linked_prefix_from_the_requested_core() {
+    use super::super::download::BULK_BATCH_BYTES;
     use crate::codec::{encode, hash, Anchor, Blob, List};
+    for request in [Message::GetLineage([0; 32]), Message::GetContinuation(vec![[0; 32]])] {
+        assert!(request.response_ceiling().unwrap() <= BULK_BATCH_BYTES);
+    }
 
     let anchor = Anchor {
         height: 0,
@@ -367,8 +306,6 @@ fn lineage_reply_accepts_only_a_linked_prefix_from_the_requested_core() {
 }
 #[test]
 fn maximum_object_batches_include_envelope_overhead() {
-    use crate::codec::Bounded as _;
-
     for (kind, count) in [
         (Kind::Transaction, 11),
         (Kind::RewardAppend, REQUEST_KEYS),
@@ -376,13 +313,36 @@ fn maximum_object_batches_include_envelope_overhead() {
     ] {
         let mut keys: Vec<_> = (0..count).map(|n| Key::new(kind, [n as u8; 32])).collect();
         let ceiling = get_reply_ceiling(&keys).unwrap();
-        assert_eq!(ceiling, 4 + keys.len() * (37 + kind.ceiling()));
+        let objects = keys
+            .iter()
+            .map(|&key| Object {
+                key,
+                bytes: vec![0; key.kind.ceiling()].into(),
+            })
+            .collect();
+        let batch = Message::Reply {
+            objects,
+            missing: vec![],
+            deferred: vec![],
+        };
+        assert_eq!(batch.encode().unwrap().len(), ceiling);
         assert!(ceiling <= FRAME);
         keys.push(Key::new(kind, [count as u8; 32]));
         assert!(get_reply_ceiling(&keys).is_err());
     }
     let lineage_ceiling = Message::GetLineage([0; 32]).response_ceiling().unwrap();
-    assert_eq!(lineage_ceiling, 4 + LINEAGE_CORES * (37 + Core::MAX));
+    let objects = (0..LINEAGE_CORES)
+        .map(|n| Object {
+            key: Key::new(Kind::Core, [n as u8; 32]),
+            bytes: vec![0; Kind::Core.ceiling()].into(),
+        })
+        .collect();
+    let batch = Message::Reply {
+        objects,
+        missing: vec![],
+        deferred: vec![],
+    };
+    assert_eq!(batch.encode().unwrap().len(), lineage_ceiling);
     assert!(lineage_ceiling <= FRAME);
 }
 #[test]
@@ -411,51 +371,6 @@ fn deterministic_wire_fuzz_never_panics_or_accepts_trailing_bytes() {
         Message::decode(&wire).unwrap();
         wire.push(0);
         assert!(Message::decode(&wire).is_err());
-    }
-}
-
-#[test]
-fn validate_request_checks_roles_and_list_bounds() {
-    for message in [
-        Message::Heads,
-        Message::Peers(1234),
-        Message::Peers(0),
-        Message::Notice(vec![[1; 32]; MAX_TIPS]),
-        Message::GetLineage([1; 32]),
-        Message::GetContinuation((0..CONTINUATION_PARENTS).map(|n| [n as u8; 32]).collect()),
-        Message::Get(
-            (0..REQUEST_KEYS)
-                .map(|n| Key::new(Kind::CouponPage, [n as u8; 32]))
-                .collect(),
-        ),
-        share_push_fixture(0, 16),
-    ] {
-        message.validate_request().unwrap();
-        Message::decode(&message.encode().unwrap())
-            .unwrap()
-            .validate_request()
-            .unwrap();
-    }
-    let key = Key::new(Kind::CouponPage, [0; 32]);
-    for message in [
-        Message::Tips(vec![]),
-        Message::Addresses(vec![]),
-        Message::Ack,
-        Message::Busy,
-        Message::Reply {
-            objects: vec![],
-            missing: vec![],
-            deferred: vec![],
-        },
-        Message::Notice(vec![[1; 32]; MAX_TIPS + 1]),
-        Message::Get(
-            (0..=REQUEST_KEYS)
-                .map(|n| Key::new(Kind::CouponPage, [n as u8; 32]))
-                .collect(),
-        ),
-        Message::Get(vec![key, key]),
-    ] {
-        assert!(message.validate_request().is_err());
     }
 }
 

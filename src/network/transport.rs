@@ -323,11 +323,6 @@ impl Handle {
         self.connection(normalize(address), None).map(|peer| peer.id)
     }
 
-    #[cfg(test)]
-    pub(super) fn listen_port(&self) -> u16 {
-        self.server.listen_port
-    }
-
     pub(super) fn inbound_generation(&self, address: SocketAddr) -> Option<ConnectionId> {
         guard(&self.inbound).get(&normalize(address)).copied()
     }
@@ -543,21 +538,6 @@ impl Handle {
         }
         self.attach(socket, address, false, slot)
     }
-
-    #[cfg(test)]
-    pub(super) fn request(
-        &self,
-        address: SocketAddr,
-        pinned: Option<ConnectionId>,
-        message: Message,
-        lifetime: &Arc<()>,
-        stop: &AtomicBool,
-    ) -> Result<Packet> {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?
-            .block_on(self.request_async(address, pinned, message, lifetime, stop))
-    }
 }
 
 type DialGate = Weak<tokio::sync::Mutex<()>>;
@@ -575,31 +555,6 @@ struct Server {
     chain_type: grin_core::global::ChainTypes,
     serving: Arc<Semaphore>,
     dialing: Mutex<BTreeMap<SocketAddr, DialGate>>,
-}
-
-#[cfg(test)]
-pub(super) fn start(
-    addresses: &[SocketAddr],
-    node: Arc<Mutex<Node>>,
-    stop: Arc<AtomicBool>,
-    max_inbound: usize,
-) -> Result<(Handle, std::thread::JoinHandle<Result<()>>)> {
-    let kind = super::chain_type(&node)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(4)
-        .build()?;
-    let (handle, workers) = start_on(runtime.handle(), addresses, node, stop, max_inbound)?;
-    let worker = std::thread::spawn(move || {
-        grin_core::global::set_local_chain_type(kind);
-        runtime.block_on(async {
-            for worker in workers {
-                worker.await.map_err(|_| Error::Invalid("pool listener panicked"))?;
-            }
-            Ok(())
-        })
-    });
-    Ok((handle, worker))
 }
 
 pub(super) fn start_on(

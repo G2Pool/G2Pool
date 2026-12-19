@@ -291,8 +291,6 @@ pub(crate) struct OutputHistory {
     blocks: imbl::OrdMap<u64, Arc<OutputDelta>>,
     current_head: Option<Anchor>,
     current: imbl::OrdMap<Point, bool>,
-    #[cfg(test)]
-    current_reads: usize,
 }
 
 impl OutputHistory {
@@ -629,56 +627,12 @@ impl<'a> View<'a> {
             grin_chain::store::DifficultyIter::from(parent.hash(), self.chain.store()),
         )
     }
-    #[cfg(test)]
-    pub fn unspent(&self, a: &Anchor, c: secp::pedersen::Commitment) -> Result<bool> {
-        Ok(self.unspent_many(a, &[c])?[0])
-    }
     pub fn unspent_many(
         &self,
         a: &Anchor,
         commitments: &[secp::pedersen::Commitment],
     ) -> Result<Vec<bool>> {
         self.unspent_groups(&[(a, commitments)], &mut OutputHistory::default())
-    }
-    #[cfg(test)]
-    fn rewind_unspent_for_test(
-        &self,
-        a: &Anchor,
-        commitments: &[secp::pedersen::Commitment],
-    ) -> Result<Vec<bool>> {
-        self.check()?;
-        let parent = self.anchor(a)?;
-        self.history(a)?;
-        let hh = self.chain.header_pmmr();
-        let th = self.chain.txhashset();
-        let result = {
-            let mut headers = hh.write();
-            let mut tree = th.write();
-            txhashset::extending_readonly(&mut headers, &mut tree, |ext, batch| {
-                pipe::rewind_and_apply_fork(&parent, ext, batch, &|_| Ok(()))?;
-                commitments
-                    .iter()
-                    .map(|c| match batch.get_output_pos_height(c)? {
-                        None => Ok(false),
-                        Some(pos) => {
-                            let output = ext
-                                .extension
-                                .utxo_view(ext.header_extension)
-                                .get_unspent_output_at(pos.pos - 1)?;
-                            if output.commitment() != *c {
-                                return Err(grin_chain::Error::Other(
-                                    "historical index mismatch".into(),
-                                ));
-                            }
-                            Ok(true)
-                        }
-                    })
-                    .collect::<std::result::Result<Vec<_>, grin_chain::Error>>()
-            })
-            .map_err(unavailable)?
-        };
-        self.check()?;
-        Ok(result)
     }
     /// Return membership in request order, walking the pinned body chain once.
     pub(crate) fn unspent_groups(
@@ -1054,10 +1008,6 @@ impl<'a> View<'a> {
                 if let Some(&unspent) = history.current.get(&commitment.0) {
                     result.push(unspent);
                     continue;
-                }
-                #[cfg(test)]
-                {
-                    history.current_reads += 1;
                 }
                 let entry = store
                     .get_output_pos_height(commitment)
@@ -1553,13 +1503,6 @@ impl Work {
     pub(crate) fn meets_native_target(&self) -> bool {
         self.header.pow.to_difficulty(self.header.height).to_num() >= self.native_target
     }
-    #[cfg(test)]
-    pub fn verify(bytes: &[u8], view: &View<'_>) -> Result<Self> {
-        let core: Core = decode(bytes).map_err(candidate_data_error)?;
-        let work_id = core.work_id();
-        Self::verify_core(core, work_id, view)
-    }
-
     fn verify_keyed(bytes: &[u8], expected: Id, view: &View<'_>) -> Result<Self> {
         // Check routing before decoding the inline candidate job.
         if Core::encoded_work_id(bytes).map_err(candidate_data_error)? != expected {

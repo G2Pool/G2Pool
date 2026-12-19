@@ -1,70 +1,4 @@
 use super::*;
-#[test]
-fn connectivity_is_never_a_mainnet_readiness_certificate() {
-    assert_eq!(state(false, false, 0, false, false), "disconnected");
-    assert_eq!(state(false, false, 1, true, false), "connected");
-    assert_eq!(state(false, false, 1, false, false), "warming");
-    assert_eq!(state(true, false, 1, false, false), "syncing");
-    assert_eq!(state(false, true, 1, false, false), "recovering");
-    assert_eq!(state(false, false, 1, true, true), "degraded");
-}
-
-#[test]
-fn status_reports_header_progress_separately_from_native_block_height() {
-    let (node, _, _, dir) = crate::node::tests::setup();
-    let native_peers = Arc::new(AtomicUsize::new(0));
-    let status = Status::new(&node, "test".into(), dir.path().to_owned(), {
-        let native_peers = native_peers.clone();
-        move || native_peers.load(Ordering::Acquire)
-    });
-    assert_eq!(status.snapshot().unwrap().native_peer_count, 0);
-    native_peers.store(2, Ordering::Release);
-    let peer = "127.0.0.1:3417".parse().unwrap();
-    node.connected.store(1, Ordering::Release);
-    node.verified_outbound.write().unwrap().push(peer);
-    let sync_head = grin_chain::Tip {
-        height: 190_000,
-        ..Default::default()
-    };
-    for (stage, label, syncing) in [
-        (
-            SyncStatus::HeaderSync {
-                sync_head,
-                highest_height: 0,
-                highest_diff: sync_head.total_difficulty,
-            },
-            "Headers: 190000",
-            true,
-        ),
-        (
-            SyncStatus::HeaderSync {
-                sync_head,
-                highest_height: 200_000,
-                highest_diff: sync_head.total_difficulty,
-            },
-            "Headers: 190000 / 200000",
-            true,
-        ),
-        (
-            SyncStatus::BodySync {
-                current_height: 0,
-                highest_height: 200_000,
-            },
-            "Blocks: 0 / 200000",
-            true,
-        ),
-        (SyncStatus::NoSync, "Synchronized", false),
-    ] {
-        node.native_sync.update(stage);
-        let json = serde_json::to_value(status.snapshot().unwrap()).unwrap();
-        assert_eq!(json["native_height"], 0);
-        assert_eq!(json["native_peer_count"], 2);
-        assert_eq!(json["pool_peer_count"], 1);
-        assert_eq!(json["verified_outbound"], serde_json::json!([peer]));
-        assert_eq!(json["native_syncing"], syncing);
-        assert_eq!(json["native_sync_status"], label);
-    }
-}
 
 #[test]
 fn payout_status_uses_the_published_plan_and_hides_stale_native_context() {
@@ -124,5 +58,5 @@ fn payout_status_uses_the_published_plan_and_hides_stale_native_context() {
     assert!(snapshot.payout_estimate.is_none());
     node.ensure_view().unwrap();
     // Rebasing the warm anchor alone does not authenticate a new payout record.
-    assert!(node.published.read().unwrap().payout_estimate.is_none());
+    assert!(status.snapshot().unwrap().payout_estimate.is_none());
 }

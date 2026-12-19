@@ -24,7 +24,7 @@ pub(super) struct Acquisition {
     pub(super) waiting: Option<AcquisitionWait>,
     reseed_on_resume: bool,
     yielded: bool,
-    native_retry_at: Instant,
+    pub(super) native_retry_at: Instant,
     native_retry_delay: Duration,
     pub(super) last_progress: Instant,
     pub(super) owner: Arc<()>,
@@ -95,7 +95,7 @@ pub(crate) struct Turn {
     tip: Id,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     expected: Revision,
-    task: Acquisition,
+    pub(super) task: Acquisition,
     source: Option<crate::storage::ReadSource>,
     chain: Arc<Chain>,
     solutions: crate::mining::submission::Solutions,
@@ -123,10 +123,6 @@ impl Turn {
             )
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_native_winner(&self) -> bool {
-        self.task.session.native_winner().is_some()
-    }
     pub(crate) fn run(self) -> (Self, Result<EvaluationProgress>) {
         let (mut turn, outcome) = self.validate();
         turn.handoff_native_winner();
@@ -316,17 +312,6 @@ impl Node {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn assert_waiting_index_consistent(&self) {
-        let mut expected = BTreeMap::<Key, BTreeSet<Id>>::new();
-        for (&tip, task) in &self.tasks {
-            if let Some(AcquisitionWait::Object(key)) = task.waiting {
-                expected.entry(key).or_default().insert(tip);
-            }
-        }
-        assert_eq!(self.waiting_keys, expected);
-    }
-
     fn acquisition_satisfied(&self, tip: Id, task: &Acquisition, view: &View<'_>) -> Result<bool> {
         if self.best.is_some() && self.revision()?.anchor == view.head && self.knows_head(tip) {
             return Ok(true);
@@ -506,11 +491,6 @@ impl Node {
         self.insert_task(tip, task);
         Ok(())
     }
-    #[cfg(test)]
-    pub(crate) fn prepare_ordinary_acquisition(&mut self, tip: Id) -> Result<()> {
-        self.prepare_acquisition(tip, false, false, false).map(|_| ())
-    }
-
     fn prepare_acquisition(
         &mut self,
         tip: Id,
@@ -629,10 +609,6 @@ impl Node {
         Ok(None)
     }
 
-    #[cfg(test)]
-    pub(crate) fn take_turn(&mut self, tip: Id) -> Result<Option<Turn>> {
-        self.take_turn_inner(tip, false, None)
-    }
     fn evaluation_deferred(&self, tip: Id) -> bool {
         self.evaluation_retry
             .get(&tip)
@@ -760,7 +736,7 @@ impl Node {
         self.prepare_recovery()?.map(Some).ok_or(Error::View)
     }
 
-    fn take_turn_inner(
+    pub(super) fn take_turn_inner(
         &mut self,
         tip: Id,
         critical: bool,
@@ -1286,16 +1262,6 @@ impl Node {
             .into_iter()
             .collect())
     }
-    #[cfg(test)]
-    pub(crate) fn active_acquisition_pins(&self) -> Vec<Id> {
-        self.store.pins().tips()
-    }
-    #[cfg(test)]
-    pub(crate) fn expire_acquisition_for_test(&mut self, tip: Id) {
-        if let Some(task) = self.tasks.get_mut(&tip) {
-            task.deadline = 0;
-        }
-    }
     pub(crate) fn has_pending_native_winner(&self, tip: Id) -> bool {
         self.tasks
             .get(&tip)
@@ -1334,31 +1300,8 @@ impl Node {
         }
         failure.map_or(Ok(()), Err)
     }
-    #[cfg(test)]
-    pub(crate) fn waiting_for(&mut self, tip: Id) -> Result<Option<Key>> {
-        self.release_abandoned();
-        if self.has_pending_native_winner(tip) {
-            return Ok(None);
-        }
-        self.ensure_view()?;
-        self.waiting_dependency(tip)
-    }
-
-    fn waiting_dependency(&mut self, tip: Id) -> Result<Option<Key>> {
-        let missing = self.indexed_dependency(tip);
-        // Unit fixtures can write directly to the store and bypass the index.
-        #[cfg(test)]
-        if let Some(key) = missing {
-            match self.store.byte_length(key) {
-                Ok(_) => {
-                    self.wake_waiting_keys([key]);
-                    return Ok(None);
-                }
-                Err(Error::Unavailable(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(missing)
+    pub(super) fn waiting_dependency(&mut self, tip: Id) -> Result<Option<Key>> {
+        Ok(self.indexed_dependency(tip))
     }
 
     fn indexed_dependency(&self, tip: Id) -> Option<Key> {

@@ -164,22 +164,11 @@ fn submission_result(
     }
 }
 impl Solutions {
-    #[cfg(test)]
-    pub(crate) fn discard_test_intents(&self) -> Result<()> {
-        for id in self.pending()? {
-            self.done(id)?;
-        }
-        Ok(())
-    }
     pub(crate) fn new(store: &Store) -> Self {
         Self {
             db: store.database(),
             runtime: store.runtime(),
         }
-    }
-    #[cfg(test)]
-    fn save(&self, template: &Template, block: &Block) -> Result<Id> {
-        self.save_local(template, block, |_| {})
     }
 
     fn save_local(
@@ -304,19 +293,6 @@ impl Solutions {
             })
             .collect()
     }
-    #[cfg(test)]
-    pub(crate) fn submit(
-        &self,
-        chain: &grin_chain::Chain,
-        node: &Arc<Mutex<Node>>,
-        template: &Template,
-        nonce: u64,
-        proof: Proof,
-    ) -> Result<Submitted> {
-        self.submit_verified(chain, node, VerifiedProof::new(template, nonce, proof)?)
-            .map(|(submitted, _)| submitted)
-    }
-
     pub(super) fn submit_verified(
         &self,
         chain: &grin_chain::Chain,
@@ -398,10 +374,6 @@ impl Solutions {
             }
         }
         Ok((submitted, block_found))
-    }
-    #[cfg(test)]
-    pub(crate) fn replay(&self, node: &Arc<Mutex<Node>>) -> Result<()> {
-        self.replay_with(node, || Ok(()))
     }
     pub(crate) fn replay_with(
         &self,

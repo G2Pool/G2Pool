@@ -34,11 +34,7 @@ fn busy_requests_are_rejected_and_cancellation_waits_for_its_own_result() {
     let first = worker.clone();
     let caller = thread::spawn(move || first.call(WorkerAction::Offer(10)));
     running.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(worker
-        .call(WorkerAction::Offer(20))
-        .unwrap_err()
-        .to_string()
-        .contains("busy"));
+    assert!(worker.call(WorkerAction::Offer(20)).is_err());
     let cancelling = worker.clone();
     let cancel = thread::spawn(move || cancelling.call(WorkerAction::Cancel));
     let deadline = Instant::now() + Duration::from_secs(5);

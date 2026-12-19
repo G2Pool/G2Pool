@@ -1,4 +1,8 @@
 use super::*;
+use super::{
+    acquisition::Turn,
+    staging::Stage,
+};
 use crate::{
     consensus::{Evaluation, Validator},
     mining::Template,
@@ -21,16 +25,77 @@ mod fork_choice_tests;
 mod pressure_tests;
 mod recovery_tests;
 
-pub(crate) use admission_tests::speculative_tip_screening_precedes_peer_work_and_acquisition_pins;
-
 pub(crate) fn synchronized() -> Arc<grin_chain::SyncState> {
     let state = Arc::new(grin_chain::SyncState::new());
     state.reset();
     state
 }
 
-pub(crate) fn assert_waiting_index_consistent(node: &Node) {
-    node.assert_waiting_index_consistent();
+fn default_genesis() -> &'static Block {
+    static GENESIS: std::sync::OnceLock<Block> = std::sync::OnceLock::new();
+    GENESIS.get_or_init(|| pow::mine_genesis_block().unwrap())
+}
+
+pub(crate) fn test_chain(
+    difficulty: Option<u64>,
+) -> (Arc<Chain>, Profile, tempfile::TempDir) {
+    global::set_local_chain_type(ChainTypes::AutomatedTesting);
+    let dir = tempfile::tempdir().unwrap();
+    let mut genesis = default_genesis().clone();
+    if let Some(difficulty) = difficulty {
+        // Genesis is the trusted native-network parameter. Its difficulty also
+        // supplies Grin's padded pre-genesis retarget history.
+        genesis.header.pow.total_difficulty = Difficulty::from_num(difficulty);
+    }
+    let chain = Arc::new(
+        Chain::init(
+            dir.path().join("grin").to_str().unwrap().to_owned(),
+            Arc::new(grin_chain::types::NoopAdapter {}),
+            genesis,
+            pow::verify_size,
+            false,
+            None,
+        )
+        .unwrap(),
+    );
+    if difficulty.is_some() {
+        // Grin's absent-PIBD fallback uses the standard network genesis.
+        // Custom trusted test genesis needs its own explicit native head.
+        let native_store = chain.store();
+        let mut batch = native_store.batch().unwrap();
+        batch.save_pibd_head(&chain.genesis().into()).unwrap();
+        batch.commit().unwrap();
+    }
+    let profile = Profile::new(
+        crate::native::hash_bytes(chain.genesis().hash()),
+        ChainTypes::AutomatedTesting,
+        &crate::pool::Pool::alpha(),
+    );
+    (chain, profile, dir)
+}
+
+pub(crate) fn test_node_with_limits(
+    difficulty: Option<u64>,
+    storage: StorageLimits,
+) -> (Node, tempfile::TempDir) {
+    let (chain, profile, dir) = test_chain(difficulty);
+    let store = Store::open(&dir.path().join("pool"), profile.pool_id, storage).unwrap();
+    let node = Node::start(chain, profile, store, Limits::default(), synchronized()).unwrap();
+    (node, dir)
+}
+
+pub(crate) fn test_node(difficulty: Option<u64>) -> (Node, tempfile::TempDir) {
+    test_node_with_limits(difficulty, StorageLimits::default())
+}
+
+pub(crate) fn peer_node(
+    chain: Arc<Chain>,
+    profile: Profile,
+    limits: Limits,
+    dir_path: &std::path::Path,
+) -> Node {
+    let store = Store::open(dir_path, profile.pool_id, StorageLimits::default()).unwrap();
+    Node::start(chain, profile, store, limits, synchronized()).unwrap()
 }
 
 pub(crate) fn setup() -> (
@@ -68,52 +133,16 @@ pub(crate) fn setup_with_limits(
     crate::wallet::payments::Payments<crate::wallet::payments::tests::Offline>,
     tempfile::TempDir,
 ) {
-    global::set_local_chain_type(ChainTypes::AutomatedTesting);
-    let dir = tempfile::tempdir().unwrap();
-    let mut genesis = pow::mine_genesis_block().unwrap();
-    if let Some(difficulty) = difficulty {
-        // Genesis is the trusted native-network parameter. Its difficulty also
-        // supplies Grin's padded pre-genesis retarget history.
-        genesis.header.pow.total_difficulty = Difficulty::from_num(difficulty);
-    }
-    let chain = Arc::new(
-        Chain::init(
-            dir.path().join("grin").to_str().unwrap().to_owned(),
-            Arc::new(grin_chain::types::NoopAdapter {}),
-            genesis,
-            pow::verify_size,
-            false,
-            None,
-        )
-        .unwrap(),
-    );
-    if difficulty.is_some() {
-        // Grin's absent-PIBD fallback uses the standard network genesis.
-        // Custom trusted test genesis needs its own explicit native head.
-        let native_store = chain.store();
-        let mut batch = native_store.batch().unwrap();
-        batch.save_pibd_head(&chain.genesis().into()).unwrap();
-        batch.commit().unwrap();
-    }
-    let profile = Profile::new(
-        crate::native::hash_bytes(chain.genesis().hash()),
-        ChainTypes::AutomatedTesting,
-        &crate::pool::Pool::alpha(),
-    );
+    let (mut node, dir) = test_node_with_limits(difficulty, storage);
     let payments = crate::wallet::payments::Payments::create(
         dir.path(),
         crate::wallet::payments::tests::Offline,
     )
     .unwrap();
     let wallet = payments.signer().unwrap();
-    let mut store = Store::open(&dir.path().join("pool"), profile.pool_id, storage).unwrap();
-    store.bind_wallet(wallet.account()).unwrap();
-    (
-        Node::start(chain, profile, store, Limits::default(), synchronized()).unwrap(),
-        wallet,
-        payments,
-        dir,
-    )
+    node.store.bind_wallet(wallet.account()).unwrap();
+    node.publish_snapshot().unwrap();
+    (node, wallet, payments, dir)
 }
 
 pub(crate) fn prepare_template(
@@ -130,6 +159,31 @@ pub(crate) fn prepare_template(
         .finish(node)
 }
 
+pub(crate) fn chain_block(chain: &Chain, parent: &BlockHeader, child: u32) -> Block {
+    chain_block_after(chain, parent, child, 60)
+}
+
+fn chain_block_after(chain: &Chain, parent: &BlockHeader, child: u32, seconds: i64) -> Block {
+    let (keychain, path) = native_reward_key(child);
+    let reward = reward::output(&keychain, &ProofBuilder::new(&keychain), &path, 0, false).unwrap();
+    let target = grin_core::consensus::next_difficulty(
+        parent.height + 1,
+        grin_chain::store::DifficultyIter::from(parent.hash(), chain.store()),
+    );
+    let mut block = Block::new(parent, &[], target.difficulty, reward).unwrap();
+    block.header.timestamp = parent.timestamp + chrono::Duration::seconds(seconds);
+    block.header.pow.secondary_scaling = target.secondary_scaling;
+    chain.set_txhashset_roots(&mut block).unwrap();
+    pow::pow_size(
+        &mut block.header,
+        target.difficulty,
+        global::proofsize(),
+        global::min_edge_bits(),
+    )
+    .unwrap();
+    block
+}
+
 pub(crate) fn native_block(node: &Node, parent: &BlockHeader, child: u32) -> Block {
     native_block_after(node, parent, child, 60)
 }
@@ -140,24 +194,7 @@ pub(crate) fn native_block_after(
     child: u32,
     seconds: i64,
 ) -> Block {
-    let (keychain, path) = native_reward_key(child);
-    let reward = reward::output(&keychain, &ProofBuilder::new(&keychain), &path, 0, false).unwrap();
-    let target = grin_core::consensus::next_difficulty(
-        parent.height + 1,
-        grin_chain::store::DifficultyIter::from(parent.hash(), node.chain.store()),
-    );
-    let mut block = Block::new(parent, &[], target.difficulty, reward).unwrap();
-    block.header.timestamp = parent.timestamp + chrono::Duration::seconds(seconds);
-    block.header.pow.secondary_scaling = target.secondary_scaling;
-    node.chain.set_txhashset_roots(&mut block).unwrap();
-    pow::pow_size(
-        &mut block.header,
-        target.difficulty,
-        global::proofsize(),
-        global::min_edge_bits(),
-    )
-    .unwrap();
-    block
+    chain_block_after(&node.chain, parent, child, seconds)
 }
 
 pub(crate) fn native_reward_key(child: u32) -> (ExtKeychain, grin_keychain::Identifier) {
@@ -430,24 +467,6 @@ pub(crate) fn acquire(source: &Node, target: &mut Node, tip: Id) -> Evaluation {
     panic!("acquisition did not finish");
 }
 
-fn stage_speculative_tip(source: &Node, target: &mut Node, tip: Id) {
-    let key = Key::new(Kind::Core, tip);
-    let (_, lease) = target
-        .request_missing(tip, "192.0.2.1:3417".parse().unwrap(), key)
-        .unwrap()
-        .unwrap();
-    let core = Object::new(key, source.store.read(key).unwrap()).unwrap();
-    let stage = target
-        .prepare_download_stage(vec![core], tip, &lease)
-        .unwrap();
-    assert_eq!(
-        target
-            .finish_download(stage.run().unwrap(), tip, &lease)
-            .unwrap(),
-        Some(tip)
-    );
-}
-
 impl Node {
     pub(crate) fn evaluate_cached(&self, tip: Id) -> Result<(Evaluation, Facts)> {
         let view = self.view()?;
@@ -462,97 +481,74 @@ impl Node {
     }
 }
 
-fn age_acquisition(node: &mut Node, tip: Id, age: u64) -> u64 {
-    let earlier = crate::unix_now().saturating_sub(age);
-    let deadline = earlier + crate::storage::sharechain::ACQUISITION_LIFETIME;
-    node.tasks.get_mut(&tip).unwrap().deadline = deadline;
-    deadline
-}
-
-pub(crate) fn fill_to_storage_pressure(node: &mut Node, object_limit: u64) {
-    fill_to_object_count(node, object_limit * 4 / 5);
-    assert!(node.store.under_pressure().unwrap());
-}
-
-fn fill_to_object_count(node: &mut Node, target_count: u64) {
-    let existing = node
-        .store
-        .runtime()
-        .snapshot()
-        .unwrap()
-        .object_count()
-        .unwrap();
-    let epoch = node.view().unwrap().head;
-    let filler: Vec<_> = (0..target_count - existing)
-        .map(|n| {
-            let mut owner = [0; 33];
-            owner[..8].copy_from_slice(&n.to_le_bytes());
-            Object::content(&Inventory {
-                owner,
-                epoch: epoch.clone(),
-                pages: [[0; 32]; COUPON_LEAVES_PER_ROW],
-            })
-            .unwrap()
-        })
-        .collect();
-    node.store.stage(&filler).unwrap();
-}
-
-/// Metadata-only fixture for the expiry predicate, not fake validation success.
-/// Empty closures isolate age/selection/ownership guards; real tip validity and
-/// the evaluation-anchor upper bound are exercised by integration tests.
-fn expiry_metadata_fixture() -> (Node, tempfile::TempDir, Id, Id, Id) {
-    let (mut node, _signer, _payments, dir) = setup();
-    let old = node.view().unwrap().head;
-    let block = native_block(&node, &node.chain.head_header().unwrap(), 70001);
-    node.chain
-        .process_block(block, grin_chain::Options::MINE)
-        .unwrap();
-    let boundary = node.view().unwrap().head;
-    for n in 0..2 {
-        let block = native_block(&node, &node.chain.head_header().unwrap(), 70002 + n);
-        node.chain
-            .process_block(block, grin_chain::Options::MINE)
-            .unwrap();
+impl Node {
+    pub(crate) fn compare_verified_branches(
+        &self,
+        native_height: u64,
+        left: Id,
+        left_facts: &Facts,
+        right: Id,
+        right_facts: &Facts,
+    ) -> Result<ForkComparison> {
+        compare_fork_scores(
+            &self.profile,
+            native_height,
+            left,
+            left_facts,
+            right,
+            right_facts,
+        )
     }
-    node.ensure_view().unwrap();
-    let current = node.view().unwrap().head;
-    assert_eq!(node.profile.finance_low(current.height), boundary.height);
-    // A plain metadata store has no attached native candidate reconstruction;
-    // the Node still uses the real chain for canonical age classification.
-    node.store = Store::open(
-        &dir.path().join("expiry-metadata"),
-        node.profile.pool_id,
-        StorageLimits::default(),
-    )
-    .unwrap();
-    let incumbent = [200; 32];
-    let expired = [201; 32];
-    let equal = [202; 32];
-    // Publish synthetic metadata at authentic canonical native anchors.
-    for (tip, anchor, choose) in [
-        (expired, old, false),
-        (equal, boundary, false),
-        (incumbent, current, true),
-    ] {
-        let expected = node.store.fence(&anchor).unwrap();
-        node.store
-            .promote_replacing(
-                &expected,
-                &crate::consensus::Evaluation {
-                    tip,
-                    anchor,
-                    primary: BTreeSet::from([tip]),
-                    required: BTreeSet::new(),
-                },
-                choose,
-                None,
-            )
-            .unwrap();
+
+    pub(crate) fn prepare_stage(&self, objects: Vec<Object>) -> Result<Stage> {
+        self.prepare_peer_stage(objects, false, PeerTipPriority::Ordinary)
     }
-    node.best = Some(incumbent);
-    node.validated.extend([incumbent, expired, equal]);
-    (node, dir, incumbent, expired, equal)
+
+    pub(crate) fn take_turn(&mut self, tip: Id) -> Result<Option<Turn>> {
+        self.take_turn_inner(tip, false, None)
+    }
+
+    pub(crate) fn active_acquisition_pins(&self) -> Vec<Id> {
+        self.store.pins().tips()
+    }
+
+    pub(crate) fn expire_acquisition_for_test(&mut self, tip: Id) {
+        if let Some(task) = self.tasks.get_mut(&tip) {
+            task.deadline = 0;
+        }
+    }
+
+    pub(crate) fn waiting_for(&mut self, tip: Id) -> Result<Option<Key>> {
+        self.release_abandoned();
+        if self.has_pending_native_winner(tip) {
+            return Ok(None);
+        }
+        self.ensure_view()?;
+        self.waiting_dependency(tip)
+    }
+}
+
+pub(crate) fn compare_fork_scores(
+    profile: &Profile,
+    native_height: u64,
+    left: Id,
+    left_facts: &Facts,
+    right: Id,
+    right_facts: &Facts,
+) -> Result<ForkComparison> {
+    let low = profile.work_low(native_height);
+    let a = left_facts.branch().ok_or(Error::View)?;
+    let b = right_facts.branch().ok_or(Error::View)?;
+    let a_score = ForkScore::new(a, left_facts, profile, native_height, 0)?;
+    let b_score = ForkScore::new(b, right_facts, profile, native_height, 0)?;
+    assert_eq!((a_score.tip, b_score.tip), (left, right));
+    a_score.compare(a, &b_score, b, low)
+}
+
+impl Turn {
+    pub(crate) fn has_native_winner(&self) -> bool {
+        self.task.session.native_winner().is_some()
+    }
 }
 
 pub(super) fn copy_fixture_material(source: &Node, target: &mut Store, tip: Id) {

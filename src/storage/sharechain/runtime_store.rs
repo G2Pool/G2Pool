@@ -951,10 +951,6 @@ impl RuntimeSnapshot {
     pub fn heads(&self, limit: usize) -> Result<Vec<(Id, Vec<u8>)>> {
         self.read(|reader| reader.heads(limit))
     }
-    #[cfg(test)]
-    pub fn object(&self, routing: RoutingKey) -> Result<Option<StoredObject>> {
-        self.inspect_object(routing, |object| object.into_owned())
-    }
     pub(in crate::storage) fn inspect_object<T>(
         &self,
         routing: RoutingKey,
@@ -964,10 +960,6 @@ impl RuntimeSnapshot {
     }
     pub fn head_keys(&self, id: Id) -> Result<Option<Vec<RoutingKey>>> {
         self.read(|reader| reader.head_keys(id))
-    }
-    #[cfg(test)]
-    pub(in crate::storage) fn retained_keys(&self, id: Id) -> Result<Vec<RoutingKey>> {
-        self.read(|reader| load_manifest(reader.store.db, reader.txn, &id))
     }
     pub fn head_binding(&self, id: Id) -> Result<Option<Id>> {
         self.read(|reader| reader.head_binding(id))
