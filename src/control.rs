@@ -1,22 +1,22 @@
-use crate::Result;
+use crate::{status::runtime, wallet::payments::WithdrawalResult, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt},
-    sync::{watch, Semaphore},
-    task::JoinSet,
+    sync::watch,
     time::timeout,
 };
 
-pub const SOCKET_FILE: &str = "g2pool.control";
-const MAX_FRAME: usize = 6 * crate::wallet::payments::MAX_SLATEPACK_BYTES + 1024;
+pub const ENDPOINT_FILE: &str = "g2pool.control";
+// Slatepack line breaks may double in JSON, with room for status metadata.
+const MAX_FRAME: usize = 2 * crate::wallet::payments::MAX_SLATEPACK_BYTES + 64 * 1024;
 const MAX_CONNECTIONS: usize = 64;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,9 +28,16 @@ pub struct Request {
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Status,
-    Withdraw { amount: Option<u64> },
-    WithdrawalReply { slatepack: String },
-    CancelWithdrawal,
+    Withdraw {
+        amount: Option<u64>,
+    },
+    WithdrawalReply {
+        slatepack: String,
+    },
+    CancelWithdrawal {
+        #[serde(default)]
+        id: Option<String>,
+    },
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,8 +47,22 @@ pub struct Response {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ResponseResult {
-    Ok { value: serde_json::Value },
+    Ok { value: ResponseValue },
     Err { code: String, message: String },
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ResponseValue {
+    Status(Box<StatusValue>),
+    Withdrawal(WithdrawalResult),
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusValue {
+    pub node: runtime::Snapshot,
+    pub wallet: runtime::WalletSnapshot,
+    pub mining: runtime::MiningSnapshot,
+    pub stratum: runtime::StratumSnapshot,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,17 +70,17 @@ struct Endpoint {
     address: String,
     token: String,
 }
-pub fn socket_path(data: &Path) -> PathBuf {
-    data.join(SOCKET_FILE)
+pub fn endpoint_path(data: &Path) -> PathBuf {
+    data.join(ENDPOINT_FILE)
 }
 pub struct Listener {
     listener: TcpListener,
-    endpoint: PublishedEndpoint,
+    endpoint: PathBuf,
     token: String,
 }
 impl Listener {
     pub fn bind(data: &Path) -> Result<Self> {
-        let path = socket_path(data);
+        let path = endpoint_path(data);
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let token = crate::objects::hex(&rand::random::<[u8; 32]>());
@@ -71,39 +92,28 @@ impl Listener {
         crate::secure_file::publish_atomic(&path, &bytes, true)?;
         Ok(Self {
             listener,
-            endpoint: PublishedEndpoint(path),
+            endpoint: path,
             token,
         })
     }
 }
 
-struct PublishedEndpoint(PathBuf);
-impl Drop for PublishedEndpoint {
+impl Drop for Listener {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.endpoint);
     }
 }
 
-fn read_frame(reader: &mut impl BufRead, deadline: Option<Instant>) -> Result<Vec<u8>> {
+fn read_frame(reader: &mut impl BufRead) -> Result<Vec<u8>> {
     let mut line = Vec::new();
-    loop {
-        let buffer = reader.fill_buf()?;
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
-        }
-        if buffer.is_empty() {
-            break;
-        }
-        let newline = buffer.iter().position(|byte| *byte == b'\n');
-        let count = newline.unwrap_or(buffer.len());
-        if line.len().saturating_add(count) > MAX_FRAME {
-            return Err(crate::Error::Invalid("control frame"));
-        }
-        line.extend_from_slice(&buffer[..count]);
-        reader.consume(count + usize::from(newline.is_some()));
-        if newline.is_some() {
-            break;
-        }
+    reader
+        .take(MAX_FRAME as u64 + 1)
+        .read_until(b'\n', &mut line)?;
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    if line.len() > MAX_FRAME {
+        return Err(crate::Error::Invalid("control frame"));
     }
     Ok(line)
 }
@@ -166,62 +176,31 @@ async fn serve_connection(
 
 pub(crate) async fn serve_async(
     listener: Listener,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
     handler: impl Fn(Request) -> Response + Send + Sync + 'static,
 ) -> Result<()> {
-    let Listener {
-        listener,
-        endpoint: _endpoint,
-        token,
-    } = listener;
-    let listener = tokio::net::TcpListener::from_std(listener)?;
-    let token = Arc::<str>::from(token);
+    let token = Arc::<str>::from(listener.token.as_str());
     let handler = Arc::new(handler);
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let mut workers = JoinSet::new();
-    let mut result = async {
-        while !*stop.borrow() {
-            tokio::select! {
-                changed = stop.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                },
-                Some(worker) = workers.join_next(), if !workers.is_empty() => {
-                    worker.map_err(|_| crate::Error::Invalid("control handler panicked"))?;
-                },
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => {
-                        if let Ok(slot) = slots.clone().try_acquire_owned() {
-                            let (token, handler) = (token.clone(), handler.clone());
-                            workers.spawn(async move {
-                                let _slot = slot;
-                                let _ = serve_connection(stream, &token, handler).await;
-                            });
-                        }
-                    },
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-                    Err(error) => return Err(error.into()),
-                },
+    crate::tcp::serve(
+        listener.listener.try_clone()?,
+        stop,
+        MAX_CONNECTIONS,
+        "control handler panicked",
+        move |stream| {
+            let (token, handler) = (token.clone(), handler.clone());
+            async move {
+                let _ = serve_connection(stream, &token, handler).await;
             }
-        }
-        Ok(())
-    }
-    .await;
-    workers.abort_all();
-    while let Some(worker) = workers.join_next().await {
-        if worker.is_err_and(|error| error.is_panic()) && result.is_ok() {
-            result = Err(crate::Error::Invalid("control handler panicked"));
-        }
-    }
-    result
+        },
+    )
+    .await
 }
 fn read_endpoint(path: &Path) -> Result<Endpoint> {
     let bytes = crate::secure_file::read_regular(path, 4096, true)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 pub fn call(data: &Path, command: Command) -> Result<Response> {
-    let endpoint = read_endpoint(&socket_path(data))?;
+    let endpoint = read_endpoint(&endpoint_path(data))?;
     let mut stream = TcpStream::connect(&endpoint.address)?;
     let timeout = if matches!(command, Command::Status) {
         Some(std::time::Duration::from_secs(5))
@@ -241,10 +220,7 @@ pub fn call(data: &Path, command: Command) -> Result<Response> {
     stream.write_all(&bytes)?;
     stream.write_all(b"\n")?;
     stream.flush()?;
-    let line = read_frame(
-        &mut BufReader::new(stream),
-        timeout.map(|timeout| Instant::now() + timeout),
-    )?;
+    let line = read_frame(&mut BufReader::new(stream))?;
     let response: Response = serde_json::from_slice(&line)?;
     Ok(response)
 }
@@ -273,12 +249,12 @@ impl Service {
                 let wallet = self.payments.snapshot();
                 match (node, wallet) {
                     (Ok(node), Ok(wallet)) => ResponseResult::Ok {
-                        value: serde_json::json!({
-                            "node": node,
-                            "wallet": wallet,
-                            "mining": self.mining.status(),
-                            "stratum": self.mining.telemetry().snapshot(),
-                        }),
+                        value: ResponseValue::Status(Box::new(StatusValue {
+                            node,
+                            wallet,
+                            mining: self.mining.status(),
+                            stratum: self.mining.telemetry().snapshot(),
+                        })),
                     },
                     (Err(error), _) => Self::error("status_unavailable", error),
                     (_, Err(error)) => Self::error("status_unavailable", error),
@@ -292,11 +268,13 @@ impl Service {
                         amount: Some(amount),
                     } => WorkerAction::Offer(amount),
                     Command::WithdrawalReply { slatepack } => WorkerAction::Finalize(slatepack),
-                    Command::CancelWithdrawal => WorkerAction::Cancel,
+                    Command::CancelWithdrawal { id } => WorkerAction::Cancel(id),
                     Command::Status => unreachable!(),
                 };
                 match self.payments.call(action) {
-                    Ok(value) => ResponseResult::Ok { value },
+                    Ok(value) => ResponseResult::Ok {
+                        value: ResponseValue::Withdrawal(value),
+                    },
                     Err(error) => Self::error("withdrawal", error),
                 }
             }

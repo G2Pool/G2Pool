@@ -238,7 +238,7 @@ fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
         &BTreeSet<Commitment>,
     ) -> Result<Transaction>,
 ) -> Result<Option<Prepared>> {
-    let (mut registration, freshness) = prepare_catalogue(&mut node, wallet, payments)?;
+    let (registration, freshness) = prepare_catalogue(&mut node, wallet, payments)?;
     let (
         chain,
         profile,
@@ -274,10 +274,11 @@ fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
             return Err(Error::Cancelled);
         }
         if registration.previous.as_deref() != Some(registration.bytes.as_slice())
-            || registration.reserved_rewards.is_some()
+            || payments.catalogue_recovery_pending()
             || registration.derivation_floor.is_some()
         {
-            node.store.publish_wallet_catalogue(&mut registration)?;
+            node.store.publish_wallet_catalogue(&registration)?;
+            payments.pending_catalogue.store(false, Ordering::Release);
             node.wake_waiting_keys(registration.objects.iter().map(|object| object.key));
         }
         if !revision_is_current {

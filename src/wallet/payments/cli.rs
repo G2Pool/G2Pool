@@ -1,5 +1,11 @@
-use crate::wallet::payments::{parse_amount, MAX_SLATEPACK_BYTES};
-use anyhow::{bail, Context, Result};
+use crate::{
+    control::{self, Command, Response, ResponseResult, ResponseValue},
+    wallet::{
+        format_amount,
+        payments::{parse_amount, WithdrawalResult, MAX_SLATEPACK_BYTES},
+    },
+    Error, Result,
+};
 use std::{
     io::{self, BufRead, Read, Write},
     sync::{
@@ -10,22 +16,18 @@ use std::{
 };
 
 pub fn run(data: &std::path::Path) -> Result<String> {
-    if !crate::control::socket_path(data).is_file() {
-        bail!("G2Pool daemon control socket unavailable; start the daemon first");
-    }
     let cancelled = Arc::new(AtomicBool::new(false));
     let signal = cancelled.clone();
-    ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
-    let mut input = Input::new();
-    let mut value = call(
-        data,
-        crate::control::Command::Withdraw { amount: None },
-        &cancelled,
-    )?;
-    if value["state"] == "completed" {
-        return Ok("Withdrawal submitted to Grin. G2Pool will retry it until confirmed.".into());
+    ctrlc::set_handler(move || signal.store(true, Ordering::Release))
+        .map_err(|error| Error::Message(error.to_string()))?;
+    let input = Input::new();
+    let mut value = call(data, Command::Withdraw { amount: None }, &cancelled, None)?;
+    if matches!(value, WithdrawalResult::Completed) {
+        return Ok(
+            "Withdrawal finalized and saved. G2Pool will retry broadcast until confirmed.".into(),
+        );
     }
-    if value["state"] == "idle" {
+    if matches!(value, WithdrawalResult::Idle) {
         let amount = loop {
             prompt("Amount to withdraw (GRIN, plus transaction fee; Ctrl+C to cancel): ")?;
             let Some(value) = input.line(&cancelled)? else {
@@ -38,15 +40,31 @@ pub fn run(data: &std::path::Path) -> Result<String> {
         };
         value = call(
             data,
-            crate::control::Command::Withdraw {
+            Command::Withdraw {
                 amount: Some(amount),
             },
             &cancelled,
+            None,
         )?;
     }
-    let slatepack = value["slatepack"]
-        .as_str()
-        .context("daemon returned an invalid Slatepack offer")?;
+    let WithdrawalResult::AwaitingResponse {
+        id,
+        amount,
+        fee,
+        slatepack,
+    } = value
+    else {
+        return Err(Error::Invalid("daemon returned an invalid Slatepack offer"));
+    };
+    let total = amount
+        .checked_add(fee)
+        .ok_or(Error::Invalid("withdrawal total debit"))?;
+    println!(
+        "Amount: {}\nFee: {}\nTotal debit: {}",
+        format_amount(amount),
+        format_amount(fee),
+        format_amount(total)
+    );
     println!("\nCopy this Slatepack into your receiving wallet:\n{slatepack}\n");
     println!("Paste the reply Slatepack, ending with ENDSLATEPACK. (Ctrl+C to cancel):");
     let mut response = String::new();
@@ -58,11 +76,11 @@ pub fn run(data: &std::path::Path) -> Result<String> {
                         .into(),
                 );
             }
-            let result = response_value(crate::control::call(
+            let result = response_value(control::call(
                 data,
-                crate::control::Command::CancelWithdrawal,
+                Command::CancelWithdrawal { id: Some(id) },
             )?)?;
-            return Ok(if result["state"] == "cancelled" {
+            return Ok(if matches!(result, WithdrawalResult::Cancelled) {
                 "Withdrawal cancelled."
             } else {
                 "No pending unsigned withdrawal to cancel."
@@ -74,57 +92,64 @@ pub fn run(data: &std::path::Path) -> Result<String> {
         }
         response.push_str(value.trim());
         if response.len() > MAX_SLATEPACK_BYTES {
-            bail!("reply Slatepack is too large");
+            return Err(Error::Capacity("reply Slatepack"));
         }
         if value.trim().ends_with("ENDSLATEPACK.") {
             break;
         }
     }
-    call(
+    match call(
         data,
-        crate::control::Command::WithdrawalReply {
+        Command::WithdrawalReply {
             slatepack: response,
         },
         &cancelled,
-    )?;
-    Ok("Withdrawal submitted to Grin. G2Pool will retry it until confirmed.".into())
+        Some(&id),
+    )? {
+        WithdrawalResult::Completed => Ok(
+            "Withdrawal finalized and saved. G2Pool will retry broadcast until confirmed.".into(),
+        ),
+        WithdrawalResult::NoPendingWithdrawal => Ok("No pending withdrawal to finalize.".into()),
+        _ => Err(Error::Invalid("daemon response to withdrawal")),
+    }
 }
-fn response_value(response: crate::control::Response) -> Result<serde_json::Value> {
+fn response_value(response: Response) -> Result<WithdrawalResult> {
     match response.result {
-        crate::control::ResponseResult::Ok { value } => Ok(value),
-        crate::control::ResponseResult::Err { message, .. } => bail!(message),
+        ResponseResult::Ok {
+            value: ResponseValue::Withdrawal(value),
+        } => Ok(value),
+        ResponseResult::Ok { .. } => Err(Error::Invalid("daemon response to withdrawal")),
+        ResponseResult::Err { message, .. } => Err(Error::Message(message)),
     }
 }
 fn call(
     data: &std::path::Path,
-    command: crate::control::Command,
+    command: Command,
     cancelled: &AtomicBool,
-) -> Result<serde_json::Value> {
+    expected_id: Option<&str>,
+) -> Result<WithdrawalResult> {
     std::thread::scope(|scope| {
         let (send, receive) = mpsc::sync_channel(1);
         scope.spawn(move || {
-            let _ = send.send(crate::control::call(data, command));
+            let _ = send.send(control::call(data, command));
         });
-        let mut cancellation_requested = false;
-        loop {
-            if cancelled.load(Ordering::Acquire) && !cancellation_requested {
-                let result = response_value(crate::control::call(
-                    data,
-                    crate::control::Command::CancelWithdrawal,
-                )?)?;
-                if result["state"] == "cancelled" {
-                    bail!("Withdrawal cancelled.");
-                }
-                cancellation_requested = true;
+        let response = if let Some(response) = wait(&receive, cancelled)? {
+            response?
+        } else {
+            let result = response_value(control::call(
+                data,
+                Command::CancelWithdrawal {
+                    id: expected_id.map(str::to_owned),
+                },
+            )?)?;
+            if matches!(result, WithdrawalResult::Cancelled) {
+                return Err(Error::Cancelled);
             }
-            match receive.recv_timeout(Duration::from_millis(100)) {
-                Ok(response) => return response_value(response?),
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    bail!("withdrawal connection stopped")
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-        }
+            receive
+                .recv()
+                .map_err(|_| Error::Message("withdrawal connection stopped".into()))??
+        };
+        response_value(response)
     })
 }
 
@@ -132,6 +157,21 @@ fn prompt(text: &str) -> Result<()> {
     print!("{text}");
     std::io::stdout().flush()?;
     Ok(())
+}
+
+fn wait<T>(receive: &mpsc::Receiver<T>, cancelled: &AtomicBool) -> Result<Option<T>> {
+    while !cancelled.load(Ordering::Acquire) {
+        match receive.recv_timeout(Duration::from_millis(100)) {
+            Ok(value) => return Ok(Some(value)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Error::Message(
+                    "withdrawal input or connection stopped".into(),
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    Ok(None)
 }
 
 struct Input {
@@ -142,12 +182,11 @@ struct Input {
 impl Input {
     fn new() -> Self {
         let (request, requests) = mpsc::channel();
-        let (send, lines) = mpsc::channel();
+        let (send, lines) = mpsc::sync_channel(1);
+        // Stdin can block indefinitely, so leave the reader detached if cancelled.
         std::thread::spawn(move || {
             while requests.recv().is_ok() {
-                let line = Self::read_line();
-                let done = !matches!(line, Ok(Some(_)));
-                if send.send(line).is_err() || done {
+                if send.send(read_line()).is_err() {
                     break;
                 }
             }
@@ -155,37 +194,35 @@ impl Input {
         Self { request, lines }
     }
 
-    fn read_line() -> Result<Option<String>> {
-        let mut line = String::new();
-        let count = io::stdin()
-            .lock()
-            .take((MAX_SLATEPACK_BYTES + 3) as u64)
-            .read_line(&mut line)?;
-        if count > MAX_SLATEPACK_BYTES + 2 {
-            bail!("input is too large");
-        }
-        if count == 0 {
-            return Ok(None);
-        }
-        line.truncate(line.trim_end_matches(['\r', '\n']).len());
-        if line.len() > MAX_SLATEPACK_BYTES {
-            bail!("input is too large");
-        }
-        Ok(Some(line))
-    }
-
-    fn line(&mut self, cancelled: &AtomicBool) -> Result<Option<String>> {
+    fn line(&self, cancelled: &AtomicBool) -> Result<Option<String>> {
         if cancelled.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let _ = self.request.send(());
-        while !cancelled.load(Ordering::Acquire) {
-            match self.lines.recv_timeout(Duration::from_millis(100)) {
-                Ok(line) if !cancelled.load(Ordering::Acquire) => return line,
-                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
+        self.request
+            .send(())
+            .map_err(|_| Error::Message("withdrawal input stopped".into()))?;
+        match wait(&self.lines, cancelled)? {
+            Some(line) if !cancelled.load(Ordering::Acquire) => line,
+            _ => Ok(None),
         }
-        Ok(None)
     }
+}
+
+fn read_line() -> Result<Option<String>> {
+    let mut line = String::new();
+    let count = io::stdin()
+        .lock()
+        .take((MAX_SLATEPACK_BYTES + 3) as u64)
+        .read_line(&mut line)?;
+    if count > MAX_SLATEPACK_BYTES + 2 {
+        return Err(Error::Capacity("input"));
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    line.truncate(line.trim_end_matches(['\r', '\n']).len());
+    if line.len() > MAX_SLATEPACK_BYTES {
+        return Err(Error::Capacity("input"));
+    }
+    Ok(Some(line))
 }

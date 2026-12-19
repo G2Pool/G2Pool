@@ -1,31 +1,37 @@
 //! Opt-in read-only HTTP JSON endpoints for the pool node.
 
 use crate::{
-    codec::{hash, Id},
+    codec::{decode, hash, Anchor, Core, Id, Job, Parent, Point, RewardAppend},
+    consensus::{CouponVerdict, EvalState, PayoutRecord, Validator},
+    limits::Limits,
+    native::{self, Profile, View},
     node::Node,
-    objects::{hex, unhex},
-    status::runtime::Status,
+    objects::{hex, unhex, Key, Kind, Source},
+    status::{payout::Row, runtime::Status},
+    storage::Snapshot,
     Error, Result,
 };
-use grin_core::global::{self, ChainTypes};
+use grin_chain::Chain;
+use grin_core::{
+    consensus::{graph_weight, BLOCK_TIME_SEC},
+    core::{hash::Hashed, BlockHeader},
+    global::{self, ChainTypes},
+};
 use serde::Serialize;
 use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
-    io,
-    net::Ipv6Addr,
-    str,
-    sync::{Arc, Mutex, RwLock},
+    io, str,
+    sync::{atomic::AtomicBool, Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::{watch, Semaphore},
-    task::JoinSet,
-    time::{interval_at, timeout, Instant, MissedTickBehavior},
+    net::TcpStream,
+    sync::{watch, Mutex as AsyncMutex, Semaphore},
+    time::{timeout, Instant},
 };
-
-mod data;
 
 const MAX_REQUEST_HEAD: usize = 8 * 1024;
 const MAX_CONNECTIONS: usize = 64;
@@ -33,262 +39,49 @@ const MAX_COLD_LOOKUPS: usize = 4;
 const MAX_HEADER_SPAN: u64 = 2_000;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const CACHE_TTL: Duration = Duration::from_secs(2);
 
-struct Json {
-    bytes: Vec<u8>,
-    etag: Option<String>,
+type JsonBody = Arc<(Vec<u8>, Option<String>)>;
+type HotBodies = BTreeMap<&'static str, JsonBody>;
+type HttpResult<T> = std::result::Result<T, (&'static str, &'static [u8])>;
+
+fn cached_body(value: impl Serialize) -> Result<JsonBody> {
+    let bytes = serde_json::to_vec(&value)?;
+    let etag = format!("\"{}\"", hex(&hash("API_ETAG", &bytes)));
+    Ok(Arc::new((bytes, Some(etag))))
 }
 
-impl Json {
-    fn new(value: impl Serialize) -> Result<Self> {
-        Ok(Self {
-            bytes: serde_json::to_vec(&value)?,
-            etag: None,
-        })
-    }
-
-    fn cached(value: impl Serialize) -> Result<Arc<Self>> {
-        let mut json = Self::new(value)?;
-        json.etag = Some(format!(
-            "\"{}\"",
-            hex(&hash("API_ETAG", &json.bytes))
-        ));
-        Ok(Arc::new(json))
-    }
-}
-
-pub(crate) struct HotCache {
-    health: Arc<Json>,
-    pool: Arc<Json>,
-    window: Arc<Json>,
-}
-
-impl HotCache {
-    fn new(health: impl Serialize, pool: impl Serialize, window: impl Serialize) -> Result<Self> {
-        Ok(Self {
-            health: Json::cached(health)?,
-            pool: Json::cached(pool)?,
-            window: Json::cached(window)?,
-        })
-    }
-
-    fn get(&self, route: HotRoute) -> Arc<Json> {
-        match route {
-            HotRoute::Health => self.health.clone(),
-            HotRoute::Pool => self.pool.clone(),
-            HotRoute::Window => self.window.clone(),
-        }
-    }
-}
-
-pub(crate) type Cache = Arc<RwLock<Arc<HotCache>>>;
-
-pub(crate) struct RefreshState {
-    cache: Cache,
-    data: data::Refresher,
-}
-
-pub(crate) fn initial_cache(
-    node: &Mutex<Node>,
-    status: &Status,
-) -> Result<(Cache, RefreshState, Arc<data::Reader>)> {
-    let mut data = data::Refresher::new(node)?;
-    let cache = Arc::new(RwLock::new(Arc::new(data.snapshot(node, status)?)));
-    let reader = data.reader.clone();
-    let state = RefreshState {
-        cache: cache.clone(),
-        data,
-    };
-    Ok((cache, state, reader))
-}
-
-pub(crate) async fn refresh(
-    node: Arc<Mutex<Node>>,
-    status: Status,
-    state: RefreshState,
-    mut stop: watch::Receiver<bool>,
-    network: ChainTypes,
-) -> Result<()> {
-    let RefreshState { cache, mut data } = state;
-    let mut ticks = interval_at(Instant::now() + REFRESH_INTERVAL, REFRESH_INTERVAL);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    while !*stop.borrow() {
-        tokio::select! {
-            biased;
-            changed = stop.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-            },
-            _ = ticks.tick() => {
-                let node = node.clone();
-                let status = status.clone();
-                let (next_data, result) = tokio::task::spawn_blocking(move || {
-                    global::set_local_chain_type(network);
-                    let snapshot = data.snapshot(&node, &status);
-                    (data, snapshot)
-                })
-                .await
-                .map_err(|_| Error::Invalid("pool API refresher panicked"))?;
-                data = next_data;
-                match result {
-                    Ok(snapshot) => {
-                        *cache.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(snapshot);
-                    }
-                    Err(error) => log::debug!("pool API snapshot: {error}"),
-                }
-            },
-        }
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Method {
-    Get,
-    Head,
-    Other,
-}
-
-struct Request<'a> {
-    method: Method,
-    path: &'a str,
-    query: Option<&'a str>,
-    if_none_match: Vec<&'a [u8]>,
-}
-
-impl<'a> Request<'a> {
-    fn parse(head: &'a [u8]) -> Option<Self> {
-        if !head.ends_with(b"\r\n\r\n") {
-            return None;
-        }
-        let mut lines = head.strip_suffix(b"\n")?.split(|&byte| byte == b'\n');
-        let request_line = str::from_utf8(lines.next()?.strip_suffix(b"\r")?).ok()?;
-        let mut parts = request_line.split(' ');
-        let method = parts.next()?;
-        let target = parts.next()?;
-        if parts.next() != Some("HTTP/1.1")
-            || parts.next().is_some()
-            || !is_token(method.as_bytes())
-        {
-            return None;
-        }
-        let (path, query) = request_target(method, target)?;
-        let method = match method {
-            "GET" => Method::Get,
-            "HEAD" => Method::Head,
-            _ => Method::Other,
-        };
-        let mut if_none_match = Vec::new();
-        let mut host_seen = false;
-        for line in lines {
-            let line = line.strip_suffix(b"\r")?;
-            if line.is_empty() {
-                break;
-            }
-            let separator = line.iter().position(|&byte| byte == b':')?;
-            let (name, value) = line.split_at(separator);
-            let value = &value[1..];
-            if !is_token(name)
-                || value
-                    .iter()
-                    .any(|&byte| (byte < b' ' && byte != b'\t') || byte == 0x7f)
-            {
-                return None;
-            }
-            if name.eq_ignore_ascii_case(b"if-none-match") {
-                if_none_match.push(value);
-            } else if name.eq_ignore_ascii_case(b"host") {
-                let host = str::from_utf8(value.trim_ascii()).ok()?;
-                if host_seen || !valid_authority(host, false) {
-                    return None;
-                }
-                host_seen = true;
-            }
-        }
-        host_seen.then_some(Self {
-            method,
-            path,
-            query,
-            if_none_match,
-        })
-    }
-}
-
-fn request_target<'a>(method: &str, target: &'a str) -> Option<(&'a str, Option<&'a str>)> {
-    if method == "CONNECT" {
-        return valid_authority(target, true).then_some((target, None));
-    }
-    if method == "OPTIONS" && target == "*" {
-        return Some((target, None));
-    }
-    let target = if target.starts_with('/') {
-        target
-    } else {
-        let (scheme, address) = target.split_once("://")?;
-        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-            return None;
-        }
-        let end = address.find(['/', '?']).unwrap_or(address.len());
-        let (authority, path) = address.split_at(end);
-        if !valid_authority(authority, false) {
-            return None;
-        }
-        path
-    };
-    if !valid_uri_chars(target, b"-._~!$&'()*+,;=:@/?") {
+fn parse_request(head: &[u8]) -> Option<(&str, &str, Vec<&str>)> {
+    let head = str::from_utf8(head).ok()?.strip_suffix("\r\n\r\n")?;
+    let mut lines = head.split("\r\n");
+    let mut parts = lines.next()?.split(' ');
+    let method = parts.next()?;
+    let target = parts.next()?;
+    if method.is_empty()
+        || parts.next() != Some("HTTP/1.1")
+        || parts.next().is_some()
+        || !target.starts_with('/')
+        || target.contains('#')
+    {
         return None;
     }
-    let (path, query) = target
-        .split_once('?')
-        .map_or((target, None), |(path, query)| (path, Some(query)));
-    Some((if path.is_empty() { "/" } else { path }, query))
-}
-
-fn is_token(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes
-            .iter()
-            .all(|&byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
-}
-
-fn valid_uri_chars(value: &str, punctuation: &[u8]) -> bool {
-    let mut bytes = value.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            if !bytes.next().is_some_and(|byte| byte.is_ascii_hexdigit())
-                || !bytes.next().is_some_and(|byte| byte.is_ascii_hexdigit())
-            {
-                return false;
+    let mut if_none_match = Vec::new();
+    let mut host_seen = false;
+    for line in lines {
+        let (name, value) = line.split_once(':')?;
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            return None;
+        }
+        if name.eq_ignore_ascii_case("if-none-match") {
+            if_none_match.push(value.trim());
+        } else if name.eq_ignore_ascii_case("host") {
+            if host_seen || value.trim().is_empty() {
+                return None;
             }
-        } else if !byte.is_ascii_alphanumeric() && !punctuation.contains(&byte) {
-            return false;
+            host_seen = true;
         }
     }
-    true
-}
-
-fn valid_authority(authority: &str, require_port: bool) -> bool {
-    let (host, port) = if authority.ends_with(']') {
-        (authority, None)
-    } else {
-        authority
-            .rsplit_once(':')
-            .map_or((authority, None), |(host, port)| (host, Some(port)))
-    };
-    let valid_host = if let Some(address) = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-    {
-        address.parse::<Ipv6Addr>().is_ok()
-    } else {
-        !host.is_empty() && valid_uri_chars(host, b"-._~!$&'()*+,;=")
-    };
-    valid_host
-        && port.map_or(!require_port, |port| {
-            (!require_port || !port.is_empty()) && port.bytes().all(|byte| byte.is_ascii_digit())
-        })
+    host_seen.then_some((method, target, if_none_match))
 }
 
 async fn read_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
@@ -313,57 +106,11 @@ async fn read_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     Ok(head)
 }
 
-#[derive(Clone, Copy)]
-enum HotRoute {
-    Health,
-    Pool,
-    Window,
-}
-
-enum ColdRoute {
-    Share(Id),
-    Payouts(Id),
-    Headers { from: u64, to: u64 },
-}
-
-enum Route {
-    Hot(HotRoute),
-    Cold(ColdRoute),
-}
-
-impl Route {
-    fn parse(path: &str, query: Option<&str>) -> std::result::Result<Self, (Code, &'static str)> {
-        let route = match path {
-            "/v1/health" => Self::Hot(HotRoute::Health),
-            "/v1/pool" => Self::Hot(HotRoute::Pool),
-            "/v1/window" => Self::Hot(HotRoute::Window),
-            "/v1/grin/headers" => {
-                return parse_header_range(query)
-                    .map(|(from, to)| Self::Cold(ColdRoute::Headers { from, to }))
-                    .ok_or((Code::BadRequest, "invalid header range"));
-            }
-            _ => {
-                if let Some(id) = path.strip_prefix("/v1/share/") {
-                    Self::Cold(ColdRoute::Share(parse_work_id(id)?))
-                } else if let Some(id) = path
-                    .strip_prefix("/v1/block/")
-                    .and_then(|path| path.strip_suffix("/payouts"))
-                {
-                    Self::Cold(ColdRoute::Payouts(parse_work_id(id)?))
-                } else {
-                    return Err((Code::NotFound, "route not found"));
-                }
-            }
-        };
-        if query.is_some() {
-            return Err((Code::BadRequest, "unexpected query"));
-        }
-        Ok(route)
-    }
-}
-
-fn parse_work_id(input: &str) -> std::result::Result<Id, (Code, &'static str)> {
-    let invalid = (Code::BadRequest, "invalid work ID");
+fn parse_work_id(input: &str) -> HttpResult<Id> {
+    let invalid = (
+        "400 Bad Request",
+        br#"{"error":"invalid work ID"}"#.as_slice(),
+    );
     if input.len() != 64 {
         return Err(invalid);
     }
@@ -371,6 +118,13 @@ fn parse_work_id(input: &str) -> std::result::Result<Id, (Code, &'static str)> {
         .map_err(|_| invalid)?
         .try_into()
         .map_err(|_| invalid)
+}
+
+fn check_query(query: Option<&str>) -> HttpResult<()> {
+    if query.is_some() {
+        return Err(("400 Bad Request", br#"{"error":"unexpected query"}"#));
+    }
+    Ok(())
 }
 
 fn parse_header_range(query: Option<&str>) -> Option<(u64, u64)> {
@@ -391,257 +145,824 @@ fn parse_header_range(query: Option<&str>) -> Option<(u64, u64)> {
     (to.checked_sub(from)? < MAX_HEADER_SPAN).then_some((from, to))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Code {
-    Ok,
-    NotModified,
-    BadRequest,
-    NotFound,
-    MethodNotAllowed,
-    InternalServerError,
-    ServiceUnavailable,
+async fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    bytes: &[u8],
+    etag: Option<&str>,
+    head_only: bool,
+) -> io::Result<()> {
+    let mut headers = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         X-Content-Type-Options: nosniff\r\nConnection: close\r\n",
+        bytes.len(),
+    );
+    match status {
+        "405 Method Not Allowed" => headers.push_str("Allow: GET, HEAD\r\n"),
+        "503 Service Unavailable" => headers.push_str("Retry-After: 1\r\n"),
+        _ => {}
+    }
+    if let Some(etag) = etag {
+        write!(
+            headers,
+            "ETag: {etag}\r\nCache-Control: public, max-age=2\r\n"
+        )
+        .expect("writing to a string is infallible");
+    }
+    headers.push_str("\r\n");
+    stream.write_all(headers.as_bytes()).await?;
+    if !head_only && status != "304 Not Modified" {
+        stream.write_all(bytes).await?;
+    }
+    stream.shutdown().await
 }
 
-impl Code {
-    fn status_line(self) -> &'static str {
-        match self {
-            Self::Ok => "200 OK",
-            Self::NotModified => "304 Not Modified",
-            Self::BadRequest => "400 Bad Request",
-            Self::NotFound => "404 Not Found",
-            Self::MethodNotAllowed => "405 Method Not Allowed",
-            Self::InternalServerError => "500 Internal Server Error",
-            Self::ServiceUnavailable => "503 Service Unavailable",
-        }
-    }
-}
-
-struct Response {
-    code: Code,
-    json: Arc<Json>,
-}
-
-impl Response {
-    fn error(code: Code, error: &'static str) -> Self {
-        let json = Json::new(serde_json::json!({ "error": error }))
-            .expect("serializing a string is infallible");
-        Self {
-            code,
-            json: Arc::new(json),
-        }
-    }
-
-    fn ok(value: impl Serialize) -> Result<Self> {
-        Ok(Self {
-            code: Code::Ok,
-            json: Arc::new(Json::new(value)?),
-        })
-    }
-
-    fn found(value: Option<impl Serialize>, missing: &'static str) -> Result<Self> {
-        match value {
-            Some(value) => Self::ok(value),
-            None => Ok(Self::error(Code::NotFound, missing)),
-        }
-    }
-
-    async fn write(&self, stream: &mut TcpStream, head_only: bool) -> io::Result<()> {
-        let mut headers = format!(
-            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-             X-Content-Type-Options: nosniff\r\nConnection: close\r\n",
-            self.code.status_line(),
-            self.json.bytes.len(),
-        );
-        match self.code {
-            Code::MethodNotAllowed => headers.push_str("Allow: GET, HEAD\r\n"),
-            Code::ServiceUnavailable => headers.push_str("Retry-After: 1\r\n"),
-            _ => {}
-        }
-        if let Some(etag) = &self.json.etag {
-            write!(
-                headers,
-                "ETag: {etag}\r\nCache-Control: public, max-age=2\r\n"
-            )
-            .expect("writing to a string is infallible");
-        }
-        headers.push_str("\r\n");
-        stream.write_all(headers.as_bytes()).await?;
-        if !head_only && self.code != Code::NotModified {
-            stream.write_all(&self.json.bytes).await?;
-        }
-        stream.shutdown().await
-    }
-}
-
-fn matches_etag(value: &[u8], etag: &str) -> bool {
-    let mut quoted = false;
-    value
-        .split(|&byte| {
-            if byte == b'"' {
-                quoted = !quoted;
-            }
-            byte == b',' && !quoted
-        })
-        .any(|entry| {
-            let entry = entry.trim_ascii();
-            entry == b"*" || entry.strip_prefix(b"W/").unwrap_or(entry) == etag.as_bytes()
-        })
-}
-
-struct Service {
-    reader: Arc<data::Reader>,
-    cache: Cache,
+pub(crate) struct Service {
+    node: Arc<Mutex<Node>>,
+    status: Status,
+    limits: Limits,
+    cancel: Arc<AtomicBool>,
+    cache: Arc<AsyncMutex<Refresher>>,
     cold_slots: Arc<Semaphore>,
 }
 
 impl Service {
-    async fn respond(self: Arc<Self>, request: &Request<'_>) -> Response {
-        if request.method == Method::Other {
-            return Response::error(Code::MethodNotAllowed, "method not allowed");
-        }
-        match Route::parse(request.path, request.query) {
-            Ok(Route::Hot(route)) => {
-                let json = self
-                    .cache
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(route);
-                let etag = json.etag.as_deref().expect("cached response has an ETag");
-                let code = if request
-                    .if_none_match
-                    .iter()
-                    .any(|value| matches_etag(value, etag))
-                {
-                    Code::NotModified
-                } else {
-                    Code::Ok
-                };
-                Response { code, json }
-            }
-            Ok(Route::Cold(route)) => self.respond_cold(route).await,
-            Err((code, message)) => Response::error(code, message),
-        }
+    pub(crate) fn new(node: Arc<Mutex<Node>>, status: Status) -> Result<Self> {
+        let (limits, cancel) = {
+            let node = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+            (node.limits.clone(), node.cancel.clone())
+        };
+        Ok(Self {
+            node,
+            status,
+            limits,
+            cancel,
+            cache: Arc::new(AsyncMutex::new(Refresher::default())),
+            cold_slots: Arc::new(Semaphore::new(MAX_COLD_LOOKUPS)),
+        })
     }
 
-    async fn respond_cold(self: Arc<Self>, route: ColdRoute) -> Response {
-        let Ok(slot) = self.cold_slots.clone().try_acquire_owned() else {
-            return Response::error(Code::ServiceUnavailable, "lookup capacity reached");
-        };
-        let result = tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            global::set_local_chain_type(self.reader.profile.network);
-            match route {
-                ColdRoute::Share(id) => {
-                    Response::found(data::share(&self.reader, id)?, "share not found")
-                }
-                ColdRoute::Payouts(id) => Response::found(
-                    data::payouts(&self.reader, id)?,
-                    "block payouts unavailable",
-                ),
-                ColdRoute::Headers { from, to } => {
-                    Response::ok(data::headers(&self.reader.chain, from, to)?)
-                }
-            }
-        })
-        .await;
-        match result {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
-                log::debug!("pool API lookup: {error}");
-                Response::error(Code::InternalServerError, "lookup failed")
-            }
-            Err(error) => {
-                log::warn!("pool API lookup task: {error}");
-                Response::error(Code::InternalServerError, "lookup failed")
-            }
+    async fn hot(self: &Arc<Self>, path: &str) -> Result<JsonBody> {
+        // A single request refreshes the cache while other hot requests wait
+        // asynchronously. Cold lookups and the node continue independently.
+        let mut cache = self.cache.clone().lock_owned().await;
+        if cache
+            .cached
+            .as_ref()
+            .is_none_or(|(refreshed_at, _)| refreshed_at.elapsed() >= CACHE_TTL)
+        {
+            let service = self.clone();
+            cache = tokio::task::spawn_blocking(move || {
+                global::set_local_chain_type(service.status.profile.network);
+                let bodies = cache.snapshot(&service)?;
+                cache.cached = Some((Instant::now(), bodies));
+                Ok::<_, Error>(cache)
+            })
+            .await
+            .map_err(|_| Error::Invalid("pool API snapshot task panicked"))??;
         }
+        Ok(cache.cached.as_ref().expect("hot cache initialized").1[path].clone())
+    }
+
+    async fn respond(self: &Arc<Self>, method: &str, target: &str) -> HttpResult<JsonBody> {
+        if !matches!(method, "GET" | "HEAD") {
+            return Err((
+                "405 Method Not Allowed",
+                br#"{"error":"method not allowed"}"#,
+            ));
+        }
+        let (path, query) = target
+            .split_once('?')
+            .map_or((target, None), |(path, query)| (path, Some(query)));
+        if matches!(path, "/v1/health" | "/v1/pool" | "/v1/window") {
+            check_query(query)?;
+            return self.hot(path).await.map_err(|error| {
+                log::debug!("pool API snapshot: {error}");
+                (
+                    "500 Internal Server Error",
+                    br#"{"error":"snapshot failed"}"#.as_slice(),
+                )
+            });
+        }
+        let bytes = if path == "/v1/grin/headers" {
+            let (from, to) = parse_header_range(query).ok_or((
+                "400 Bad Request",
+                br#"{"error":"invalid header range"}"#.as_slice(),
+            ))?;
+            self.lookup(move |service| {
+                Ok(serde_json::to_vec(&headers(
+                    &service.status.chain,
+                    from,
+                    to,
+                )?)?)
+            })
+            .await?
+        } else if let Some(id) = path.strip_prefix("/v1/share/") {
+            let id = parse_work_id(id)?;
+            check_query(query)?;
+            self.lookup(move |service| serialize_found(share(&service.status, id)?))
+                .await?
+                .ok_or((
+                    "404 Not Found",
+                    br#"{"error":"share not found"}"#.as_slice(),
+                ))?
+        } else if let Some(id) = path
+            .strip_prefix("/v1/block/")
+            .and_then(|path| path.strip_suffix("/payouts"))
+        {
+            let id = parse_work_id(id)?;
+            check_query(query)?;
+            self.lookup(move |service| serialize_found(payouts(service, id)?))
+                .await?
+                .ok_or((
+                    "404 Not Found",
+                    br#"{"error":"block payouts unavailable"}"#.as_slice(),
+                ))?
+        } else {
+            return Err(("404 Not Found", br#"{"error":"route not found"}"#));
+        };
+        Ok(Arc::new((bytes, None)))
+    }
+
+    async fn lookup<T: Send + 'static>(
+        self: &Arc<Self>,
+        read: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> HttpResult<T> {
+        let Ok(slot) = self.cold_slots.clone().try_acquire_owned() else {
+            return Err((
+                "503 Service Unavailable",
+                br#"{"error":"lookup capacity reached"}"#,
+            ));
+        };
+        let service = self.clone();
+        match tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            global::set_local_chain_type(service.status.profile.network);
+            read(&service)
+        })
+        .await
+        {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(error)) => log::debug!("pool API lookup: {error}"),
+            Err(error) => log::warn!("pool API lookup task: {error}"),
+        }
+        Err(("500 Internal Server Error", br#"{"error":"lookup failed"}"#))
     }
 }
 
-async fn serve_connection(
-    mut stream: TcpStream,
-    service: Arc<Service>,
-    mut stop: watch::Receiver<bool>,
-) {
-    let head = tokio::select! {
-        biased;
-        _ = stop.changed() => return,
-        result = timeout(READ_TIMEOUT, read_head(&mut stream)) => match result {
-            Ok(Ok(head)) => head,
-            _ => return,
-        },
+fn serialize_found(value: Option<impl Serialize>) -> Result<Option<Vec<u8>>> {
+    Ok(value.map(|value| serde_json::to_vec(&value)).transpose()?)
+}
+
+async fn serve_connection(mut stream: TcpStream, service: Arc<Service>) {
+    let Ok(Ok(head)) = timeout(READ_TIMEOUT, read_head(&mut stream)).await else {
+        return;
     };
-    let (response, head_only) = match Request::parse(&head) {
-        Some(request) => {
-            let head_only = request.method == Method::Head;
-            (service.respond(&request).await, head_only)
-        }
+    let (response, head_only, if_none_match) = match parse_request(&head) {
+        Some((method, target, if_none_match)) => (
+            service.respond(method, target).await,
+            method == "HEAD",
+            if_none_match,
+        ),
         None => (
-            Response::error(Code::BadRequest, "malformed request"),
+            Err((
+                "400 Bad Request",
+                br#"{"error":"malformed request"}"#.as_slice(),
+            )),
             head.starts_with(b"HEAD "),
+            Vec::new(),
         ),
     };
-    tokio::select! {
-        biased;
-        _ = stop.changed() => {},
-        _ = timeout(WRITE_TIMEOUT, response.write(&mut stream, head_only)) => {},
-    }
+    let (status, bytes, etag) = match &response {
+        Ok(body) => {
+            let (bytes, etag) = body.as_ref();
+            let status = if etag
+                .as_deref()
+                .is_some_and(|etag| if_none_match.contains(&etag))
+            {
+                "304 Not Modified"
+            } else {
+                "200 OK"
+            };
+            (status, bytes.as_slice(), etag.as_deref())
+        }
+        Err((status, bytes)) => (*status, *bytes, None),
+    };
+    let _ = timeout(
+        WRITE_TIMEOUT,
+        write_response(&mut stream, status, bytes, etag, head_only),
+    )
+    .await;
 }
 
 pub(crate) async fn serve(
     listener: std::net::TcpListener,
-    reader: Arc<data::Reader>,
-    cache: Cache,
-    mut stop: watch::Receiver<bool>,
+    service: Arc<Service>,
+    stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    let listener = TcpListener::from_std(listener)?;
-    let service = Arc::new(Service {
-        reader,
-        cache,
-        cold_slots: Arc::new(Semaphore::new(MAX_COLD_LOOKUPS)),
-    });
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let (connection_stop, connection_stop_rx) = watch::channel(false);
-    let mut workers = JoinSet::new();
-    let mut result = async {
-        while !*stop.borrow() {
-            tokio::select! {
-                biased;
-                changed = stop.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                },
-                Some(worker) = workers.join_next(), if !workers.is_empty() => {
-                    worker.map_err(|_| Error::Invalid("pool API connection panicked"))?;
-                },
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => {
-                        if let Ok(slot) = slots.clone().try_acquire_owned() {
-                            let service = service.clone();
-                            let stop = connection_stop_rx.clone();
-                            workers.spawn(async move {
-                                let _slot = slot;
-                                serve_connection(stream, service, stop).await;
-                            });
+    crate::tcp::serve(
+        listener,
+        stop,
+        MAX_CONNECTIONS,
+        "pool API connection panicked",
+        move |stream| serve_connection(stream, service.clone()),
+    )
+    .await
+}
+
+#[derive(Serialize)]
+struct Health {
+    state: String,
+    native_syncing: bool,
+    native_sync_status: String,
+    pool_recovering: bool,
+    native_peers: usize,
+    pool_peers: usize,
+}
+
+#[derive(Serialize)]
+struct Pool {
+    name: String,
+    pool_id: String,
+    network: &'static str,
+    subsidy: u64,
+    tip_id: Option<String>,
+    share_difficulty: Option<u64>,
+    share_graphs: Option<f64>,
+    grin_height: Option<u64>,
+    grin_hash: Option<String>,
+    grin_prev_hash: Option<String>,
+    grin_canonical_head: bool,
+    grin_difficulty: Option<u64>,
+    pool_gps: Option<f64>,
+    grin_gps: Option<f64>,
+    network_pct: Option<f64>,
+    uncle_rate_pct: Option<f64>,
+    avg_share_interval_secs: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct Window {
+    available: bool,
+    receipts: usize,
+    receipt_limit: usize,
+    total_units: u16,
+    next_finder_units: u16,
+    accounts: Vec<WindowAccount>,
+}
+
+impl Window {
+    fn unavailable(profile: &Profile) -> Self {
+        Self {
+            available: false,
+            receipts: 0,
+            receipt_limit: profile.receipt_window().saturating_sub(1),
+            total_units: 0,
+            next_finder_units: 0,
+            accounts: Vec::new(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct WindowAccount {
+    account: String,
+    shares: u32,
+    units: u16,
+    window_pct: f64,
+    payable_pct: f64,
+    payable: u64,
+    estimated_gps: Option<f64>,
+    forfeitures: Vec<String>,
+}
+
+struct WindowMetrics {
+    window: Window,
+    share_difficulty: u64,
+    pool_gps: Option<f64>,
+    uncle_rate_pct: Option<f64>,
+    avg_share_interval_secs: Option<f64>,
+}
+
+impl WindowMetrics {
+    fn calculate(record: &PayoutRecord, profile: &Profile, store: &Snapshot) -> Self {
+        let mut shares = BTreeMap::<Point, u32>::new();
+        let mut uncles = 0;
+        for receipt in &record.receipts {
+            *shares.entry(receipt.account).or_default() += 1;
+            uncles += usize::from(receipt.class != 0);
+        }
+        let receipts = record.receipts.len();
+        let rates = WindowRates::calculate(record, profile, store);
+        let total_units = profile.unit_budget();
+        let mut accounts = record
+            .accounts
+            .iter()
+            .map(|row| {
+                let payable = row.payable();
+                WindowAccount {
+                    account: hex(&row.account),
+                    shares: shares.get(&row.account).copied().unwrap_or(0),
+                    units: row.units,
+                    window_pct: percent(row.units.into(), total_units.into()),
+                    payable_pct: percent(payable as f64, profile.subsidy() as f64),
+                    payable,
+                    estimated_gps: rates
+                        .as_ref()
+                        .and_then(|rates| rates.accounts.get(&row.account).copied()),
+                    forfeitures: row
+                        .outcomes
+                        .iter()
+                        .filter(|outcome| outcome.verdict != CouponVerdict::Payable)
+                        .map(|outcome| {
+                            let row = Row::from(outcome);
+                            format!("Coupon row {}: {}", row.row, row.reason)
+                        })
+                        .collect(),
+                }
+            })
+            .collect::<Vec<_>>();
+        accounts.sort_by(|a, b| {
+            (Reverse(a.units), Reverse(a.payable), &a.account).cmp(&(
+                Reverse(b.units),
+                Reverse(b.payable),
+                &b.account,
+            ))
+        });
+        Self {
+            window: Window {
+                available: true,
+                receipts,
+                receipt_limit: profile.receipt_window().saturating_sub(1),
+                total_units,
+                next_finder_units: record.current_units,
+                accounts,
+            },
+            share_difficulty: record.difficulty,
+            pool_gps: rates.as_ref().and_then(|rates| rates.pool),
+            uncle_rate_pct: (receipts > 0).then(|| percent(uncles as f64, receipts as f64)),
+            avg_share_interval_secs: rates.map(|rates| rates.interval),
+        }
+    }
+}
+
+struct WindowRates {
+    pool: Option<f64>,
+    interval: f64,
+    accounts: BTreeMap<Point, f64>,
+}
+
+impl WindowRates {
+    fn calculate(record: &PayoutRecord, profile: &Profile, store: &Snapshot) -> Option<Self> {
+        let primaries = record.receipts.iter().filter(|row| row.class == 0).count();
+        if primaries < 2 {
+            return None;
+        }
+        let mut samples = BTreeMap::<Point, f64>::new();
+        let mut measured = 0;
+        let mut earliest = i64::MAX;
+        let mut latest = i64::MIN;
+        for receipt in &record.receipts {
+            let primary = receipt.class == 0;
+            let header = store
+                .read(Key::new(Kind::Core, receipt.work_id))
+                .and_then(|bytes| decode::<Core>(&bytes))
+                .and_then(|core| native::parse::<BlockHeader>(&core.header.0));
+            let Ok(header) = header else {
+                if primary {
+                    return None;
+                }
+                continue;
+            };
+            if primary {
+                let timestamp = header.timestamp.timestamp();
+                earliest = earliest.min(timestamp);
+                latest = latest.max(timestamp);
+            }
+            let weight = graph_weight(header.height, header.pow.edge_bits());
+            if weight == 0 {
+                continue;
+            }
+            *samples.entry(receipt.account).or_default() +=
+                receipt.difficulty as f64 / weight as f64 * f64::from(profile.proof_size());
+            measured += 1;
+        }
+        if earliest >= latest {
+            return None;
+        }
+        let interval = latest.abs_diff(earliest) as f64 / (primaries - 1) as f64;
+        // Count one mean interval per primary for the exposure of all work, including uncles.
+        let exposure = interval * primaries as f64;
+        let mut rates = Self {
+            pool: None,
+            interval,
+            accounts: BTreeMap::new(),
+        };
+        if measured == record.receipts.len() {
+            rates.pool = Some(samples.values().sum::<f64>() / exposure);
+            rates.accounts = samples
+                .into_iter()
+                .map(|(owner, graphs)| (owner, graphs / exposure))
+                .collect();
+        }
+        Some(rates)
+    }
+}
+
+fn percent(part: f64, total: f64) -> f64 {
+    if total > 0.0 {
+        100.0 * part / total
+    } else {
+        0.0
+    }
+}
+
+fn network_name(network: ChainTypes) -> &'static str {
+    match network {
+        ChainTypes::Mainnet => "mainnet",
+        ChainTypes::Testnet => "testnet",
+        ChainTypes::AutomatedTesting => "automated-testing",
+        ChainTypes::UserTesting => "user-testing",
+    }
+}
+
+#[derive(Default)]
+struct Refresher {
+    cached: Option<(Instant, HotBodies)>,
+    last: Option<(Anchor, Parent, WindowMetrics)>,
+}
+
+impl Refresher {
+    fn snapshot(&mut self, service: &Service) -> Result<HotBodies> {
+        let (status, revision) = service.status.snapshot_with_publication()?;
+        let health = Health {
+            state: status.state,
+            native_syncing: status.native_syncing,
+            native_sync_status: status.native_sync_status,
+            pool_recovering: status.pool_recovering,
+            native_peers: status.native_peer_count,
+            pool_peers: status.pool_peer_count,
+        };
+        let revision = revision.filter(|_| !health.pool_recovering);
+        let can_plan = !health.native_syncing && !health.pool_recovering;
+        let profile = &service.status.profile;
+        let chain = &service.status.chain;
+        let view = View::pin(chain, profile.clone(), crate::unix_now_i64()).ok();
+        let head = view.as_ref().map(|view| &view.head);
+        let next_target = view
+            .as_ref()
+            .and_then(|view| view.target(&view.head).ok())
+            .map(|target| target.difficulty.to_num());
+        let head_header = view.as_ref().and_then(|view| view.anchor(&view.head).ok());
+        let canonical = head.is_some_and(|head| {
+            chain
+                .get_header_by_height(head.height)
+                .is_ok_and(|header| native::hash_bytes(header.hash()) == head.hash)
+        });
+
+        let mut metrics = None;
+        let mut selected_tip = None;
+        if let Some((view, revision)) = view
+            .as_ref()
+            .zip(revision.as_ref())
+            .filter(|(view, revision)| view.head == revision.anchor)
+        {
+            let parent = revision.tip.map_or(Parent::Root, Parent::Receipt);
+            if can_plan
+                && self
+                    .last
+                    .as_ref()
+                    .is_none_or(|(head, old, _)| *head != view.head || *old != parent)
+            {
+                // Take the matching payout record directly from warm facts.
+                // Otherwise seed the fallback evaluation if the node is available.
+                let (record, facts) = service
+                    .node
+                    .try_lock()
+                    .ok()
+                    .and_then(|node| {
+                        let facts = node.verified_facts(&view.head)?;
+                        Some(
+                            match facts.zero_fee_plan().filter(|plan| {
+                                plan.record.anchor == view.head && plan.record.parent == parent
+                            }) {
+                                Some(plan) => (Some(plan.record.clone()), None),
+                                None => (None, Some(facts.clone())),
+                            },
+                        )
+                    })
+                    .unwrap_or_default();
+                let plan = (|| {
+                    let store = service.status.database.open()?;
+                    let record = match record {
+                        Some(record) => record,
+                        None => {
+                            let mut state = EvalState::default();
+                            let mut validator = Validator::bounded(
+                                &store,
+                                view,
+                                service.limits.clone(),
+                                service.cancel.clone(),
+                                &mut state,
+                            );
+                            if let Some(facts) = &facts {
+                                validator.seed(facts);
+                            }
+                            validator.plan(&parent, &view.head, 0)?.record
                         }
-                    },
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-                    Err(error) => return Err(error.into()),
-                },
+                    };
+                    view.check()?;
+                    Ok::<_, Error>(WindowMetrics::calculate(&record, profile, &store))
+                })();
+                self.last = plan
+                    .ok()
+                    .map(|metrics| (view.head.clone(), parent.clone(), metrics));
+            }
+            if view.check().is_ok() {
+                selected_tip = revision.tip;
+                if can_plan {
+                    metrics = self
+                        .last
+                        .as_ref()
+                        .filter(|(head, old, _)| *head == view.head && *old == parent)
+                        .map(|(_, _, metrics)| metrics);
+                }
             }
         }
-        Ok(())
+        let weight = head
+            .map(|head| graph_weight(head.height.saturating_add(1), profile.edge_bits()))
+            .filter(|&weight| weight > 0);
+        let share_difficulty = metrics.map(|metrics| metrics.share_difficulty);
+        let share_graphs = share_difficulty.zip(weight).map(|(assigned, weight)| {
+            assigned as f64 / weight as f64 * f64::from(profile.proof_size())
+        });
+        let grin_gps = next_target.zip(weight).map(|(native, weight)| {
+            f64::from(profile.proof_size()) * (native as f64 / weight as f64)
+                / BLOCK_TIME_SEC as f64
+        });
+        let pool_gps = metrics.and_then(|metrics| metrics.pool_gps);
+        let pool = Pool {
+            name: status.pool_name,
+            pool_id: status.pool_id,
+            network: network_name(profile.network),
+            subsidy: profile.subsidy(),
+            tip_id: selected_tip.map(|tip| hex(&tip)),
+            share_difficulty,
+            share_graphs,
+            grin_height: head.map(|head| head.height),
+            grin_hash: head.map(|head| hex(&head.hash)),
+            grin_prev_hash: head_header.map(|header| hex(header.prev_hash.as_bytes())),
+            grin_canonical_head: canonical,
+            grin_difficulty: next_target,
+            pool_gps,
+            grin_gps,
+            network_pct: pool_gps
+                .zip(grin_gps)
+                .map(|(pool, grin)| percent(pool, grin)),
+            uncle_rate_pct: metrics.and_then(|metrics| metrics.uncle_rate_pct),
+            avg_share_interval_secs: metrics.and_then(|metrics| metrics.avg_share_interval_secs),
+        };
+        let unavailable = Window::unavailable(profile);
+        Ok(BTreeMap::from([
+            ("/v1/health", cached_body(health)?),
+            ("/v1/pool", cached_body(pool)?),
+            (
+                "/v1/window",
+                cached_body(metrics.map_or(&unavailable, |metrics| &metrics.window))?,
+            ),
+        ]))
     }
-    .await;
-    drop(listener);
-    let _ = connection_stop.send(true);
-    while let Some(worker) = workers.join_next().await {
-        if worker.is_err() && result.is_ok() {
-            result = Err(Error::Invalid("pool API connection panicked"));
+}
+
+fn read_work(
+    store: &Snapshot,
+    chain: &Chain,
+    profile: &Profile,
+    id: Id,
+) -> Result<(Job, BlockHeader, u64)> {
+    let core: Core = decode(&store.read(Key::new(Kind::Core, id))?)?;
+    let job = core.job;
+    let header = native::parse(&core.header.0)?;
+    native::check_work_proof_shape(&header, profile)?;
+    // A retained share may reference a fork. Use its own parent header to read
+    // the per-block target encoded in the two cumulative difficulties.
+    let parent = chain
+        .get_block_header(&header.prev_hash)
+        .map_err(|error| Error::NativeUnavailable(error.to_string()))?;
+    let native_target = header
+        .total_difficulty()
+        .to_num()
+        .checked_sub(parent.total_difficulty().to_num())
+        .filter(|&target| target != 0)
+        .ok_or(Error::Invalid("native target"))?;
+    Ok((job, header, native_target))
+}
+
+fn work_fees(
+    store: &Snapshot,
+    chain: &Chain,
+    job: &Job,
+    header: &BlockHeader,
+    is_block: bool,
+) -> Result<Option<u64>> {
+    match store.read(Key::new(Kind::RewardAppend, job.reward_append)) {
+        Ok(bytes) => decode::<RewardAppend>(&bytes)?.hidden_fees().map(Some),
+        Err(Error::Unavailable(_)) => Ok(is_block
+            .then(|| chain.get_block(&header.hash()).ok())
+            .flatten()
+            .map(|block| block.body.fee())),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Serialize)]
+struct Share {
+    work_id: String,
+    parent_id: Option<String>,
+    uncles: Vec<String>,
+    anchor_height: u64,
+    anchor_hash: String,
+    timestamp: i64,
+    share_difficulty: u64,
+    grin_difficulty: u64,
+    account: String,
+    is_block: bool,
+    grin_hash: String,
+    fees: Option<u64>,
+}
+
+fn share(status: &Status, id: Id) -> Result<Option<Share>> {
+    let store = status.database.open()?;
+    let (job, header, native_target) = match read_work(&store, &status.chain, &status.profile, id) {
+        Ok(work) => work,
+        Err(Error::Unavailable(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let is_block = header.pow.to_difficulty(header.height).to_num() >= native_target;
+    Ok(Some(Share {
+        work_id: hex(&id),
+        parent_id: match job.parent {
+            Parent::Root => None,
+            Parent::Receipt(id) => Some(hex(&id)),
+        },
+        uncles: job.uncles.0.iter().map(|id| hex(id)).collect(),
+        anchor_height: job.anchor.height,
+        anchor_hash: hex(&job.anchor.hash),
+        timestamp: header.timestamp.timestamp(),
+        share_difficulty: job.difficulty,
+        grin_difficulty: native_target,
+        account: hex(&job.account),
+        is_block,
+        grin_hash: hex(header.hash().as_bytes()),
+        fees: work_fees(&store, &status.chain, &job, &header, is_block)?,
+    }))
+}
+
+#[derive(Serialize)]
+struct Payouts {
+    work_id: String,
+    fees: u64,
+    total_reward: u64,
+    winners_count: u32,
+    payouts: Vec<PayoutRow>,
+}
+
+#[derive(Serialize)]
+struct PayoutRow {
+    row_index: u32,
+    account: String,
+    payable: u64,
+    forfeited: u64,
+    verdict_code: u8,
+    verdict_reason: String,
+}
+
+fn payouts(service: &Service, id: Id) -> Result<Option<Payouts>> {
+    let status = &service.status;
+    let store = status.database.open()?;
+    let (job, header) = match read_work(&store, &status.chain, &status.profile, id) {
+        Ok((job, header, native_target))
+            if header.pow.to_difficulty(header.height).to_num() >= native_target =>
+        {
+            (job, header)
+        }
+        Ok(_)
+        | Err(Error::Unavailable(_) | Error::NativeUnavailable(_) | Error::CandidateRejected(_)) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(known_fees) = work_fees(&store, &status.chain, &job, &header, true)? else {
+        return Ok(None);
+    };
+    let plan = (|| {
+        let view = View::pin(&status.chain, status.profile.clone(), crate::unix_now_i64())?;
+        let plan = Validator::bounded(
+            &store,
+            &view,
+            service.limits.clone(),
+            service.cancel.clone(),
+            &mut EvalState::default(),
+        )
+        .plan(&job.parent, &job.anchor, 0)?;
+        view.check()?;
+        Ok::<_, Error>(plan)
+    })();
+    let plan = match plan {
+        Ok(plan) if plan.record.difficulty == job.difficulty => plan,
+        _ => return Ok(None),
+    };
+
+    let Some(total_reward) = status.profile.subsidy().checked_add(known_fees) else {
+        return Ok(None);
+    };
+    let mut payouts = vec![PayoutRow {
+        row_index: 0,
+        account: hex(&job.account),
+        payable: 0,
+        forfeited: 0,
+        verdict_code: CouponVerdict::Payable as u8,
+        verdict_reason: "finder reward".into(),
+    }];
+    let mut winners = BTreeSet::from([job.account]);
+    let mut paid = 0;
+    for account in &plan.record.accounts {
+        let address = hex(&account.account);
+        for outcome in &account.outcomes {
+            let payable = outcome.verdict == CouponVerdict::Payable;
+            if payable {
+                if account.account == job.account {
+                    continue;
+                }
+                paid += outcome.value;
+                winners.insert(account.account);
+            }
+            let row = Row::from(outcome);
+            payouts.push(PayoutRow {
+                row_index: payouts.len() as u32,
+                account: address.clone(),
+                payable: if payable { row.value } else { 0 },
+                forfeited: if payable { 0 } else { row.value },
+                verdict_code: row.code,
+                verdict_reason: row.reason,
+            });
         }
     }
-    result
+    let Some(finder_value) = total_reward.checked_sub(paid) else {
+        return Ok(None);
+    };
+    payouts[0].payable = finder_value;
+    Ok(Some(Payouts {
+        work_id: hex(&id),
+        fees: known_fees,
+        total_reward,
+        winners_count: winners.len() as u32,
+        payouts,
+    }))
+}
+
+#[derive(Serialize)]
+struct Headers {
+    headers: Vec<Header>,
+}
+
+#[derive(Serialize)]
+struct Header {
+    height: u64,
+    hash: String,
+}
+
+fn headers(chain: &Chain, from: u64, to: u64) -> Result<Headers> {
+    let unavailable = |error: grin_chain::Error| Error::NativeUnavailable(error.to_string());
+    let tip = chain.header_head().map_err(unavailable)?;
+    let to = to.min(tip.height);
+    if from > to {
+        return Ok(Headers {
+            headers: Vec::new(),
+        });
+    }
+    // Pin the range at its upper header and follow only that header's fork.
+    let mut header = if to == tip.height {
+        chain.get_block_header(&tip.last_block_h)
+    } else {
+        chain.get_header_by_height(to)
+    }
+    .map_err(unavailable)?;
+    let mut headers = Vec::new();
+    for height in (from..=to).rev() {
+        if header.height != height {
+            return Err(Error::Invalid("native header height"));
+        }
+        headers.push(Header {
+            height,
+            hash: hex(header.hash().as_bytes()),
+        });
+        if height > from {
+            header = chain.get_previous_header(&header).map_err(unavailable)?;
+        }
+    }
+    headers.reverse();
+    Ok(Headers { headers })
 }
 
 #[cfg(test)]

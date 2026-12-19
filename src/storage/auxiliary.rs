@@ -75,7 +75,7 @@ impl Store {
     }
     pub(crate) fn publish_wallet_catalogue(
         &mut self,
-        registration: &mut crate::wallet::CataloguePlan,
+        registration: &crate::wallet::CataloguePlan,
     ) -> Result<()> {
         let mut tx = self.reader.env.write_txn()?;
         self.stage_in(&mut tx, &registration.objects, false)?;
@@ -97,9 +97,6 @@ impl Store {
                 .put(&mut tx, WALLET_DERIVATION_FLOOR, &floor.to_be_bytes())?;
         }
         tx.commit()?;
-        if let Some(rewards) = registration.reserved_rewards.take() {
-            rewards.commit();
-        }
         Ok(())
     }
     pub(crate) fn write_peers(&self, bytes: &[u8]) -> Result<()> {

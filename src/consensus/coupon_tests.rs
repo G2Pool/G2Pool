@@ -285,15 +285,14 @@ fn first_available_invalid_leaf_forfeits_despite_a_usable_later_leaf() {
         birth,
         revision: 0,
     };
-    let mut plan = CataloguePlan {
+    let plan = CataloguePlan {
         inventory: inventory.key.id,
         previous: node.store.wallet_catalogue().unwrap(),
         bytes: encode(&record).unwrap(),
         objects: vec![page, inventory],
         derivation_floor: None,
-        reserved_rewards: None,
     };
-    node.store.publish_wallet_catalogue(&mut plan).unwrap();
+    node.store.publish_wallet_catalogue(&plan).unwrap();
     // Two equal-weight receipts commit the owner-signed catalogue. Together
     // they earn six of nine units against the prospective primary's three.
     let start = crate::unix_now_i64() - 20;

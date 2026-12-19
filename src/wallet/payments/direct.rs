@@ -15,7 +15,6 @@ use std::{
 pub struct DirectNodeClient {
     chain: Arc<Chain>,
     tx_pool: grin_servers::ServerTxPool,
-    version: Option<NodeVersionInfo>,
     stop: Arc<AtomicBool>,
 }
 
@@ -28,7 +27,6 @@ impl DirectNodeClient {
         Self {
             chain,
             tx_pool,
-            version: None,
             stop,
         }
     }
@@ -105,16 +103,11 @@ impl NodeClient for DirectNodeClient {
 
     fn get_version_info(&mut self) -> Option<NodeVersionInfo> {
         self.check_running().ok()?;
-        if let Some(version) = &self.version {
-            return Some(version.clone());
-        }
-        let version = NodeVersionInfo {
+        Some(NodeVersionInfo {
             node_version: "embedded".into(),
             block_header_version: self.chain.head_header().ok()?.version.0,
             verified: Some(true),
-        };
-        self.version = Some(version.clone());
-        Some(version)
+        })
     }
 
     fn get_chain_tip(&self) -> Result<(u64, String), grin_wallet_libwallet::Error> {

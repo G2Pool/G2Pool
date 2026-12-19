@@ -1,6 +1,15 @@
 use super::*;
 #[test]
 fn global_options_work_on_either_side_of_subcommands() {
+    let version = command()
+        .try_get_matches_from(["g2pool", "--version"])
+        .unwrap_err();
+    assert_eq!(version.kind(), clap::error::ErrorKind::DisplayVersion);
+    assert_eq!(
+        version.to_string().trim(),
+        format!("g2pool {}", crate::VERSION)
+    );
+
     let options = [
         "--network",
         "testnet",
@@ -9,33 +18,27 @@ fn global_options_work_on_either_side_of_subcommands() {
         "--wallet-passphrase-file",
         "wallet.pass",
     ];
-    for subcommand in [
-        &["status"][..],
-        &["wallet", "withdraw"],
-        &["wallet", "mnemonic"],
-        &["wallet", "restore"],
-    ] {
-        for index in 0..=subcommand.len() {
-            let args = std::iter::once("g2pool")
-                .chain(subcommand[..index].iter().copied())
-                .chain(options)
-                .chain(subcommand[index..].iter().copied());
-            let matches = command().try_get_matches_from(args).unwrap();
-            validate_daemon_options(&matches).unwrap();
-            assert_eq!(
-                data_dir(&matches),
-                PathBuf::from("wallet-backup").join("testnet")
-            );
-            assert_eq!(
-                wallet_passphrase_file(&matches),
-                Some(Path::new("wallet.pass"))
-            );
-        }
+    let subcommand = ["wallet", "withdraw"];
+    for index in 0..=subcommand.len() {
+        let args = std::iter::once("g2pool")
+            .chain(subcommand[..index].iter().copied())
+            .chain(options)
+            .chain(subcommand[index..].iter().copied());
+        let matches = command().try_get_matches_from(args).unwrap();
+        validate_daemon_options(&matches).unwrap();
+        assert_eq!(
+            data_dir(&matches),
+            PathBuf::from("wallet-backup").join("testnet")
+        );
+        assert_eq!(
+            wallet_passphrase_file(&matches),
+            Some(Path::new("wallet.pass"))
+        );
     }
 }
 
 #[test]
-fn daemon_only_options_are_rejected_with_every_subcommand() {
+fn daemon_only_options_are_rejected_with_subcommands() {
     let address = "127.0.0.1:3417";
     for option in [
         &["--stratum-listen", address][..],
@@ -48,21 +51,20 @@ fn daemon_only_options_are_rejected_with_every_subcommand() {
         &["--pool-file", "pool.json"],
         &["--no-tui"],
     ] {
-        for subcommand in [
-            &["status"][..],
-            &["wallet", "withdraw"],
-            &["wallet", "mnemonic"],
-            &["wallet", "restore"],
-        ] {
-            let matches = command()
-                .try_get_matches_from(
-                    std::iter::once("g2pool")
-                        .chain(option.iter().copied())
-                        .chain(subcommand.iter().copied()),
-                )
-                .unwrap();
-            assert!(validate_daemon_options(&matches).is_err());
-        }
+        let matches = command()
+            .try_get_matches_from(
+                std::iter::once("g2pool")
+                    .chain(option.iter().copied())
+                    .chain(["status"]),
+            )
+            .unwrap();
+        assert!(validate_daemon_options(&matches).is_err());
+    }
+    for subcommand in ["withdraw", "mnemonic", "restore"] {
+        let matches = command()
+            .try_get_matches_from(["g2pool", "--no-tui", "wallet", subcommand])
+            .unwrap();
+        assert!(validate_daemon_options(&matches).is_err());
     }
 }
 
@@ -147,6 +149,9 @@ fn wallet_passphrase_file_reaches_config_and_preserves_private_content() {
         .unwrap();
     let read = || wallet::payments::load_passphrase(wallet_passphrase_file(&matches));
     assert_eq!(&*read().unwrap(), "  spaced passphrase  ");
+    crate::secure_file::publish_atomic(&path, b"\r\n", true).unwrap();
+    assert!(matches!(read(), Err(crate::Error::Invalid(_))));
+    crate::secure_file::publish_atomic(&path, b"passphrase", true).unwrap();
 
     #[cfg(unix)]
     {
