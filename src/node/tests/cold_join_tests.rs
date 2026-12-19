@@ -82,13 +82,7 @@ fn cold_catalogue_churn_window(window: usize) {
     // Exercise mainnet catalogue/allocation policy with cheap AutomatedTesting
     // proofs. Native body checks still enforce the testing weight limit; this
     // one-account fixture is not a mainnet-sized output workload.
-    source.profile.network = ChainTypes::Mainnet;
-    source.profile.unit_budget = Profile::new(
-        source.profile.genesis,
-        ChainTypes::Mainnet,
-        &crate::pool::Pool::alpha(),
-    )
-    .unit_budget;
+    source.profile.overrides.unit_budget = Some(crate::codec::PUBLIC_UNIT_BUDGET);
     source
         .store
         .attach_native(source.chain.clone(), source.profile.clone())
@@ -352,7 +346,7 @@ fn cold_contributor_window(advance_native: bool) {
     );
     if advance_native {
         assert_eq!(record.anchor.height, 4);
-        let units = usize::from(source.profile.unit_budget);
+        let units = usize::from(source.profile.unit_budget());
         assert!(record
             .receipts
             .windows(2)

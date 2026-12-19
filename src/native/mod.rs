@@ -1344,8 +1344,8 @@ pub struct Work {
 }
 
 pub(crate) fn check_work_proof_shape(header: &BlockHeader, profile: &Profile) -> Result<()> {
-    if header.pow.edge_bits() != profile.edge_bits
-        || header.pow.proof.proof_size() != usize::from(profile.proof_size)
+    if header.pow.edge_bits() != profile.edge_bits()
+        || header.pow.proof.proof_size() != usize::from(profile.proof_size())
     {
         return Err(Error::CandidateRejected("proof profile"));
     }
@@ -1420,8 +1420,8 @@ where
         Parent::Root => None,
         Parent::Receipt(id) => Some(*id),
     };
-    let depth = usize::from(view.profile.uncle_depth);
-    let mut remaining = view.profile.retarget_receipts;
+    let depth = usize::from(view.profile.uncle_depth());
+    let mut remaining = view.profile.retarget_receipts();
     let mut sampled = 0;
     let mut uncle_support = 0;
     let mut spine: Vec<Arc<Work>> = Vec::new();
@@ -1451,9 +1451,6 @@ where
                 restart = Some((newer_height, seed));
             } else if remaining > 0 {
                 let uncles = work.job.uncles.0.len();
-                if uncles > usize::from(view.profile.max_uncles) {
-                    return Err(Error::CandidateRejected("too many uncles"));
-                }
                 remaining = remaining.saturating_sub(1 + uncles);
                 sampled += 1;
                 if uncles != 0 {
@@ -1581,7 +1578,7 @@ impl Work {
             return Err(Error::CandidateRejected("timestamp"));
         }
         check_work_proof_shape(&header, &view.profile)?;
-        if job.difficulty < consensus::graph_weight(header.height, view.profile.edge_bits) {
+        if job.difficulty < consensus::graph_weight(header.height, view.profile.edge_bits()) {
             return Err(Error::CandidateRejected("assigned graph weight"));
         }
         if header.pow.to_difficulty(header.height).to_num() < job.difficulty {
@@ -1625,7 +1622,7 @@ impl Work {
         if job.timestamp
             > view
                 .now
-                .checked_add(i64::from(view.profile.future_seconds))
+                .checked_add(i64::from(view.profile.future_seconds()))
                 .ok_or(Error::Invalid("clock overflow"))?
         {
             return Err(Error::Future);

@@ -29,7 +29,7 @@ fn mint_coupons(node: &Node, signer: &Signer, wallet: &Wallet, slots: &[CouponSl
         grin_chain::store::DifficultyIter::from(parent.hash(), node.chain.store()),
     );
     let remainder = wallet
-        .reward(signer, node.profile.subsidy - slots.len() as u64 * value)
+        .reward(signer, node.profile.subsidy() - slots.len() as u64 * value)
         .unwrap();
     let mut block = Block::new(
         &parent,
@@ -116,7 +116,7 @@ fn confirm_payout(node: &mut Node, signer: &Signer, wallet: &Wallet, financial: 
 #[test]
 fn renewed_inventory_keeps_new_work_payable_after_registration_cap() {
     let (mut source, signer, wallet, dir) = crate::node::tests::setup();
-    source.profile.lifetime = 2;
+    source.profile.overrides.lifetime = Some(2);
     source
         .store
         .attach_native(source.chain.clone(), source.profile.clone())
@@ -178,7 +178,7 @@ fn renewed_inventory_keeps_new_work_payable_after_registration_cap() {
 #[test]
 fn cold_finder_pays_an_offline_receipt_at_its_last_eligible_anchor() {
     let (mut node, signer, wallet, dir) = crate::node::tests::setup();
-    node.profile.lifetime = 2;
+    node.profile.overrides.lifetime = Some(2);
     node.store
         .attach_native(node.chain.clone(), node.profile.clone())
         .unwrap();
@@ -378,9 +378,9 @@ fn twelve_real_native_utxos_exhaust_a_row_and_forfeit_it_to_the_finder() {
     assert_eq!(account.outcomes[1].verdict, CouponVerdict::Payable);
     assert_eq!(account.outcomes[1].value, 2 * unit);
     assert_eq!(financial.record.paid, 5 * unit);
-    assert_eq!(financial.record.finder, node.profile.subsidy - 5 * unit);
+    assert_eq!(financial.record.finder, node.profile.subsidy() - 5 * unit);
     let settlement = financial.settle(signer.account());
-    assert_eq!(settlement.finder, node.profile.subsidy - 2 * unit);
+    assert_eq!(settlement.finder, node.profile.subsidy() - 2 * unit);
     assert_eq!(settlement.coupons.len(), 1);
     drop(view);
     confirm_payout(&mut node, &signer, &wallet, &financial);
@@ -390,7 +390,7 @@ fn twelve_real_native_utxos_exhaust_a_row_and_forfeit_it_to_the_finder() {
 fn first_available_invalid_leaf_forfeits_despite_a_usable_later_leaf() {
     let (mut node, signer, wallet, dir) = crate::node::tests::setup_with_difficulty(Some(40));
     // Leave one native block of inventory age within the testing maturity.
-    node.profile.lifetime = 2;
+    node.profile.overrides.lifetime = Some(2);
     node.store
         .attach_native(node.chain.clone(), node.profile.clone())
         .unwrap();
@@ -489,7 +489,7 @@ fn first_available_invalid_leaf_forfeits_despite_a_usable_later_leaf() {
     );
     assert_eq!(outcomes[1].value, 4 * unit);
     assert_eq!(financial.record.paid, 4 * unit);
-    assert_eq!(financial.record.finder, node.profile.subsidy - 4 * unit);
+    assert_eq!(financial.record.finder, node.profile.subsidy() - 4 * unit);
     drop(validator);
     drop(view);
     let (mut peer, finder, finder_wallet) =
@@ -510,7 +510,7 @@ fn coupon_rejects_kernel_below_binding_floor() {
     let view = node.view().unwrap();
     let (keys, path) = native_reward_key(96_901);
     let (output, _) = reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
-    let value = view.profile.subsidy;
+    let value = view.profile.subsidy();
     let secret = keys
         .derive_key(value, &path, SwitchCommitmentType::Regular)
         .unwrap();

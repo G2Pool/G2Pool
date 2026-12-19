@@ -90,6 +90,7 @@ fn dormant_sibling_remains_eligible_under_one_optional_budget() {
             limits: &limits,
             cancel: &target.cancel,
             facts: None,
+            selection_cap: MAX_JOB_UNCLES,
         },
         &|| Ok(()),
     )
@@ -112,6 +113,7 @@ fn dormant_sibling_remains_eligible_under_one_optional_budget() {
                 limits: &limits,
                 cancel: &target.cancel,
                 facts,
+                selection_cap: MAX_JOB_UNCLES,
             },
             &|| Ok(()),
         )
@@ -133,6 +135,7 @@ fn dormant_sibling_remains_eligible_under_one_optional_budget() {
                 limits: &exhausted,
                 cancel: &target.cancel,
                 facts: None,
+                selection_cap: MAX_JOB_UNCLES,
             },
             &|| Ok(()),
         )
@@ -289,11 +292,7 @@ mod reuse_tests {
         }
         for cap in [1, 2] {
             for seeded in [false, true] {
-                let mut profile = target.profile.clone();
-                profile.max_uncles = cap;
-                let view =
-                    native::View::pin(&target.chain, profile, crate::unix_now_i64())
-                        .unwrap();
+                let view = target.view().unwrap();
                 let facts = if seeded {
                     target.verified_facts(&view.head)
                 } else {
@@ -307,11 +306,12 @@ mod reuse_tests {
                         limits: &target.limits,
                         cancel: &target.cancel,
                         facts,
+                        selection_cap: cap,
                     },
                     &|| Ok(()),
                 )
                 .unwrap();
-                assert_eq!(selected.len(), usize::from(cap));
+                assert_eq!(selected.len(), cap);
                 assert!(selected.windows(2).all(|w| w[0].tip < w[1].tip));
                 for uncle in selected {
                     let mut validator = Validator::bounded(
@@ -469,8 +469,8 @@ mod phase_tests {
             .process_block(block, grin_chain::Options::MINE)
             .unwrap();
         let next = prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
-        crate::node::tests::assert_finder_amount(&current, node.profile.subsidy);
-        crate::node::tests::assert_finder_amount(&next, node.profile.subsidy);
+        crate::node::tests::assert_finder_amount(&current, node.profile.subsidy());
+        crate::node::tests::assert_finder_amount(&next, node.profile.subsidy());
         assert_ne!(next.job.finder_reward, current.job.finder_reward);
     }
 
@@ -490,7 +490,7 @@ mod phase_tests {
                 .process_block(block, grin_chain::Options::MINE)
                 .unwrap();
         }
-        let subsidy = node.profile.subsidy;
+        let subsidy = node.profile.subsidy();
         let fee = tx_fee(7, 10, 1);
         let (keys, _) = native_reward_key(funding);
         let mut transfers = Vec::new();
@@ -881,6 +881,7 @@ mod optional_rejection_tests {
                     limits: &target.limits,
                     cancel: &target.cancel,
                     facts: None,
+                    selection_cap: MAX_JOB_UNCLES,
                 },
                 &|| Ok(()),
             )
@@ -888,7 +889,7 @@ mod optional_rejection_tests {
         assert_eq!(select(&view).unwrap()[0].tip, sibling);
         // Explicit rule incompatibility, not a native reorg: these authentic
         // retained shares were validated with the original subsidy.
-        view.profile.subsidy -= 1;
+        view.profile.overrides.subsidy = Some(view.profile.subsidy() - 1);
         assert!(matches!(
             Validator::bounded(
                 &target.store,

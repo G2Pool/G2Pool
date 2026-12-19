@@ -462,8 +462,8 @@ fn full_receipt_window_retains_inventory_keys_without_coupon_pages() {
     global::set_local_chain_type(ChainTypes::Mainnet);
     let profile = Profile::new([0; 32], ChainTypes::Mainnet, &crate::pool::Pool::alpha());
     let live = profile.receipt_window();
-    let depth = usize::from(profile.uncle_depth);
-    let uncles = usize::from(profile.max_uncles);
+    let depth = usize::from(profile.uncle_depth());
+    let uncles = MAX_JOB_UNCLES;
     let inventories = 2 * (live - 1) + (depth + 1) * (uncles + 1);
     assert_eq!((live, inventories), (2_048, 4_175));
     let dir = tempfile::tempdir().unwrap();

@@ -198,7 +198,7 @@ fn reissued_coinbase_can_be_spent_again_by_replaying_its_old_transaction() {
     let keys = ExtKeychain::from_seed(&[17; 32], false).unwrap();
     let builder = ProofBuilder::new(&keys);
     let path = |child| ExtKeychainPath::new(1, child, 0, 0, 0).to_identifier();
-    let amount = node.profile.subsidy;
+    let amount = node.profile.subsidy();
     let original = crate::node::tests::native_block(&node, &node.chain.genesis(), 777);
     let coinbase = (original.outputs()[0], original.kernels()[0]);
     let commitment = coinbase.0.commitment();

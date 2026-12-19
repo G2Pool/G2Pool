@@ -185,7 +185,7 @@ fn transaction_selection_keeps_fitting_transfers_and_skips_spent_entries() {
     let transactions = [0, 1].map(|index| {
         let (keys, input) = native_reward_key(funding + index);
         let (_, output) = native_reward_key(funding + 10 + index);
-        let value = node.profile.subsidy;
+        let value = node.profile.subsidy();
         let fee = tx_fee(1, 1, 1) * u64::from(index + 1);
         let transaction = build::transaction(
             KernelFeatures::Plain {
@@ -436,7 +436,7 @@ fn transaction_selection_trims_reward_appends_and_rechecks_cached_bodies() {
     )
     .unwrap();
     store.bind_wallet(signer.account()).unwrap();
-    let mut value = profile.subsidy;
+    let mut value = profile.subsidy();
     let mut node = Node::start(chain, profile, store, Limits::default(), synchronized()).unwrap();
 
     let limit = global::max_block_weight();
@@ -553,7 +553,7 @@ fn mining_omits_immature_and_height_locked_transfers_after_a_shorter_reorg() {
     let mut pool = grin_pool::Pool::new(adapter, "reorg transactions".into());
     let fee = tx_fee(1, 1, 1);
     let fields = FeeFields::new(0, fee).unwrap();
-    let value = node.profile.subsidy;
+    let value = node.profile.subsidy();
     let transactions = [
         KernelFeatures::HeightLocked {
             fee: fields,
@@ -637,7 +637,7 @@ fn transaction_selection_uses_the_body_maturity_cutoff_during_a_header_fork() {
     let (keys, first) = native_reward_key(funding);
     let (_, second) = native_reward_key(funding + 1);
     let owner = crate::wallet::Signer::from_keychain(keys.clone()).unwrap();
-    let value = node.profile.subsidy / 2;
+    let value = node.profile.subsidy() / 2;
     let left = owner.reward(value, first.clone()).unwrap();
     let right = owner.reward(value, second.clone()).unwrap();
     let mut split = native_block(&node, &genesis, funding + 2);
@@ -1241,7 +1241,7 @@ fn binding_reselection_skips_low_kernels_and_their_dependents() {
             .process_block(block, grin_chain::Options::NONE)
             .unwrap();
     }
-    let value = node.profile.subsidy;
+    let value = node.profile.subsidy();
     let fee = tx_fee(1, 1, 1);
     let features = KernelFeatures::Plain {
         fee: FeeFields::new(0, fee).unwrap(),

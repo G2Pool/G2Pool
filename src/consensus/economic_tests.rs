@@ -31,7 +31,7 @@ fn first_share_credits_the_newcomer_and_can_be_verified_by_the_prior_owner() {
     assert!(newcomer.store.wallet_catalogue().unwrap().is_none());
     let (tip, template) = share(&mut newcomer, &signer, &wallet);
     let unit = newcomer.profile.payout_unit();
-    let subsidy = newcomer.profile.subsidy;
+    let subsidy = newcomer.profile.subsidy();
     let (finder, kernel) = crate::node::tests::finder_reward(&template);
     assert!([4, 5].into_iter().any(|units| {
         native::coupon_amount_valid(&finder, &kernel, subsidy - units * unit).unwrap()
@@ -71,7 +71,7 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
     // payout work cap; AutomatedTesting's ordinary target can admit only one.
     let (mut left, signer, payments, dir) = crate::node::tests::setup_with_difficulty(Some(10_240));
     // Payout keeps four positions while retarget uses three receipts.
-    left.profile.payout_receipts = 4;
+    left.profile.overrides.payout_receipts = Some(4);
     left.store
         .attach_native(left.chain.clone(), left.profile.clone())
         .unwrap();
@@ -184,7 +184,7 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
     assert_eq!(financial.record.paid, u64::from(historical_units) * unit);
     assert_eq!(
         financial.record.paid + financial.record.finder,
-        target.profile.subsidy
+        target.profile.subsidy()
     );
     let fees = 2 * unit;
     let with_fees = Validator::bounded(
@@ -202,7 +202,7 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
             .unwrap();
     crate::node::tests::assert_finder_amount(
         &template,
-        target.profile.subsidy - u64::from(other_units) * unit,
+        target.profile.subsidy() - u64::from(other_units) * unit,
     );
     for (owner, output, kernel) in &financial.coupons {
         let included = *owner != signer.account();

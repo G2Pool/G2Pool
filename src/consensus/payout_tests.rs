@@ -13,11 +13,11 @@ fn payout_clips_boundary_work_before_splitting_uncle_credit() {
         .process_block(block, grin_chain::Options::MINE)
         .unwrap();
     let mut view = node.view().unwrap();
-    view.profile.lifetime = 1;
-    view.profile.payout_receipts = 5;
+    view.profile.overrides.lifetime = Some(1);
+    view.profile.overrides.payout_receipts = Some(5);
     // A one-to-one match between units and weighted work removes rounding.
-    view.profile.network = grin_core::global::ChainTypes::Mainnet;
-    view.profile.unit_budget = 100;
+    view.profile.overrides.maturity = Some(grin_core::consensus::COINBASE_MATURITY);
+    view.profile.overrides.unit_budget = Some(100);
     let head = &view.head;
     let genesis = Anchor {
         height: 0,
@@ -77,7 +77,7 @@ fn payout_clips_boundary_work_before_splitting_uncle_credit() {
     validator.seed(&facts);
 
     let target = 10;
-    let work_limit = view.profile.payout_work_limit(target).unwrap();
+    let work_limit = view.profile.payout_work_limit(target);
     for (current, expected_receipts, expected_weights) in [
         (10, vec![(4, 0, 12)], vec![(4, 50)]),
         // The clipped uncle credits 3 work, split into 12 and 3 weight.

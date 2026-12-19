@@ -454,7 +454,7 @@ async fn active_window_and_winning_share_report_consensus_payouts() {
     let (keys, input) = native_reward_key(funding);
     let (_, output) = native_reward_key(funding + 10);
     let fee = tx_fee(1, 1, 1);
-    let subsidy = prior.profile.subsidy;
+    let subsidy = prior.profile.subsidy();
     let transfer = build::transaction(
         KernelFeatures::Plain {
             fee: FeeFields::new(0, fee).unwrap(),
@@ -533,8 +533,8 @@ async fn active_window_and_winning_share_report_consensus_payouts() {
     assert!(block_plan.receipts.iter().all(|row| row.class == 0));
     let profile = &node.profile;
     let graphs = |template: &crate::mining::Template| {
-        let weight = graph_weight(template.block.header.height, profile.edge_bits);
-        template.job.difficulty as f64 / weight as f64 * f64::from(profile.proof_size)
+        let weight = graph_weight(template.block.header.height, profile.edge_bits());
+        template.job.difficulty as f64 / weight as f64 * f64::from(profile.proof_size())
     };
     let exposure = 2.0 * elapsed as f64;
     let first_gps = graphs(&first_template) / exposure;
@@ -543,7 +543,7 @@ async fn active_window_and_winning_share_report_consensus_payouts() {
     assert_ne!(share_graphs.fract(), 0.0);
     let payout_unit = profile.payout_unit();
     let receipt_limit = profile.receipt_window() - 1;
-    let total_units = profile.unit_budget;
+    let total_units = profile.unit_budget();
 
     // Use the later winning header as an uncle in a receipt fixture to separate its
     // contribution to the work estimate from its effect on the primary interval.
@@ -554,10 +554,10 @@ async fn active_window_and_winning_share_report_consensus_payouts() {
     uncle.work_id = work_id;
     uncle.account = signer.account();
     uncle.class = 1;
-    let weight = graph_weight(winner.block.header.height, profile.edge_bits);
+    let weight = graph_weight(winner.block.header.height, profile.edge_bits());
     uncle.difficulty = winner.native_target().div_ceil(weight) * weight + weight / 2;
     let uncle_gps =
-        uncle.difficulty as f64 / weight as f64 * f64::from(profile.proof_size) / exposure;
+        uncle.difficulty as f64 / weight as f64 * f64::from(profile.proof_size()) / exposure;
     sampled.receipts.push(uncle);
     let forfeiting = &mut sampled.accounts[0];
     let forfeiting_account = hex(&forfeiting.account);

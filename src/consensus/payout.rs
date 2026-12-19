@@ -204,7 +204,7 @@ impl<S: Source> Validator<'_, '_, S> {
     }
 
     pub fn plan(&mut self, parent: &Parent, anchor: &Anchor, fees: u64) -> Result<Financial> {
-        let subsidy = self.view.profile.subsidy;
+        let subsidy = self.view.profile.subsidy();
         let reward = subsidy
             .checked_add(fees)
             .ok_or(Error::Invalid("reward overflow"))?;
@@ -257,7 +257,7 @@ impl<S: Source> Validator<'_, '_, S> {
             return Ok(state.financial.settle(job.account));
         }
         let mut settlement = Settlement {
-            finder: self.view.profile.subsidy,
+            finder: self.view.profile.subsidy(),
             coupons: Vec::new(),
         };
         self.distribute_payout(
@@ -330,7 +330,7 @@ impl<S: Source> Validator<'_, '_, S> {
                 let inventory = self.inventory(work)?;
                 let birth = work.job().anchor.height;
                 let expires = birth
-                    .checked_add(self.view.profile.lifetime)
+                    .checked_add(self.view.profile.lifetime())
                     .ok_or(Error::Invalid("expiry overflow"))?;
                 if !(birth <= anchor.height && anchor.height < expires) {
                     return Err(Error::Invalid("receipt payout expiry"));
@@ -371,9 +371,9 @@ impl<S: Source> Validator<'_, '_, S> {
         let inputs = self.payout_inputs(
             parent,
             anchor,
-            self.view.profile.payout_work_limit(target)? - current,
+            self.view.profile.payout_work_limit(target) - current,
         )?;
-        let units = self.view.profile.payout_units()?;
+        let units = self.view.profile.unit_budget();
         let mut accounts: BTreeMap<Point, AccountAllocation> = BTreeMap::new();
         let mut primary_owner = None;
         for ((w, class, credited), inventory) in inputs.entries.into_iter().zip(inputs.inventories)
@@ -452,7 +452,7 @@ impl<S: Source> Validator<'_, '_, S> {
         }))?;
         let mut cs = BTreeSet::new();
         let mut es = BTreeSet::new();
-        let mut remaining = self.view.profile.subsidy;
+        let mut remaining = self.view.profile.subsidy();
         for (owner, allocation) in accounts {
             let AccountAllocation {
                 units: allocated,

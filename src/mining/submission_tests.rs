@@ -90,7 +90,7 @@ pub(crate) fn winner_below_pool_target(
             .to_num();
         let graph = grin_core::consensus::graph_weight(
             template.block.header.height,
-            node.profile.edge_bits,
+            node.profile.edge_bits(),
         );
         if template.job.difficulty <= target.max(graph) {
             continue;
@@ -179,7 +179,7 @@ fn native_winner_below_retargeted_pool_target_is_submitted_without_pool_credit()
 
     // The newest primary alone crosses the remaining work budget and is clipped
     // to it. The only historical account gets the first rounding interval.
-    let precision = u128::from(node.profile.payout_units().unwrap());
+    let precision = u128::from(node.profile.unit_budget());
     let historical_weight = 5 * u128::from(target);
     let digest = codec::hash("PAYOUT_ROUNDING", &view.head.hash);
     let draw = u128::from_be_bytes(digest[..16].try_into().unwrap());
@@ -189,7 +189,7 @@ fn native_winner_below_retargeted_pool_target_is_submitted_without_pool_credit()
     };
     let units = contributor_units(target);
     assert!(units > contributor_units(template.job.difficulty));
-    let expected_finder = node.profile.subsidy - units * node.profile.payout_unit();
+    let expected_finder = node.profile.subsidy() - units * node.profile.payout_unit();
     crate::node::tests::assert_finder_amount(&template, expected_finder);
     drop(view);
 
