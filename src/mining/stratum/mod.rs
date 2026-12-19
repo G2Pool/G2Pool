@@ -14,7 +14,7 @@ use grin_core::pow::Proof;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     net::TcpListener,
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
@@ -945,23 +945,28 @@ impl Mining {
         }
     }
 
-    pub(crate) fn job_pin_check(&self) -> Result<impl Fn(Key) -> bool + use<>> {
+    pub(crate) fn job_roots(&self) -> Result<BTreeSet<Key>> {
         let mut jobs = self
             .jobs
             .lock()
             .map_err(|_| Error::Invalid("job registry poisoned"))?;
         jobs.templates.expire(Instant::now());
         jobs.active.retain(|_, job| job.strong_count() > 0);
-        // Keep a submission's template alive through the collection turn,
-        // including when its advertised lease has already expired.
-        let mut templates: Vec<_> = jobs.templates.values().cloned().collect();
-        templates.extend(
-            jobs.active
-                .iter()
-                .filter(|(id, _)| jobs.templates.get(**id).is_none())
-                .filter_map(|(_, job)| job.upgrade()),
-        );
-        Ok(move |key| templates.iter().any(|job| job.pins_key(key)))
+        // Include active submissions whose advertised lease has already expired.
+        let mut roots: BTreeSet<_> = jobs
+            .templates
+            .values()
+            .flat_map(|job| job.dependencies.iter().copied())
+            .collect();
+        for job in jobs
+            .active
+            .iter()
+            .filter(|(id, _)| jobs.templates.get(**id).is_none())
+            .filter_map(|(_, job)| job.upgrade())
+        {
+            roots.extend(job.dependencies.iter().copied());
+        }
+        Ok(roots)
     }
     pub(crate) fn admit_submission_for(
         &self,

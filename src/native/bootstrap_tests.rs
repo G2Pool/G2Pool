@@ -49,9 +49,6 @@ fn source(chain: Arc<Chain>, path: &Path, lifetime: u64) -> (Node, Signer, Walle
     // Build the legacy, unsafe finance policy only inside this fixture. The
     // production startup guard correctly prevents starting it after fast sync.
     node.profile.extend_finance_fixture(lifetime);
-    node.store
-        .attach_native(chain, node.profile.clone())
-        .unwrap();
     (node, signer, wallet)
 }
 
@@ -160,7 +157,8 @@ fn snapshot_bootstrap_cold_validation_requires_the_full_nested_finance_horizon()
     let mut safe_tip = None;
     for height in 1..=head_height {
         let parent = chain.head_header().unwrap();
-        let block = crate::node::tests::native_block(&safe_source, &parent, 500_000 + height as u32);
+        let block =
+            crate::node::tests::native_block(&safe_source, &parent, 500_000 + height as u32);
         chain
             .process_block(block, grin_chain::Options::MINE)
             .unwrap();
@@ -244,7 +242,7 @@ fn snapshot_bootstrap_cold_validation_requires_the_full_nested_finance_horizon()
             Default::default(),
         )
         .unwrap();
-        store.stage(&objects).unwrap();
+        store.stage_checked(&objects).unwrap();
         let cold = View::pin(&restored, source.profile.clone(), view.now).unwrap();
         let anchor = |height| Anchor {
             height,

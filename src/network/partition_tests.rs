@@ -70,15 +70,8 @@ impl Link {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
-        self.workers.push(
-            start(
-                &[address],
-                node.clone(),
-                self.stop.clone(),
-                4,
-            )
-            .unwrap(),
-        );
+        self.workers
+            .push(start(&[address], node.clone(), self.stop.clone(), 4).unwrap());
         address
     }
 }
@@ -93,7 +86,10 @@ impl Drop for Link {
 
 #[test]
 fn a_cold_node_follows_a_moving_branch_from_an_independent_root() {
-    use crate::{node::tests, wallet::payments::{tests::Offline, Payments}};
+    use crate::{
+        node::tests,
+        wallet::payments::{tests::Offline, Payments},
+    };
     use grin_core::core::Transaction;
 
     let receipts = 12;
@@ -101,10 +97,6 @@ fn a_cold_node_follows_a_moving_branch_from_an_independent_root() {
     donor.profile.set_receipt_windows(32);
     let profile = donor.profile.clone();
     let chain = donor.chain.clone();
-    donor
-        .store
-        .attach_native(chain.clone(), profile.clone())
-        .unwrap();
     let open = |name: &str, account| {
         let mut store = Store::open(
             &dir.path().join(name),
@@ -238,7 +230,9 @@ fn cold_join_losing_shares_without_transaction_objects() {
     let submit_worker = thread::spawn({
         let stop = submit_stop.clone();
         move || {
-            grin_core::global::set_local_chain_type(grin_core::global::ChainTypes::AutomatedTesting);
+            grin_core::global::set_local_chain_type(
+                grin_core::global::ChainTypes::AutomatedTesting,
+            );
             crate::mining::submission::submit_peer_winners(&target_chain, native_blocks, &stop);
         }
     });
@@ -378,8 +372,7 @@ fn cold_join_losing_shares_without_transaction_objects() {
     let deadline = Instant::now() + Duration::from_secs(60);
     while {
         let target = lock(&target).unwrap();
-        !(target.knows_head(winner_tip)
-            && target.chain.head_header().unwrap().hash() == winner)
+        !(target.knows_head(winner_tip) && target.chain.head_header().unwrap().hash() == winner)
     } {
         assert!(
             Instant::now() < deadline,
@@ -396,7 +389,7 @@ fn cold_join_losing_shares_without_transaction_objects() {
 
     // Historical losing-share cold validation must finish while both Grin
     // read locks are held (never requiring a native write lock).
-    let source = target.store.read_source().unwrap();
+    let store = target.store.snapshot().unwrap();
     let target_chain = target.chain.clone();
     let target_profile = target.profile.clone();
     let headers = target_chain.header_pmmr();
@@ -407,13 +400,9 @@ fn cold_join_losing_shares_without_transaction_objects() {
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         scope.spawn(move || {
             grin_core::global::set_local_chain_type(target_profile.network);
-            let store = source.open().unwrap();
-            let view = crate::native::View::pin(
-                &target_chain,
-                target_profile,
-                crate::unix_now_i64(),
-            )
-            .unwrap();
+            let view =
+                crate::native::View::pin(&target_chain, target_profile, crate::unix_now_i64())
+                    .unwrap();
             let evaluation = crate::consensus::Validator::bounded(
                 &store,
                 &view,
@@ -504,29 +493,31 @@ fn replay_native_chain(
     for height in 1..=source.head().unwrap().height {
         let header = source.get_header_by_height(height).unwrap();
         let block = source.get_block(&header.hash()).unwrap();
-        chain.process_block(block, grin_chain::Options::MINE).unwrap();
+        chain
+            .process_block(block, grin_chain::Options::MINE)
+            .unwrap();
     }
     Arc::new(chain)
 }
 
 fn recover(node: &mut Node) {
     for _ in 0..200 {
-        let Some(recovery) = node.prepare_recovery().unwrap() else {
+        let Some(turn) = node.prepare_pending_head().unwrap() else {
             if matches!(
                 node.parent(),
-                Err(crate::Error::Capacity("pool recovery is incomplete"))
+                Err(crate::Error::View | crate::Error::Capacity("pool recovery is incomplete"))
             ) {
                 let waiting: Vec<_> = node
                     .acquisition_heads()
-                    .unwrap()
                     .into_iter()
-                    .map(|tip| (tip, node.waiting_for(tip)))
+                    .map(|tip| (tip, node.indexed_dependency(tip)))
                     .collect();
                 panic!("partition recovery stalled: {waiting:?}");
             }
             return;
         };
-        node.finish_recovery(recovery.run()).unwrap();
+        let (turn, outcome) = turn.run();
+        node.finish_turn(turn, outcome).unwrap();
     }
     panic!("partition recovery did not finish");
 }
@@ -614,11 +605,12 @@ fn partition_heals_to_stronger_branch_over_transport_and_survives_restart_collec
     };
     let mut restarted = reopen();
     recover(&mut restarted);
-    for _ in 0..8 {
-        restarted
-            .collect_turn(crate::unix_now_i64() + 1, &|_| false)
-            .unwrap();
-    }
+    let now = crate::unix_now();
+    let job_roots = Default::default();
+    restarted.collect_turn(now, &job_roots).unwrap();
+    restarted
+        .collect_turn(now + crate::storage::ACQUISITION_LIFETIME, &job_roots)
+        .unwrap();
     assert_eq!(restarted.parent().unwrap(), Parent::Receipt(strong_tip));
     assert!(restarted.knows_head(strong_tip));
     drop(restarted);

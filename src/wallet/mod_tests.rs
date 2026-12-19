@@ -6,9 +6,7 @@ pub(crate) fn kernel(secret: secp::key::SecretKey, features: KernelFeatures) -> 
     native::KernelSigner::new(&secp, secret, features)?.sign(&secp, None)
 }
 
-fn direct_node_client(
-    chain: std::sync::Arc<grin_chain::Chain>,
-) -> payments::DirectNodeClient {
+fn direct_node_client(chain: std::sync::Arc<grin_chain::Chain>) -> payments::DirectNodeClient {
     use grin_servers::common::adapters::{PoolToChainAdapter, PoolToNetAdapter};
     let pool = std::sync::Arc::new(grin_util::RwLock::new(grin_pool::TransactionPool::new(
         Default::default(),
@@ -42,7 +40,11 @@ fn mnemonic_restore_reserves_unmined_catalogue_keys_before_allocating() {
     let plan = {
         let view = node.view().unwrap();
         signer
-            .plan_catalogue(&node.store, &view, &CatalogueHistory::default())
+            .plan_catalogue(
+                &node.store.snapshot().unwrap(),
+                &view,
+                &CatalogueHistory::default(),
+            )
             .unwrap()
             .materialize(&signer, &original, || view.check())
             .unwrap()
@@ -74,7 +76,7 @@ fn mnemonic_restore_reserves_unmined_catalogue_keys_before_allocating() {
         let view = node.view().unwrap();
         recovered_signer
             .plan_catalogue(
-                &node.store,
+                &node.store.snapshot().unwrap(),
                 &view,
                 &CatalogueHistory {
                     reusable: Some(source.clone()),
@@ -128,9 +130,6 @@ fn native_payment_refreshes_only_used_coupon_leaves() {
 
     let (mut node, signer, payments, dir) = setup();
     node.profile.overrides.lifetime = Some(2);
-    node.store
-        .attach_native(node.chain.clone(), node.profile.clone())
-        .unwrap();
     let (tip, _) = share(&mut node, &signer, &payments);
     let own = prepare_template(
         &mut node,
@@ -172,7 +171,7 @@ fn native_payment_refreshes_only_used_coupon_leaves() {
     .unwrap();
     let unchanged = signer
         .plan_catalogue(
-            &node.store,
+            &node.store.snapshot().unwrap(),
             &node.view().unwrap(),
             &CatalogueHistory::default(),
         )
@@ -202,7 +201,11 @@ fn native_payment_refreshes_only_used_coupon_leaves() {
         .unwrap();
     let view = node.view().unwrap();
     let refreshed = signer
-        .plan_catalogue(&node.store, &view, &CatalogueHistory::default())
+        .plan_catalogue(
+            &node.store.snapshot().unwrap(),
+            &view,
+            &CatalogueHistory::default(),
+        )
         .unwrap()
         .materialize(&signer, &payments, || Ok(()))
         .unwrap();
@@ -301,7 +304,7 @@ fn catalogue_renews_when_the_next_receipt_would_outlive_its_epoch() {
     node.profile.overrides.lifetime = Some(2);
     let mut plan = signer
         .plan_catalogue(
-            &node.store,
+            &node.store.snapshot().unwrap(),
             &node.view().unwrap(),
             &CatalogueHistory::default(),
         )
@@ -317,9 +320,7 @@ fn catalogue_renews_when_the_next_receipt_would_outlive_its_epoch() {
             .bytes,
     )
     .unwrap();
-    node.store
-        .publish_wallet_catalogue(&mut plan)
-        .unwrap();
+    node.store.publish_wallet_catalogue(&mut plan).unwrap();
     assert_eq!(initial.epoch.height, 0);
     let original: std::collections::BTreeSet<_> = initial.pages.iter().copied().collect();
     let mut expected_epoch = initial.epoch.clone();
@@ -336,7 +337,11 @@ fn catalogue_renews_when_the_next_receipt_would_outlive_its_epoch() {
             .unwrap();
         let view = node.view().unwrap();
         let mut refreshed = signer
-            .plan_catalogue(&node.store, &view, &CatalogueHistory::default())
+            .plan_catalogue(
+                &node.store.snapshot().unwrap(),
+                &view,
+                &CatalogueHistory::default(),
+            )
             .unwrap()
             .materialize(&signer, &payments, || Ok(()))
             .unwrap();
@@ -410,9 +415,7 @@ fn catalogue_renews_when_the_next_receipt_would_outlive_its_epoch() {
                 "coupon authorization cannot be transplanted into another epoch"
             );
         }
-        node.store
-            .publish_wallet_catalogue(&mut refreshed)
-            .unwrap();
+        node.store.publish_wallet_catalogue(&mut refreshed).unwrap();
         if height == 1 {
             let view = node.view().unwrap();
             let mut checks = 0;
@@ -426,7 +429,9 @@ fn catalogue_renews_when_the_next_receipt_would_outlive_its_epoch() {
                 }),
                 Err(Error::View)
             ));
-            assert!(signer.catalogue_rewards_needed(&payments, &view.profile).unwrap());
+            assert!(signer
+                .catalogue_rewards_needed(&payments, &view.profile)
+                .unwrap());
             let total = usize::from(view.profile.coupon_rows()) * COUPON_LEAVES_PER_ROW;
             let first = {
                 let rewards = payments.unpublished_rewards(signer.account()).unwrap();
@@ -437,7 +442,9 @@ fn catalogue_renews_when_the_next_receipt_would_outlive_its_epoch() {
             signer
                 .prepare_catalogue_rewards(&payments, &view.profile, || view.check())
                 .unwrap();
-            assert!(!signer.catalogue_rewards_needed(&payments, &view.profile).unwrap());
+            assert!(!signer
+                .catalogue_rewards_needed(&payments, &view.profile)
+                .unwrap());
             let rewards = payments.unpublished_rewards(signer.account()).unwrap();
             let rewards = &rewards.entries;
             assert_eq!(rewards.len(), total);

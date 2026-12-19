@@ -1,7 +1,17 @@
 use super::*;
-use crate::{limits::Budget, native::VerifiedCores};
+use crate::{limits::Budget, native::VerifiedCores, network::download::Lease};
+use std::time::Instant;
 
-pub(crate) struct Stage {
+#[derive(Clone, Copy)]
+pub(crate) enum StageOrigin<'a> {
+    Local,
+    Push(Id),
+    Download { tip: Id, lease: &'a Lease },
+}
+
+pub(crate) struct Stage<'a> {
+    origin: StageOrigin<'a>,
+    tip_anchor: Option<u64>,
     core_stage: Option<CoreStage>,
     limits: Limits,
     cancel: Arc<AtomicBool>,
@@ -14,42 +24,37 @@ struct CoreStage {
     profile: Profile,
 }
 
-#[derive(Debug)]
-pub(crate) struct VerifiedStage {
+pub(crate) struct VerifiedStage<'a> {
+    origin: StageOrigin<'a>,
+    tip_anchor: Option<u64>,
     cores: Option<VerifiedCores>,
     objects: Vec<Object>,
 }
 
 fn package_bytes(objects: &[Object]) -> Result<usize> {
-    if objects.len() > 65536 {
-        return Err(Error::Capacity("incoming package"));
-    }
-    if objects
-        .iter()
-        .map(|object| object.key)
-        .collect::<BTreeSet<_>>()
-        .len()
-        != objects.len()
-    {
+    if objects.iter().enumerate().any(|(index, object)| {
+        objects[..index]
+            .iter()
+            .any(|previous| previous.key == object.key)
+    }) {
         return Err(Error::Invalid("duplicate package key"));
     }
     objects.iter().try_fold(0usize, |bytes, object| {
         bytes
             .checked_add(object.bytes.len())
-            .filter(|bytes| *bytes <= 64 * 1024 * 1024)
+            .filter(|bytes| *bytes <= crate::storage::MAX_PACKAGE_BYTES)
             .ok_or(Error::Capacity("incoming package"))
     })
 }
 
-impl Stage {
-    pub(crate) fn run(self) -> Result<VerifiedStage> {
-        let view = self
-            .core_stage
-            .as_ref()
-            .map(|stage| {
-                View::pin(&stage.chain, stage.profile.clone(), crate::unix_now_i64())
-            })
-            .transpose()?;
+impl<'a> Stage<'a> {
+    pub(crate) fn run(self) -> Result<VerifiedStage<'a>> {
+        let view = match self.core_stage {
+            Some(CoreStage {
+                ref chain, profile, ..
+            }) => Some(View::pin(chain, profile, crate::unix_now_i64())?),
+            None => None,
+        };
         let mut cores = view.as_ref().map(VerifiedCores::new);
         let budget = Budget::new(self.limits, self.cancel);
         for object in &self.objects {
@@ -69,6 +74,8 @@ impl Stage {
         }
         budget.check()?;
         Ok(VerifiedStage {
+            origin: self.origin,
+            tip_anchor: self.tip_anchor,
             cores,
             objects: self.objects,
         })
@@ -76,210 +83,156 @@ impl Stage {
 }
 
 impl Node {
-    pub(crate) fn prepare_download_stage(
+    pub(crate) fn prepare_staging<'a>(
         &self,
         objects: Vec<Object>,
-        tip: Id,
-        lease: &crate::network::download::Lease,
-    ) -> Result<Stage> {
-        self.check_download(tip, lease)?;
-        let priority = self.download_tip_priority(&objects, tip, lease)?;
-        if priority == PeerTipPriority::OutsideHorizon
-            || (priority == PeerTipPriority::Low && !self.low_priority_slot_available(tip))
-        {
-            return Err(Error::Cancelled);
-        }
-        // A reply that advances a live acquisition can use the reserved slot
-        // even if it was requested before the evaluator authenticated the tip.
-        match self.prepare_peer_stage(objects, lease.owner.is_none(), priority) {
-            Err(Error::Capacity("low-priority peer work slot")) => Err(Error::Cancelled),
-            result => result,
-        }
-    }
-    pub(crate) fn prepare_push_stage(
-        &self,
-        core: Object,
-        finder: Object,
-        reward_append: Object,
-    ) -> Result<Option<Stage>> {
-        if self.knows_head(core.key.id) {
+        origin: StageOrigin<'a>,
+    ) -> Result<Option<Stage<'a>>> {
+        if objects.is_empty() {
             return Ok(None);
         }
-        let priority = self.push_tip_priority(core.key.id, &core.bytes)?;
-        if priority == PeerTipPriority::OutsideHorizon {
-            return Ok(None);
-        }
-        self.check_low_priority_push(core.key.id, priority)?;
-        self.check_push_space()?;
-        // The wire decoder derives the reward keys from the core's job.
-        // Stage::run checks their content identities alongside the core.
-        self.prepare_peer_stage(vec![core, finder, reward_append], true, priority)
-            .map(Some)
-    }
-    pub(crate) fn finish_push_stage(&mut self, checked: VerifiedStage) -> Result<bool> {
-        let core = checked.objects.first().ok_or(Error::Invalid("empty pushed share"))?;
-        if self.knows_head(core.key.id) {
-            return Ok(true);
-        }
-        let priority = self.push_tip_priority(core.key.id, &core.bytes)?;
-        if priority == PeerTipPriority::OutsideHorizon {
-            return Ok(false);
-        }
-        self.check_low_priority_push(core.key.id, priority)?;
-        self.check_push_space()?;
-        self.finish_stage(checked)?;
-        Ok(true)
-    }
-    fn push_tip_priority(&self, tip: Id, bytes: &[u8]) -> Result<PeerTipPriority> {
-        match self.active_tip_is_low_priority(tip) {
-            Some(true) => Ok(PeerTipPriority::Low),
-            Some(false) => Ok(PeerTipPriority::Ordinary),
-            None => self.peer_tip_priority(bytes),
-        }
-    }
-    fn check_low_priority_push(&self, tip: Id, priority: PeerTipPriority) -> Result<()> {
-        if priority == PeerTipPriority::Low && !self.low_priority_slot_available(tip) {
-            return Err(Error::Capacity("low-priority acquisition slot"));
-        }
-        Ok(())
-    }
-    fn check_push_space(&self) -> Result<()> {
-        if self.store.under_pressure()? {
-            return Err(Error::Capacity("pushed share storage pressure"));
-        }
-        Ok(())
-    }
-    pub(super) fn prepare_peer_stage(
-        &self,
-        objects: Vec<Object>,
-        probe: bool,
-        priority: PeerTipPriority,
-    ) -> Result<Stage> {
-        self.prepare_stage_inner(objects, || {
-            if priority == PeerTipPriority::Low {
-                return self
-                    .low_priority_work
-                    .clone()
-                    .try_acquire_owned()
-                    .map(Some)
-                    .map_err(|_| Error::Capacity("low-priority peer work slot"));
-            }
-            if probe {
-                self.peer_work.acquire_probe()
-            } else {
-                self.peer_work.acquire()
-            }
-            .map(Some)
-            .ok_or(Error::Capacity("peer native work slots"))
-        })
-    }
-    pub(crate) fn prepare_local_stage(&self, objects: Vec<Object>) -> Result<Stage> {
-        self.prepare_stage_inner(objects, || Ok(None))
-    }
-    fn prepare_stage_inner(
-        &self,
-        objects: Vec<Object>,
-        permit: impl FnOnce() -> Result<Option<tokio::sync::OwnedSemaphorePermit>>,
-    ) -> Result<Stage> {
         if objects.len() > crate::network::REQUEST_KEYS {
             return Err(Error::Capacity("peer staging package"));
         }
         package_bytes(&objects)?;
+        let probe_tip = match origin {
+            StageOrigin::Push(tip) => {
+                if self.knows_head(tip) {
+                    return Ok(None);
+                }
+                Some(tip)
+            }
+            StageOrigin::Download { tip, lease } => {
+                self.check_download(tip, lease)?;
+                lease.owner.is_none().then_some(tip)
+            }
+            StageOrigin::Local => None,
+        };
+        // Only the entry tip is screened against the current work horizon.
+        // An active acquisition can still require older lineage cores.
+        let tip_anchor = probe_tip
+            .filter(|tip| !self.tasks.contains_key(tip))
+            .and_then(|tip| {
+                objects
+                    .iter()
+                    .find(|object| object.key == Key::new(Kind::Core, tip))
+            })
+            .and_then(|core| decode::<Core>(&core.bytes).ok())
+            .map(|core| core.job.anchor.height);
+        if let Some(height) = tip_anchor {
+            if height < self.profile.work_low(self.view()?.head.height) {
+                return Ok(None);
+            }
+        }
         let core_stage = if objects.iter().any(|object| object.key.kind == Kind::Core) {
             if self.native_sync.is_syncing() {
                 return Err(Error::NativeUnavailable(
                     "Grin node is synchronizing".into(),
                 ));
             }
+            let permit = if matches!(origin, StageOrigin::Local) {
+                None
+            } else {
+                Some(
+                    if probe_tip.is_some() {
+                        self.peer_work.acquire_probe()
+                    } else {
+                        self.peer_work.acquire()
+                    }
+                    .ok_or(Error::Capacity("peer native work slots"))?,
+                )
+            };
             Some(CoreStage {
-                _permit: permit()?,
+                _permit: permit,
                 chain: self.chain.clone(),
                 profile: self.profile.clone(),
             })
         } else {
             None
         };
-        Ok(Stage {
+        Ok(Some(Stage {
+            origin,
+            tip_anchor,
             core_stage,
             limits: self.limits.clone(),
             cancel: self.cancel.clone(),
             objects,
-        })
-    }
-    pub(crate) fn finish_stage(&mut self, mut verified: VerifiedStage) -> Result<()> {
-        self.check_stage(&mut verified)?;
-        self.stage_checked_objects(&verified.objects)?;
-        self.remember_staged_cores(verified.cores);
-        Ok(())
+        }))
     }
 
-    pub(crate) fn finish_download(
-        &mut self,
-        mut verified: VerifiedStage,
-        tip: Id,
-        lease: &crate::network::download::Lease,
-    ) -> Result<Option<Id>> {
-        self.check_stage(&mut verified)?;
-        self.check_download(tip, lease)?;
-        let priority = self.download_tip_priority(&verified.objects, tip, lease)?;
-        if priority == PeerTipPriority::OutsideHorizon
-            || (priority == PeerTipPriority::Low && !self.low_priority_slot_available(tip))
-        {
-            return Ok(None);
+    pub(crate) fn finish_stage(&mut self, mut verified: VerifiedStage<'_>) -> Result<bool> {
+        if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Cancelled);
         }
-        let probe = lease.owner.is_none();
-        if probe && (lease.lineage || self.store.under_pressure()?) {
-            let Some(last) = self.continuation_prefix(tip, &verified.objects)? else {
-                return Ok(None);
-            };
-            verified.objects.truncate(last + 1);
+        if let Some(cores) = &mut verified.cores {
+            self.ensure_view()?;
+            let view = self.view()?;
+            // A native advance during verification can move the work horizon.
+            if verified
+                .tip_anchor
+                .is_some_and(|height| height < self.profile.work_low(view.head.height))
+            {
+                return Ok(false);
+            }
+            cores.rebase(&view)?;
         }
-        match verified.objects.as_slice() {
-            objects if probe => self.stage_checked_objects(objects)?,
-            objects => match self.stage_acquisition_reply(tip, objects) {
-                Err(Error::Capacity(_)) => {
-                    // Optional prefetch can outgrow the space available at
-                    // arrival. Keep the evaluator's required object first.
-                    let Some(required) = objects.iter().find(|object| object.key == lease.required())
-                    else {
-                        return Ok(None);
+        let owner = match verified.origin {
+            StageOrigin::Download { tip, lease } => {
+                // The acquisition may have expired or been evicted off-lock.
+                self.check_download(tip, lease)?;
+                if lease.owner.is_none() && lease.lineage {
+                    let Some(last) = self.continuation_prefix(tip, &verified.objects)? else {
+                        return Ok(false);
                     };
-                    self.stage_acquisition_reply(tip, std::slice::from_ref(required))?;
+                    verified.objects.truncate(last + 1);
                 }
-                result => result?,
-            },
+                lease.owner.as_ref().map(|_| tip)
+            }
+            _ => None,
+        };
+        match self.commit_stage_objects(owner, &verified.objects) {
+            Err(Error::Capacity(_)) if owner.is_some() => {
+                // Optional prefetch can outgrow the space available at arrival.
+                let StageOrigin::Download { lease, .. } = verified.origin else {
+                    unreachable!("acquisition owner requires download")
+                };
+                let Some(required) = verified
+                    .objects
+                    .iter()
+                    .find(|object| object.key == lease.required())
+                else {
+                    return Ok(false);
+                };
+                self.commit_stage_objects(owner, std::slice::from_ref(required))?;
+            }
+            result => result?,
         }
         self.remember_staged_cores(verified.cores);
-        Ok(Some(tip))
+        Ok(true)
     }
 
-    fn stage_checked_objects(&mut self, objects: &[Object]) -> Result<()> {
-        self.store.stage_checked(objects)?;
-        self.wake_waiting_keys(objects.iter().map(|object| object.key));
-        Ok(())
-    }
-
-    fn download_tip_priority(
-        &self,
+    pub(super) fn commit_stage_objects(
+        &mut self,
+        tip: Option<Id>,
         objects: &[Object],
-        tip: Id,
-        lease: &crate::network::download::Lease,
-    ) -> Result<PeerTipPriority> {
-        use PeerTipPriority::*;
-
-        // Screen new tips only. An admitted acquisition can need older
-        // roots or lower-difficulty ancestors to verify its lineage.
-        if let Some(low_priority) = self.active_tip_is_low_priority(tip) {
-            return Ok(if low_priority { Low } else { Ordinary });
+    ) -> Result<()> {
+        let keys: BTreeSet<_> = objects.iter().map(|object| object.key).collect();
+        if let Some(tip) = tip {
+            let task = self
+                .tasks
+                .get(&tip)
+                .filter(|task| task.deadline > Instant::now())
+                .ok_or(Error::Cancelled)?;
+            let acquired = task.acquired.clone();
+            let mut acquired = acquired.lock().unwrap_or_else(|error| error.into_inner());
+            self.check_acquisition_keys(tip, &acquired, &keys)?;
+            self.store.stage_checked(objects)?;
+            acquired.extend(keys.iter().copied());
+        } else {
+            self.store.stage_checked(objects)?;
         }
-        if lease.owner.is_some() || self.knows_head(tip) {
-            return Ok(Ordinary);
-        }
-        let key = Key::new(Kind::Core, tip);
-        match objects.iter().find(|object| object.key == key) {
-            Some(core) => self.peer_tip_priority(&core.bytes),
-            None => Ok(Ordinary),
-        }
+        self.wake_waiting_keys(keys);
+        Ok(())
     }
 
     fn remember_staged_cores(&mut self, cores: Option<VerifiedCores>) {
@@ -289,7 +242,7 @@ impl Node {
         }
     }
 
-    /// A probe at pressure may use the free space only for cores linking
+    /// A continuation probe may use the free space only for cores linking
     /// back to retained, verified work. The ordinary evaluator verifies the
     /// resulting candidate before any of its body dependencies are fetched.
     fn continuation_prefix(&self, mut tip: Id, objects: &[Object]) -> Result<Option<usize>> {
@@ -314,16 +267,5 @@ impl Node {
             }
         }
         Ok(None)
-    }
-
-    fn check_stage(&mut self, verified: &mut VerifiedStage) -> Result<()> {
-        if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(Error::Cancelled);
-        }
-        if let Some(cores) = &mut verified.cores {
-            self.ensure_view()?;
-            cores.rebase(&self.view()?)?;
-        }
-        Ok(())
     }
 }

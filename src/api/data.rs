@@ -7,7 +7,7 @@ use crate::{
     node::{Node, Published},
     objects::{hex, Key, Kind, Source},
     status::{payout::Row, runtime::Status},
-    storage::{ReadSource, Store},
+    storage::{Snapshot, SnapshotReader},
     Error, Result,
 };
 use grin_chain::{Chain, SyncState};
@@ -101,7 +101,7 @@ impl WindowMetrics {
     pub(super) fn calculate(
         record: &PayoutRecord,
         profile: &Profile,
-        store: &Store,
+        store: &Snapshot,
         chain: &Chain,
     ) -> Self {
         let mut shares = BTreeMap::<Point, u32>::new();
@@ -174,7 +174,7 @@ impl WindowRates {
     fn calculate(
         record: &PayoutRecord,
         profile: &Profile,
-        store: &Store,
+        store: &Snapshot,
         chain: &Chain,
     ) -> Option<Self> {
         let primaries = record.receipts.iter().filter(|row| row.class == 0).count();
@@ -248,7 +248,7 @@ fn network_name(network: ChainTypes) -> &'static str {
 pub(crate) struct Reader {
     pub(super) chain: Arc<Chain>,
     pub(super) profile: Profile,
-    source: ReadSource,
+    source: SnapshotReader,
     limits: Limits,
     cancel: Arc<AtomicBool>,
 }
@@ -258,7 +258,7 @@ impl Reader {
         Self {
             chain: node.chain.clone(),
             profile: node.profile.clone(),
-            source: node.store.serving_source(),
+            source: node.store.reader(),
             limits: node.limits.clone(),
             cancel: node.cancel.clone(),
         }
@@ -268,7 +268,11 @@ impl Reader {
         View::pin(&self.chain, self.profile.clone(), crate::unix_now_i64())
     }
 
-    fn validator<'a, 'v>(&self, store: &'a Store, view: &'a View<'v>) -> Validator<'a, 'v, Store> {
+    fn validator<'a, 'v>(
+        &self,
+        store: &'a Snapshot,
+        view: &'a View<'v>,
+    ) -> Validator<'a, 'v, Snapshot> {
         Validator::bounded(store, view, self.limits.clone(), self.cancel.clone())
     }
 }
@@ -420,7 +424,7 @@ impl Refresher {
     }
 }
 
-fn read_work(store: &Store, chain: &Chain, profile: &Profile, id: Id) -> Result<Work> {
+fn read_work(store: &Snapshot, chain: &Chain, profile: &Profile, id: Id) -> Result<Work> {
     let core: Core = decode(&store.read(Key::new(Kind::Core, id))?)?;
     let job = core.job;
     let header = native::parse(&core.header.0)?;
@@ -447,7 +451,7 @@ fn read_work(store: &Store, chain: &Chain, profile: &Profile, id: Id) -> Result<
     })
 }
 
-fn work_fees(store: &Store, chain: &Chain, work: &Work, is_block: bool) -> Result<Option<u64>> {
+fn work_fees(store: &Snapshot, chain: &Chain, work: &Work, is_block: bool) -> Result<Option<u64>> {
     match store.read(Key::new(Kind::RewardAppend, work.job.reward_append)) {
         Ok(bytes) => decode::<RewardAppend>(&bytes)?.hidden_fees().map(Some),
         Err(Error::Unavailable(_)) => Ok(is_block

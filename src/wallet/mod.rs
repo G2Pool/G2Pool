@@ -30,7 +30,7 @@ use crate::{
     codec::*,
     native::{self, View},
     objects::{Key, Kind, Source},
-    storage::{Object, Store},
+    storage::{Object, Snapshot, Store},
     Error, Result,
 };
 use grin_core::{
@@ -268,7 +268,7 @@ impl Signer {
 
     fn rewind_catalogue_floor(
         &self,
-        store: &Store,
+        store: &impl Source,
         pages: &BTreeSet<Id>,
         trusted_local: &BTreeSet<Id>,
     ) -> Result<Option<u32>> {
@@ -434,7 +434,7 @@ impl Signer {
     }
     pub(crate) fn plan_catalogue(
         &self,
-        store: &Store,
+        store: &Snapshot,
         view: &View<'_>,
         history: &CatalogueHistory,
     ) -> Result<CatalogueDraft> {

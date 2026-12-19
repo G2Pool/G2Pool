@@ -96,9 +96,6 @@ fn local_reporting_accepts_only_verified_proofs_and_keeps_pool_threshold() {
 
     let (mut node, signer, payments, _dir) = setup_with_difficulty(Some(256));
     node.profile.overrides.share_divisor = Some(4);
-    node.store
-        .attach_native(node.chain.clone(), node.profile.clone())
-        .unwrap();
     let template = prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
     let mut header = template.block.header.clone();
     let weight = graph_weight(header.height, header.pow.edge_bits());
@@ -154,13 +151,7 @@ fn local_reporting_accepts_only_verified_proofs_and_keeps_pool_threshold() {
         let node = node.lock().unwrap();
         let revision = node.revision().unwrap();
         let head = node.chain.head().unwrap().last_block_h;
-        let objects = node
-            .store
-            .runtime()
-            .snapshot()
-            .unwrap()
-            .object_count()
-            .unwrap();
+        let objects = node.store.snapshot().unwrap().object_count().unwrap();
         (revision, head, objects)
     };
     let before = chain_state();
@@ -217,8 +208,14 @@ fn local_reporting_accepts_only_verified_proofs_and_keeps_pool_threshold() {
     assert_eq!(telemetry.stale_shares, 0);
     let proof_size = local_only.pow.proof.proof_size() as f64;
     let gps_bounds = |at: Instant, difficulty: f64| {
-        let min_window = at.duration_since(started_max).as_secs_f64().clamp(15.0, 300.0);
-        let max_window = at.duration_since(started_min).as_secs_f64().clamp(15.0, 300.0);
+        let min_window = at
+            .duration_since(started_max)
+            .as_secs_f64()
+            .clamp(15.0, 300.0);
+        let max_window = at
+            .duration_since(started_min)
+            .as_secs_f64()
+            .clamp(15.0, 300.0);
         (
             difficulty * proof_size / max_window - 1e-9,
             difficulty * proof_size / min_window + 1e-9,
@@ -327,7 +324,10 @@ fn pool_target_submissions_are_kept_across_selection_and_native_advances() {
             assert_eq!(stored.unwrap(), object.bytes);
         }
     }
-    assert_eq!(result.submitted.block_hash, crate::native::hash_bytes(first.hash()));
+    assert_eq!(
+        result.submitted.block_hash,
+        crate::native::hash_bytes(first.hash())
+    );
     let tip = node.lock().unwrap().revision().unwrap().tip.unwrap();
     assert_eq!(result.submitted.work_id, tip);
     assert!(matches!(mining.job(), Err(Error::View)));
@@ -401,10 +401,7 @@ fn mining_status_tracks_stratum_across_selection_changes_native_advance_and_expi
         assert!(status.get("pre_pow").is_none());
     };
 
-    assert!(
-        waiting()["last_publication_age_seconds"]
-            .is_null()
-    );
+    assert!(waiting()["last_publication_age_seconds"].is_null());
     ready(mining.publish(first).unwrap(), Value::Null);
     let (tip, next) = {
         let mut node = node.lock().unwrap();
@@ -640,8 +637,14 @@ async fn stratum_session_delivers_submission_response_and_next_job_across_recove
         json!({"jsonrpc":"2.0","id":2,"method":"submit","result":"ok","error":null})
     );
     let after_retry = telemetry.snapshot();
-    assert_eq!(after_retry.accepted_pool_shares, before_retry.accepted_pool_shares);
-    assert_eq!(after_retry.accepted_local_shares, before_retry.accepted_local_shares);
+    assert_eq!(
+        after_retry.accepted_pool_shares,
+        before_retry.accepted_pool_shares
+    );
+    assert_eq!(
+        after_retry.accepted_local_shares,
+        before_retry.accepted_local_shares
+    );
     assert_eq!(after_retry.rejected_shares, before_retry.rejected_shares);
     assert_eq!(after_retry.stale_shares, before_retry.stale_shares);
     assert_eq!(node.lock().unwrap().revision().unwrap(), revision);
@@ -835,7 +838,9 @@ async fn stratum_connect(
     tokio::net::tcp::OwnedWriteHalf,
     tokio::task::JoinHandle<Result<()>>,
 ) {
-    let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
     let (socket, _) = listener.accept().await.unwrap();
     let service = mining.clone();
     let handle = tokio::spawn(async move { connection(socket, &service).await });
@@ -866,7 +871,6 @@ async fn per_connection_vardiff_and_worker_telemetry_isolate_fast_and_slow_rigs(
 
     let (mut node, signer, payments, _dir) = setup_with_difficulty(Some(512));
     node.profile.overrides.share_divisor = Some(4);
-    node.store.attach_native(node.chain.clone(), node.profile.clone()).unwrap();
     let template = prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
     let mut header = template.block.header.clone();
     let weight = graph_weight(header.height, header.pow.edge_bits());
@@ -874,7 +878,13 @@ async fn per_connection_vardiff_and_worker_telemetry_isolate_fast_and_slow_rigs(
     assert!(miner_difficulty(pool_target, template.native_target(), weight).unwrap() >= 4);
     let mut proofs = Vec::new();
     while proofs.len() < 4 {
-        pow::pow_size(&mut header, Difficulty::from_num(2 * weight), global::proofsize(), global::min_edge_bits()).unwrap();
+        pow::pow_size(
+            &mut header,
+            Difficulty::from_num(2 * weight),
+            global::proofsize(),
+            global::min_edge_bits(),
+        )
+        .unwrap();
         let difficulty = header.pow.to_difficulty(header.height).to_num();
         if difficulty >= 2 * weight && difficulty < pool_target {
             proofs.push(header.clone());
@@ -882,7 +892,13 @@ async fn per_connection_vardiff_and_worker_telemetry_isolate_fast_and_slow_rigs(
         header.pow.nonce += 1;
     }
     let low_proof = loop {
-        pow::pow_size(&mut header, Difficulty::from_num(weight), global::proofsize(), global::min_edge_bits()).unwrap();
+        pow::pow_size(
+            &mut header,
+            Difficulty::from_num(weight),
+            global::proofsize(),
+            global::min_edge_bits(),
+        )
+        .unwrap();
         if header.pow.to_difficulty(header.height).to_num() < 2 * weight {
             break header;
         }
@@ -892,13 +908,19 @@ async fn per_connection_vardiff_and_worker_telemetry_isolate_fast_and_slow_rigs(
     let mining = Arc::new(Mining::bounded(node, Retention::default(), || 0).unwrap());
     let job_id = mining.publish(template).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (mut fast_r, mut fast_w, fast_task) = stratum_connect(&listener, &mining, "asic-fast").await;
+    let (mut fast_r, mut fast_w, fast_task) =
+        stratum_connect(&listener, &mining, "asic-fast").await;
     let (mut slow_r, mut slow_w, slow_task) = stratum_connect(&listener, &mining, "gpu-slow").await;
     for (index, header) in proofs.iter().enumerate() {
-        let reply = stratum_request(&mut fast_r, &mut fast_w, json!({"id": index + 1, "method": "submit", "params": {
-            "height": header.height, "job_id": job_id, "nonce": header.pow.nonce,
-            "edge_bits": header.pow.proof.edge_bits, "pow": header.pow.proof.nonces
-        }})).await;
+        let reply = stratum_request(
+            &mut fast_r,
+            &mut fast_w,
+            json!({"id": index + 1, "method": "submit", "params": {
+                "height": header.height, "job_id": job_id, "nonce": header.pow.nonce,
+                "edge_bits": header.pow.proof.edge_bits, "pow": header.pow.proof.nonces
+            }}),
+        )
+        .await;
         assert_eq!(reply["result"], "ok", "unexpected submit error: {reply}");
     }
     let pushed = stratum_line(&mut fast_r).await;
@@ -906,10 +928,12 @@ async fn per_connection_vardiff_and_worker_telemetry_isolate_fast_and_slow_rigs(
     let new_job_id = pushed["params"]["job_id"].as_u64().unwrap();
     assert!(new_job_id > job_id);
     assert_eq!(pushed["params"]["difficulty"], 2);
-    let submit_low = |job_id: u64| json!({"id": 5, "method": "submit", "params": {
-        "height": low_proof.height, "job_id": job_id, "nonce": low_proof.pow.nonce,
-        "edge_bits": low_proof.pow.proof.edge_bits, "pow": low_proof.pow.proof.nonces
-    }});
+    let submit_low = |job_id: u64| {
+        json!({"id": 5, "method": "submit", "params": {
+            "height": low_proof.height, "job_id": job_id, "nonce": low_proof.pow.nonce,
+            "edge_bits": low_proof.pow.proof.edge_bits, "pow": low_proof.pow.proof.nonces
+        }})
+    };
     let low = stratum_request(&mut fast_r, &mut fast_w, submit_low(new_job_id)).await;
     assert_eq!(low["error"]["code"], -32501);
     let mut malformed = submit_low(new_job_id);
@@ -928,12 +952,22 @@ async fn per_connection_vardiff_and_worker_telemetry_isolate_fast_and_slow_rigs(
         stratum_request(&mut fast_r, &mut fast_w, submit_low(new_job_id)).await,
         accepted
     );
-    let fast_status = stratum_request(&mut fast_r, &mut fast_w, json!({"id": 6, "method": "status"})).await;
+    let fast_status = stratum_request(
+        &mut fast_r,
+        &mut fast_w,
+        json!({"id": 6, "method": "status"}),
+    )
+    .await;
     assert_eq!(fast_status["result"]["height"], low_proof.height);
     assert_eq!(fast_status["result"]["difficulty"], 2);
     assert_eq!(fast_status["result"]["accepted"], 5);
     assert_eq!(fast_status["result"]["rejected"], 2);
-    let slow_status = stratum_request(&mut slow_r, &mut slow_w, json!({"id": 7, "method": "status"})).await;
+    let slow_status = stratum_request(
+        &mut slow_r,
+        &mut slow_w,
+        json!({"id": 7, "method": "status"}),
+    )
+    .await;
     assert_eq!(slow_status["result"]["height"], low_proof.height);
     assert_eq!(slow_status["result"]["difficulty"], 1);
     assert_eq!(slow_status["result"]["accepted"], 0);

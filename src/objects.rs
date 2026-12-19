@@ -133,7 +133,20 @@ pub trait Source {
     /// Return the checked bytes and their storage digest for a replay certificate.
     fn read_with_digest(&self, key: Key) -> Result<(Arc<[u8]>, Id)> {
         let bytes = self.read(key)?;
-        let digest = crate::storage::sharechain::physical_digest(&bytes);
+        let digest = crate::storage::physical_digest(&bytes);
+        Ok((bytes, digest))
+    }
+    /// Reserve space for a payload and return its checked bytes and digest.
+    fn read_reserving(
+        &self,
+        key: Key,
+        reserve: impl FnOnce(usize) -> Result<()>,
+    ) -> Result<(Arc<[u8]>, Id)>
+    where
+        Self: Sized,
+    {
+        let (bytes, digest) = self.read_with_digest(key)?;
+        reserve(bytes.len())?;
         Ok((bytes, digest))
     }
     /// Read the exact payload recorded by a successful storage read.

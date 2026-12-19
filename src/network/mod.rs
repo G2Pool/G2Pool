@@ -8,7 +8,7 @@ mod wire;
 use crate::{
     codec::{decode, Anchor, Core, Id},
     consensus::EvaluationProgress,
-    node::{Node, PeerTurn},
+    node::{Node, PeerTurn, StageOrigin},
     objects::{Key, Kind, Source},
     storage::Object,
     Error, Result,
@@ -20,12 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 use transport::ConnectionId;
-pub(crate) use transport::{
-    DEADLINE as BASE_BULK_REQUEST_TIMEOUT, MAX_BULK_TIMEOUT as BULK_REQUEST_TIMEOUT,
-};
 pub use wire::Message;
-pub(crate) use wire::{CONTINUATION_CORES, CONTINUATION_PARENTS, MAX_TIPS, REQUEST_KEYS};
 use wire::LINEAGE_CORES;
+pub(crate) use wire::{CONTINUATION_CORES, CONTINUATION_PARENTS, MAX_TIPS, REQUEST_KEYS};
 pub const OUTBOUND_PEERS: usize = 12;
 pub const OUTBOUND_PENDING: usize = 8;
 pub const INBOUND_PEERS: usize = 64;
@@ -89,7 +86,8 @@ pub(crate) fn start_on(
     stop: Arc<AtomicBool>,
     max_sessions: usize,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>> {
-    let (handle, workers) = transport::start_on(runtime, addresses, node.clone(), stop, max_sessions)?;
+    let (handle, workers) =
+        transport::start_on(runtime, addresses, node.clone(), stop, max_sessions)?;
     lock(&node)?.transport = Some(handle);
     Ok(workers)
 }
@@ -257,10 +255,7 @@ impl Client {
             self.heads_refresh = HeadsRefresh::Scheduled(Instant::now());
         }
         let result = acquire_turns_async(self, node, stop, turns, kind).await;
-        if matches!(
-            result,
-            Err(Error::CandidateRejected(_) | Error::Invalid(_))
-        ) {
+        if matches!(result, Err(Error::CandidateRejected(_) | Error::Invalid(_))) {
             self.disconnect();
             self.observed_selection = None;
             self.heads_refresh = HeadsRefresh::Scheduled(Instant::now());
@@ -399,14 +394,16 @@ fn stage_download(
         return Ok(None);
     }
     check_stage_disk(node)?;
-    let task = lock(node)?.prepare_download_stage(objects, download.0, download.1)?;
-    let checked = task.run()?;
-    let mut guard = lock(node)?;
-    let staged = guard.finish_download(checked, download.0, download.1)?;
-    if staged.is_none() {
-        download.1.busy();
+    let (tip, lease) = download;
+    let stage = lock(node)?.prepare_staging(objects, StageOrigin::Download { tip, lease })?;
+    if let Some(stage) = stage {
+        let checked = stage.run()?;
+        if lock(node)?.finish_stage(checked)? {
+            return Ok(Some(tip));
+        }
     }
-    Ok(staged)
+    lease.busy();
+    Ok(None)
 }
 
 fn check_stage_disk(node: &Arc<Mutex<Node>>) -> Result<()> {
@@ -420,7 +417,7 @@ fn check_stage_disk(node: &Arc<Mutex<Node>>) -> Result<()> {
 }
 struct Serving {
     published: Arc<std::sync::RwLock<crate::node::Published>>,
-    source: crate::storage::ReadSource,
+    source: crate::storage::SnapshotReader,
     native: Arc<grin_chain::Chain>,
     native_sync: Arc<grin_chain::SyncState>,
 }
@@ -429,7 +426,7 @@ impl Serving {
     fn new(node: &Node) -> Self {
         Self {
             published: node.published.clone(),
-            source: node.store.serving_source(),
+            source: node.store.reader(),
             native: node.chain.clone(),
             native_sync: node.native_sync.clone(),
         }
@@ -553,7 +550,7 @@ fn head_notification(
 }
 
 fn serve_keyed(
-    source: &crate::storage::Store,
+    source: &crate::storage::Snapshot,
     keys: Vec<Key>,
     max_bytes: usize,
 ) -> Result<Message> {
@@ -599,7 +596,10 @@ fn serve_lineage(source: &impl Source, first: Id) -> Result<Message> {
                 break;
             }
             Err(
-                Error::View | Error::NativeUnavailable(_) | Error::Capacity(_) | Error::EvaluationTime,
+                Error::View
+                | Error::NativeUnavailable(_)
+                | Error::Capacity(_)
+                | Error::EvaluationTime,
             ) => {
                 if objects.is_empty() {
                     deferred.push(key);
@@ -631,7 +631,10 @@ fn serve_objects_from(
             Ok(bytes) => objects.push(Object { key, bytes }),
             Err(Error::Unavailable(_)) => missing.push(key),
             Err(
-                Error::Capacity(_) | Error::View | Error::NativeUnavailable(_) | Error::EvaluationTime,
+                Error::Capacity(_)
+                | Error::View
+                | Error::NativeUnavailable(_)
+                | Error::EvaluationTime,
             ) => deferred.push(key),
             Err(error) => return Err(error),
         }
@@ -682,16 +685,13 @@ async fn acquire_turns_async(
         let outcome = run_peer_work(kind, move || {
             let pushed = pushed;
             check_stage_disk(&node)?;
-            let stage = {
-                let node = lock(&node)?;
-                if node.knows_head(tip) {
-                    return Ok(true);
-                }
-                node.prepare_push_stage(pushed.core, pushed.finder, pushed.reward_append)?
-            };
+            let stage = lock(&node)?.prepare_staging(
+                vec![pushed.core, pushed.finder, pushed.reward_append],
+                StageOrigin::Push(tip),
+            )?;
             let Some(stage) = stage else { return Ok(false) };
             let checked = stage.run()?;
-            lock(&node)?.finish_push_stage(checked)
+            lock(&node)?.finish_stage(checked)
         })
         .await;
         match outcome {
@@ -723,21 +723,11 @@ async fn acquire_turns_async(
         let node = node.clone();
         tips = run_peer_work(kind, move || -> Result<_> {
             let node = lock(&node)?;
-            let mut probe = None;
-            for (index, &tip) in tips.iter().enumerate() {
-                if node.knows_head(tip) {
-                    continue;
-                }
-                probe.get_or_insert(index);
-                if !node.peer_tip_is_low_priority(tip)? {
-                    probe = Some(index);
-                    break;
-                }
-            }
+            // A notice may start one probe. Task admission handles priority.
+            let probe = tips.iter().position(|&tip| !node.knows_head(tip));
             if let Some(index) = probe {
                 tips.swap(0, index);
             }
-            // A notice may start one probe. Prefer an ordinary tip when possible.
             tips.truncate(usize::from(probe.is_some()));
             Ok(tips)
         })
@@ -756,7 +746,7 @@ async fn acquire_turns_async(
     let mut pending = session.pending.clone();
     let (mut queue, pending) = run_peer_work(kind, move || -> Result<_> {
         let guard = lock(&local)?;
-        let active = guard.acquisition_heads()?;
+        let active = guard.acquisition_heads();
         let mut seen = BTreeSet::new();
         // Try this peer's selection before acquisitions from other branches.
         let mut queue: VecDeque<_> = preferred
@@ -765,7 +755,7 @@ async fn acquire_turns_async(
             .chain(pending.iter().copied())
             .filter(|&tip| seen.insert(tip))
             .collect();
-        queue.retain(|tip| !guard.knows_head(*tip) || guard.has_pending_native_winner(*tip));
+        queue.retain(|tip| !guard.knows_head(*tip));
         pending.retain(|tip| !guard.knows_head(*tip));
         Ok((queue, pending))
     })
@@ -781,19 +771,7 @@ async fn acquire_turns_async(
     let started = Instant::now();
     let mut turns = 0;
     let mut requested_continuation = false;
-    let mut low_priority = VecDeque::new();
-    let mut used_low_turn = false;
-    while let Some((tip, low)) = queue
-        .pop_front()
-        .map(|tip| (tip, false))
-        .or_else(|| {
-            if used_low_turn {
-                None
-            } else {
-                low_priority.pop_front().map(|tip| (tip, true))
-            }
-        })
-    {
+    while let Some(tip) = queue.pop_front() {
         if stop.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
@@ -802,16 +780,8 @@ async fn acquire_turns_async(
         }
         let local = node.clone();
         let outcome = run_peer_work(kind, move || -> Result<_> {
-            let turn = {
-                let mut guard = lock(&local)?;
-                // A just-fetched core can land here again with its priority known.
-                // Spend time on its branch only after the ordinary queue drains.
-                if !low && guard.peer_tip_is_low_priority(tip)? {
-                    return Ok(None);
-                }
-                guard.prepare_peer_turn(tip)?
-            };
-            Ok(Some(match turn {
+            let turn = lock(&local)?.prepare_peer_turn(tip)?;
+            Ok(match turn {
                 PeerTurn::Idle => PeerTurnOutcome::Idle,
                 PeerTurn::Fetch(key) => PeerTurnOutcome::Fetch(key),
                 PeerTurn::Validate(turn) => {
@@ -821,20 +791,15 @@ async fn acquire_turns_async(
                         lock(&local).and_then(|mut guard| guard.finish_turn(turn, outcome)),
                     )
                 }
-            }))
+            })
         })
         .await?;
-        let Some(outcome) = outcome else {
-            low_priority.push_back(tip);
-            continue;
-        };
         session.sync_cursor = Some(tip);
         turns += 1;
         let missing = match outcome {
             PeerTurnOutcome::Idle => continue,
             PeerTurnOutcome::Fetch(key) => key,
             PeerTurnOutcome::Validated(outcome) => {
-                used_low_turn |= low;
                 match outcome {
                     Ok(EvaluationProgress::Known) => continue,
                     Ok(EvaluationProgress::Ready(_)) => {
@@ -850,9 +815,7 @@ async fn acquire_turns_async(
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
                     Err(Error::View) => return Err(Error::View),
                     Err(
-                        Error::Capacity(_)
-                        | Error::EvaluationTime
-                        | Error::NativeUnavailable(_),
+                        Error::Capacity(_) | Error::EvaluationTime | Error::NativeUnavailable(_),
                     ) => {
                         continue;
                     }
@@ -881,7 +844,6 @@ async fn acquire_turns_async(
         if continuation && std::mem::replace(&mut requested_continuation, true) {
             continue;
         }
-        used_low_turn |= low;
         let flight = session.track_bulk(&request);
         let packet = session.request_async(request, stop).await?;
         drop(flight);
@@ -929,7 +891,8 @@ async fn acquire_turns_async(
                     }
                 }
                 // Keep useful batch data when a live peer cannot finish the retry.
-                Err(Error::Capacity(_) | Error::PoolRpcTimeout) if session.has_live_generation() => {}
+                Err(Error::Capacity(_) | Error::PoolRpcTimeout)
+                    if session.has_live_generation() => {}
                 Err(error) => return Err(error),
             }
         }
@@ -993,5 +956,3 @@ mod serving_tests;
 
 #[cfg(test)]
 mod partition_tests;
-#[cfg(test)]
-pub(crate) use partition_tests::synchronize_over_loopback;

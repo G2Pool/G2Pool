@@ -55,15 +55,18 @@ pub enum Error {
     #[error("pool RPC timed out")]
     PoolRpcTimeout,
     #[error("storage: {0}")]
-    Storage(#[from] heed::Error),
+    Storage(heed::Error),
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),
 }
-impl From<crate::storage::sharechain::Error> for Error {
-    fn from(error: crate::storage::sharechain::Error) -> Self {
-        crate::storage::runtime_error(error)
+impl From<heed::Error> for Error {
+    fn from(error: heed::Error) -> Self {
+        match error {
+            heed::Error::Mdb(heed::MdbError::MapFull) => Self::Capacity("LMDB map full"),
+            error => Self::Storage(error),
+        }
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;

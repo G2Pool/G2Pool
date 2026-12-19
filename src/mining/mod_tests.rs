@@ -19,11 +19,13 @@ impl Template {
     }
 
     pub fn pins(&self) -> BTreeSet<Key> {
-        self.parent_dependencies
+        self.dependencies
             .iter()
-            .flat_map(|head| head.keys())
-            .chain(self.dependencies.iter().copied())
-            .chain(self.share_material(&self.block.header).map(|object| object.key))
+            .copied()
+            .chain(
+                self.share_material(&self.block.header)
+                    .map(|object| object.key),
+            )
             .collect()
     }
 }
@@ -86,12 +88,17 @@ fn cross_anchor_uncle_is_paid_after_collection_and_cold_join() {
     assert_eq!(job.job.uncles.0, vec![older]);
 
     // Relay the uncle from the selected history's own dependency closure.
-    right.store.retire(old_tip).unwrap();
-    let cutoff = crate::unix_now_i64() + 1;
-    assert!((0..32).any(|_| !right.collect_turn(cutoff, &|_| false).unwrap().pending()));
+    right.store.retire_batch(&[old_tip]).unwrap();
+    let now = crate::unix_now();
+    right.collect_turn(now, &BTreeSet::new()).unwrap();
+    right
+        .collect_turn(now + crate::storage::ACQUISITION_LIFETIME, &BTreeSet::new())
+        .unwrap();
     let mut joining = open("cold-branch");
     let result = acquire(&right, &mut joining, included);
-    assert!(result.required.contains(&Key::new(Kind::Finder, old_job.job.finder_reward)));
+    assert!(result
+        .required
+        .contains(&Key::new(Kind::Finder, old_job.job.finder_reward)));
     let payout = |node: &Node, warm| {
         let view = node.view().unwrap();
         let mut validator =
@@ -182,7 +189,7 @@ fn selected_uncle_dependencies_are_covered_by_branch_evaluation_and_template_pin
             panic!("target should select a receipt");
         };
         let selected = uncles(
-            &target.store,
+            &target.store.snapshot().unwrap(),
             &view,
             &parent,
             UncleBudget {
@@ -193,10 +200,16 @@ fn selected_uncle_dependencies_are_covered_by_branch_evaluation_and_template_pin
             &|| Ok(()),
         )
         .unwrap();
-        let expected_tips: BTreeSet<_> =
-            tips.iter().copied().filter(|tip| *tip != selected_tip).collect();
+        let expected_tips: BTreeSet<_> = tips
+            .iter()
+            .copied()
+            .filter(|tip| *tip != selected_tip)
+            .collect();
         assert_eq!(
-            selected.iter().map(|uncle| uncle.tip).collect::<BTreeSet<_>>(),
+            selected
+                .iter()
+                .map(|uncle| uncle.tip)
+                .collect::<BTreeSet<_>>(),
             expected_tips
         );
         assert!(selected.windows(2).all(|w| w[0].tip < w[1].tip));
@@ -342,12 +355,8 @@ fn failed_uncle_candidate_does_not_leak_dependencies_into_later_checks() {
         missing: Cell::new(None),
     };
     let missing = finder_keys[0];
-    let mut validator = Validator::bounded(
-        &source,
-        &view,
-        target.limits.clone(),
-        target.cancel.clone(),
-    );
+    let mut validator =
+        Validator::bounded(&source, &view, target.limits.clone(), target.cancel.clone());
     source.missing.set(Some(missing));
     assert!(matches!(
         validator.uncle_dependencies(tips[0], |_| true),
@@ -358,14 +367,13 @@ fn failed_uncle_candidate_does_not_leak_dependencies_into_later_checks() {
         .uncle_dependencies(tips[1], |_| true)
         .unwrap()
         .unwrap();
-    let mut fresh = Validator::bounded(
-        &source,
-        &view,
-        target.limits.clone(),
-        target.cancel.clone(),
-    );
+    let mut fresh =
+        Validator::bounded(&source, &view, target.limits.clone(), target.cancel.clone());
     assert_eq!(
-        fresh.uncle_dependencies(tips[1], |_| true).unwrap().unwrap(),
+        fresh
+            .uncle_dependencies(tips[1], |_| true)
+            .unwrap()
+            .unwrap(),
         required
     );
     assert!(!required.contains(&Key::new(Kind::Core, tips[0])));
@@ -522,12 +530,8 @@ fn prepared_template_is_fenced_by_native_view_advance() {
         .process_block(block, grin_chain::Options::MINE)
         .unwrap();
     assert!(matches!(prepared.finish(&mut node), Err(Error::View)));
-    assert_eq!(
-        node.store.wallet_catalogue().unwrap(),
-        Some(saved.clone())
-    );
-    let refreshed =
-        prepare_template(&mut node, &wallet, &payments, Transaction::empty()).unwrap();
+    assert_eq!(node.store.wallet_catalogue().unwrap(), Some(saved.clone()));
+    let refreshed = prepare_template(&mut node, &wallet, &payments, Transaction::empty()).unwrap();
     assert_eq!(refreshed.job.anchor.height, 1);
     assert_ne!(node.store.wallet_catalogue().unwrap(), Some(saved));
 }

@@ -5,7 +5,6 @@ mod profile;
 mod replay_tests;
 mod reward_append;
 pub use profile::Profile;
-pub(crate) use profile::IDLE_RETARGET_BLOCKS;
 pub(crate) use reward_append::{kernel_first_leaf_proof, ParentPeaks};
 
 use crate::{codec::*, limits::Budget, Error, Result};
@@ -144,10 +143,7 @@ pub(crate) fn coupon_amount_valid(output: &Output, kernel: &TxKernel, value: u64
     let amount = PUBLIC_SECP
         .commit_value(value)
         .map_err(|_| Error::Invalid("amount commitment"))?;
-    Ok(PUBLIC_SECP.verify_commit_sum(
-        vec![output.commitment()],
-        vec![kernel.excess, amount],
-    ))
+    Ok(PUBLIC_SECP.verify_commit_sum(vec![output.commitment()], vec![kernel.excess, amount]))
 }
 
 pub(crate) fn kernel_signature_valid(kernel: &TxKernel, public: &secp::key::PublicKey) -> bool {
@@ -1186,9 +1182,12 @@ impl<'a> View<'a> {
         let result = txhashset::extending_readonly(&mut headers, &mut tree, |ext, batch| {
             Ok((|| {
                 // The header index can need fork replay even at the body tip.
-                pipe::rewind_and_apply_header_fork(parent, ext.header_extension, batch, &|_| {
-                    Ok(())
-                })
+                pipe::rewind_and_apply_header_fork(
+                    parent,
+                    ext.header_extension,
+                    batch,
+                    &|_| Ok(()),
+                )
                 .map_err(unavailable)?;
                 // The extension already has the checked body's PMMRs and
                 // bitmap. Rewind only for a historical parent.
@@ -1394,7 +1393,10 @@ where
             if gap >= profile::IDLE_RETARGET_BLOCKS {
                 let seed = if index == 0 {
                     let halvings = (gap / profile::IDLE_RETARGET_BLOCKS).min(u64::from(u64::BITS));
-                    work.job.difficulty.checked_shr(halvings as u32).unwrap_or(0)
+                    work.job
+                        .difficulty
+                        .checked_shr(halvings as u32)
+                        .unwrap_or(0)
                 } else {
                     spine[index - 1].job.difficulty
                 };
