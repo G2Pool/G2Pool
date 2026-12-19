@@ -126,7 +126,7 @@ fn a_cold_node_follows_a_moving_branch_from_an_independent_root() {
             assert_eq!(prepared.job.parent, Parent::Receipt(*previous));
         } else {
             assert_ne!(tip, incumbent);
-            assert!(matches!(prepared.job.parent, Parent::Root(_)));
+            assert_eq!(prepared.job.parent, Parent::Root);
         }
         match index {
             0 | 1 => assert_eq!(prepared.job.difficulty, initial),
@@ -512,10 +512,8 @@ fn rolled_back_pool_branch_resumes_from_peer_objects() {
     assert!(!target.published.read().unwrap().recovering);
     let template =
         tests::prepare_template(&mut target, &signer, &wallet, Transaction::empty()).unwrap();
-    assert_eq!(
-        template.job.parent,
-        Parent::Root(target.view().unwrap().head)
-    );
+    assert_eq!(template.job.parent, Parent::Root);
+    assert_eq!(template.job.anchor, target.view().unwrap().head);
     assert!(!target.knows_head(oldest));
 
     let target = Arc::new(Mutex::new(target));

@@ -25,7 +25,7 @@ fn wrong_native_counts_are_rejected_before_charging_full_validation() {
 }
 
 #[test]
-fn native_winner_rejects_a_transaction_offset_that_changes_the_proved_body() {
+fn reconstructed_winner_rejects_a_transaction_offset_mismatch() {
     use crate::node::tests::{
         mine_winning_template, prepare_template, rebind_template, setup_with_difficulty,
     };
@@ -66,7 +66,7 @@ fn native_winner_rejects_a_transaction_offset_that_changes_the_proved_body() {
 #[test]
 fn losing_share_rejects_inflated_finder_fees_without_matching_hidden_kernels() {
     use crate::node::tests::{
-        mine_template, native_reward_key, prepare_template, setup_with_difficulty,
+        mine_losing_template, native_reward_key, prepare_template, setup_with_difficulty,
     };
     use grin_core::core::Transaction;
 
@@ -84,7 +84,7 @@ fn losing_share_rejects_inflated_finder_fees_without_matching_hidden_kernels() {
     .unwrap();
     let bitmap = Hash::from_vec(&original_proof.bitmap_root);
     let (_, key) = native_reward_key(96_500);
-    let inflated_value = template.job.finder_value + 1_000;
+    let inflated_value = node.profile.subsidy + 1_000;
     let inflated = signer.reward(inflated_value, key).unwrap();
     let finder_obj = Object::content(&Reward {
         output: Blob(native::native_bytes(&inflated.output).unwrap()),
@@ -107,7 +107,6 @@ fn losing_share_rejects_inflated_finder_fees_without_matching_hidden_kernels() {
     template.material.retain(|object| {
         !matches!(object.key.kind, Kind::Finder | Kind::RewardAppend)
     });
-    template.job.finder_value = inflated_value;
     template.job.finder_reward = finder_obj.key.id;
     template.job.reward_append = proof_obj.key.id;
     template.material.push(finder_obj);
@@ -122,7 +121,7 @@ fn losing_share_rejects_inflated_finder_fees_without_matching_hidden_kernels() {
         &[],
     );
 
-    let (tip, objects) = mine_template(&mut template);
+    let (tip, objects) = mine_losing_template(&mut template);
     let staged = node.prepare_stage(objects).unwrap().run().unwrap();
     node.finish_stage(staged).unwrap();
 
@@ -131,7 +130,7 @@ fn losing_share_rejects_inflated_finder_fees_without_matching_hidden_kernels() {
         Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
     assert!(matches!(
         validator.full_check(tip),
-        Err(Error::CandidateRejected("finder allocation"))
+        Err(Error::CandidateRejected("finder reward"))
     ));
 }
 
@@ -394,16 +393,6 @@ fn binding_rejects_noncanonical_evidence_and_low_finder_kernels() {
         verify(&changed),
         Err(Error::CandidateRejected("binding proof root"))
     ));
-    let mut changed = core;
-    let mut job = template.job.clone();
-    job.tx_offset = [0xff; 32];
-    changed.job = Blob(encode(&job).unwrap());
-    changed.signature = signer.sign_job(&job).unwrap();
-    assert!(matches!(
-        verify(&changed),
-        Err(Error::CandidateRejected("transaction offset scalar"))
-    ));
-
     let (keys, path) = native_reward_key(96_900);
     let (output, _) = reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
     let value = node.profile.subsidy;
@@ -430,7 +419,34 @@ fn binding_rejects_noncanonical_evidence_and_low_finder_kernels() {
     let mut validator =
         Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
     assert!(matches!(
-        validator.check_finder(&work, value),
+        validator.load_finder(&work),
         Err(Error::CandidateRejected("finder kernel floor"))
     ));
+}
+
+#[test]
+fn root_uncle_siblings_share_a_native_anchor() {
+    use crate::node::tests::{prepare_template, setup};
+
+    let (mut node, signer, payments, _dir) = setup();
+    let mut primary = prepare_template(&mut node, &signer, &payments, Transaction::empty())
+        .unwrap()
+        .job;
+    assert_eq!(primary.parent, Parent::Root);
+    let mut uncle = primary.clone();
+    let including_height = primary.anchor.height + 1;
+
+    assert!(primary.matches_uncle(&uncle, including_height));
+    uncle.anchor.hash[0] ^= 1;
+    assert!(!primary.matches_uncle(&uncle, including_height));
+    uncle.anchor.hash = primary.anchor.hash;
+    uncle.anchor.height += 1;
+    assert!(!primary.matches_uncle(&uncle, including_height));
+
+    uncle.anchor.hash[0] ^= 1;
+    uncle.parent = Parent::Receipt([1; 32]);
+    assert!(!primary.matches_uncle(&uncle, including_height));
+    primary.parent = uncle.parent.clone();
+    assert!(primary.matches_uncle(&uncle, including_height));
+    assert!(!primary.matches_uncle(&uncle, including_height - 1));
 }

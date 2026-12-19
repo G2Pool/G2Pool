@@ -190,7 +190,7 @@ fn native_winner_below_retargeted_pool_target_is_submitted_without_pool_credit()
     let units = contributor_units(target);
     assert!(units > contributor_units(template.job.difficulty));
     let expected_finder = node.profile.subsidy - units * node.profile.payout_unit();
-    assert_eq!(template.job.finder_value, expected_finder);
+    crate::node::tests::assert_finder_amount(&template, expected_finder);
     drop(view);
 
     let inventory: codec::Inventory = codec::decode(
@@ -288,10 +288,10 @@ fn saved_native_winner_below_pool_target_completes_replay() {
     let id = solutions.save(&template, &template.block).unwrap();
     let bytes = node.store.read(Key::new(Kind::Core, id)).unwrap();
     let mut core: codec::Core = codec::decode(&bytes).unwrap();
-    let (job, header) = core.job_and_header().unwrap();
-    assert!(below_pool_target(&core, &job, &header, &template.native_parent).unwrap());
+    let header = native::parse(&core.header.0).unwrap();
+    assert!(below_pool_target(&core, &header, &template.native_parent).unwrap());
     core.binding_path.0.push([0; 32]);
-    assert!(!below_pool_target(&core, &job, &header, &template.native_parent).unwrap());
+    assert!(!below_pool_target(&core, &header, &template.native_parent).unwrap());
     let hash = template.block.hash();
     let node = Arc::new(Mutex::new(node));
     solutions.replay(&node).unwrap();
@@ -1083,9 +1083,9 @@ fn corrupt_work_addressed_core_keeps_the_journal_entry_for_replay() {
     let id = solutions.save(&template, &template.block).unwrap();
     let original = solutions.db.auxiliary_read(&key(id)).unwrap().unwrap();
     let material = Key::new(Kind::Core, id);
-    // Core is header Blob then job Blob. Flip the first job byte (pool id),
+    // Core is header Blob then inline Job. Flip the first job byte (pool id),
     // keeping valid outer encoding, WorkID, seal, and physical digest header.
-    let payload_offset = 4 + native::native_bytes(&template.block.header).unwrap().len() + 4;
+    let payload_offset = 4 + native::native_bytes(&template.block.header).unwrap().len();
     solutions
         .runtime
         .corrupt_object_payload_for_test(

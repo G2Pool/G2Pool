@@ -244,13 +244,29 @@ pub(crate) fn grind_test_binding(
     (nonce, [e1, e2])
 }
 
+pub(crate) fn finder_reward(template: &Template) -> (grin_core::core::Output, TxKernel) {
+    let key = Key::new(Kind::Finder, template.job.finder_reward);
+    let object = template
+        .material
+        .iter()
+        .find(|object| object.key == key)
+        .unwrap();
+    let reward: Reward = decode(&object.bytes).unwrap();
+    crate::native::reward_bytes(&reward.output.0, &reward.kernel.0).unwrap()
+}
+
+pub(crate) fn assert_finder_amount(template: &Template, amount: u64) {
+    let (output, kernel) = finder_reward(template);
+    assert!(crate::native::coupon_amount_valid(&output, &kernel, amount).unwrap());
+}
+
 pub(crate) fn sign_test_binding(
     wallet: &Signer,
     job: &Job,
     other_kernels: &[TxKernel],
 ) -> (Sig, u32, [TxKernel; 2]) {
-    let signature = wallet.sign_job(job).unwrap();
-    let binding = crate::native::Binding::new(&encode(job).unwrap(), &signature).unwrap();
+    let (job_id, signature) = wallet.sign_job(job).unwrap();
+    let binding = crate::native::Binding::new(job_id, &signature).unwrap();
     let (nonce, pair) = grind_test_binding(&binding, other_kernels);
     (signature, nonce, pair)
 }
@@ -261,8 +277,8 @@ pub(crate) fn rebind_template(
     template: &mut Template,
     change: impl FnOnce(&mut Template),
 ) {
-    let old = crate::native::Binding::new(&encode(&template.job).unwrap(), &template.job_signature)
-        .unwrap();
+    let old =
+        crate::native::Binding::new(id(&template.job).unwrap(), &template.job_signature).unwrap();
     let old = [
         old.positive(template.bind_nonce).unwrap(),
         old.negative().unwrap(),

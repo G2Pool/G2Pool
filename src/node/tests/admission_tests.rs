@@ -2,14 +2,15 @@ use super::*;
 
 #[test]
 fn downloaded_core_checks_work_id_before_decoding_job() {
-    let (mut node, _wallet, _payments, _dir) = setup();
-    let core = Core {
-        header: Blob(vec![1]),
-        job: Blob(Vec::new()),
-        signature: [0; 64],
-        bind_nonce: 0,
-        binding_path: List(vec![]),
-    };
+    let (mut node, wallet, payments, _dir) = setup();
+    let mut template = prepare_template(&mut node, &wallet, &payments, Transaction::empty()).unwrap();
+    let (_, objects) = mine_template(&mut template);
+    let bytes = &objects
+        .iter()
+        .find(|object| object.key.kind == Kind::Core)
+        .unwrap()
+        .bytes;
+    let core: Core = decode(bytes).unwrap();
     let mut requested = core.work_id();
     requested[0] ^= 1;
     let key = Key::new(Kind::Core, requested);
@@ -17,19 +18,27 @@ fn downloaded_core_checks_work_id_before_decoding_job() {
         .request_missing(requested, "192.0.2.1:3417".parse().unwrap(), key)
         .unwrap()
         .unwrap();
-    let bytes = encode(&core).unwrap();
+    let mut bytes = encode(&core).unwrap();
     assert!(matches!(
         Object::new(key, bytes.clone()),
         Err(Error::Invalid("object identity"))
     ));
+    let parent_tag = size_of::<u32>() + core.header.0.len()
+        + size_of::<Id>() + size_of::<u64>() + size_of::<Id>() + size_of::<i64>();
+    assert_eq!(bytes[parent_tag], 0);
+    bytes[parent_tag] = 2;
     let object = Object {
         key,
-        bytes: Arc::from(bytes),
+        bytes: Arc::from(bytes.clone()),
     };
     let stage = node
         .prepare_download_stage(vec![object], requested, &lease)
         .unwrap();
     assert!(matches!(stage.run(), Err(Error::Invalid("core WorkID"))));
+    assert!(matches!(
+        Work::verify(&bytes, &node.view().unwrap()),
+        Err(Error::CandidateRejected("parent tag"))
+    ));
 }
 
 #[test]
@@ -94,7 +103,7 @@ pub(crate) fn speculative_tip_screening_precedes_peer_work_and_acquisition_pins(
         job.difficulty = difficulty;
         let core = Core {
             header: Blob(vec![nonce]),
-            job: Blob(encode(&job).unwrap()),
+            job,
             signature: [0; 64],
             bind_nonce: 0,
             binding_path: List(vec![]),
@@ -488,11 +497,9 @@ fn mined_work_and_signed_wallet_statements_cannot_be_relabelled_for_another_pool
     let view = node.view().unwrap();
     assert_eq!(Work::verify(&bytes, &view).unwrap().id(), tip);
     let mut harder: Core = decode(&bytes).unwrap();
-    let mut job = template.job.clone();
     let header = &template.block.header;
-    job.difficulty = header.pow.to_difficulty(header.height).to_num() + 1;
-    harder.signature = wallet.sign_job(&job).unwrap();
-    harder.job = Blob(encode(&job).unwrap());
+    harder.job.difficulty = header.pow.to_difficulty(header.height).to_num() + 1;
+    harder.signature = wallet.sign_job(&harder.job).unwrap().1;
     assert!(matches!(
         Work::verify(&encode(&harder).unwrap(), &view),
         Err(Error::CandidateRejected("proof difficulty"))
@@ -502,39 +509,32 @@ fn mined_work_and_signed_wallet_statements_cannot_be_relabelled_for_another_pool
     let other = View::pin(&node.chain, other_profile, view.now).unwrap();
     assert!(Work::verify(&bytes, &other).is_err());
     let mut core: Core = decode(&bytes).unwrap();
-    let mut job: Job = decode(&core.job.0).unwrap();
-    job.pool_id = other.profile.pool_id;
-    core.job = Blob(encode(&job).unwrap());
+    core.job.pool_id = other.profile.pool_id;
     assert!(matches!(
         Work::verify(&encode(&core).unwrap(), &other),
         Err(Error::CandidateRejected("job signature"))
     ));
-    core.signature = wallet.sign_job(&job).unwrap();
+    core.signature = wallet.sign_job(&core.job).unwrap().1;
     assert!(matches!(
         Work::verify(&encode(&core).unwrap(), &other),
         Err(Error::CandidateRejected("binding proof root"))
     ));
 
     let mut core: Core = decode(&bytes).unwrap();
-    let mut job: Job = decode(&core.job.0).unwrap();
-    job.inventory[0] ^= 1;
-    core.job = Blob(encode(&job).unwrap());
+    core.job.inventory[0] ^= 1;
     assert!(matches!(
         Work::verify(&encode(&core).unwrap(), &view),
         Err(Error::CandidateRejected("job signature"))
     ));
-    job.inventory = template.job.inventory;
-    job.inventory_revision += 1;
-    core.job = Blob(encode(&job).unwrap());
+    core.job.inventory = template.job.inventory;
+    core.job.inventory_revision += 1;
     assert!(matches!(
         Work::verify(&encode(&core).unwrap(), &view),
         Err(Error::CandidateRejected("job signature"))
     ));
     let mut changed: Core = decode(&bytes).unwrap();
-    let mut job = template.job.clone();
-    job.reward_append[0] ^= 1;
-    changed.job = Blob(encode(&job).unwrap());
-    changed.signature = wallet.sign_job(&job).unwrap();
+    changed.job.reward_append[0] ^= 1;
+    changed.signature = wallet.sign_job(&changed.job).unwrap().1;
     assert_eq!(changed.work_id(), tip);
     assert!(matches!(
         Work::verify(&encode(&changed).unwrap(), &view),

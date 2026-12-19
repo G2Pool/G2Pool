@@ -18,7 +18,7 @@ fn reorg_retires_invalid_root_after_restart_and_allows_new_work() {
     let mut node = Node::start(chain, profile, store, Limits::default(), synchronized()).unwrap();
     recover(&mut node);
     assert!(node.store.heads().unwrap().is_empty());
-    assert!(matches!(node.parent().unwrap(), Parent::Root(_)));
+    assert_eq!(node.parent().unwrap(), Parent::Root);
     prepare_template(&mut node, &wallet, &payments, Transaction::empty()).unwrap();
 }
 
@@ -53,8 +53,9 @@ fn shorter_heavier_native_fork_retires_displaced_pool_root() {
 
     recover(&mut node);
     assert!(node.store.heads().unwrap().is_empty());
-    assert_eq!(node.parent().unwrap(), Parent::Root(current));
-    prepare_template(&mut node, &wallet, &payments, Transaction::empty()).unwrap();
+    assert_eq!(node.parent().unwrap(), Parent::Root);
+    let template = prepare_template(&mut node, &wallet, &payments, Transaction::empty()).unwrap();
+    assert_eq!(template.job.anchor, current);
 }
 
 #[test]

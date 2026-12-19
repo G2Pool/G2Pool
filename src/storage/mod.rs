@@ -787,7 +787,7 @@ impl Store {
         if core.work_id() != work {
             return Err(Error::Invalid("stored core identity"));
         }
-        Ok(decode::<Job>(&core.job.0)?.parent)
+        Ok(core.job.parent)
     }
 }
 

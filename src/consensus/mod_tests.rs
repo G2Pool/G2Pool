@@ -29,9 +29,7 @@ pub(super) fn seed_payout_work(
             difficulty,
             uncles: List(uncles),
             transaction_only: [0; 32],
-            tx_offset: [0; 32],
             reward_append: [0; 32],
-            finder_value: 1,
             finder_reward: [0; 32],
         },
         header: Default::default(),
@@ -70,7 +68,7 @@ fn payout_boundary_clips_primaries_and_uncles() {
             if n == 3 {
                 Parent::Receipt([1; 32])
             } else {
-                Parent::Root(view.head.clone())
+                Parent::Root
             },
             difficulty,
             if n == 3 { vec![[2; 32]] } else { vec![] },
@@ -429,15 +427,20 @@ fn typed_candidate_rejection_does_not_reclassify_source_integrity() {
             }
         }
     }
-    let malformed = Core {
-        header: Blob(vec![1]),
-        job: Blob(vec![1]),
-        signature: [0; 64],
-        bind_nonce: 0,
-        binding_path: List(vec![]),
-    };
+    use crate::node::tests::{mine_template, prepare_template, setup};
+    use grin_core::core::Transaction;
+
+    let (mut node, signer, payments, _dir) = setup();
+    let mut template = prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
+    let (_, objects) = mine_template(&mut template);
+    let bytes = &objects
+        .iter()
+        .find(|object| object.key.kind == Kind::Core)
+        .unwrap()
+        .bytes;
+    let mut malformed: Core = decode(bytes).unwrap();
+    malformed.header.0.truncate(1);
     let work_id = malformed.work_id();
-    let (node, _, _, _dir) = crate::node::tests::setup();
     let view = node.view().unwrap();
     let local = Validator::bounded(
         &Data { bytes: None },

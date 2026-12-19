@@ -11,26 +11,21 @@ fn signed_core_ceiling_covers_each_native_share_profile() {
         height: 1,
         hash: [2; 32],
     };
-    // Exercise the largest shape the codec can represent. Validation also
-    // requires an empty uncle list for a root.
     let job = Job {
         pool_id: [1; 32],
-        anchor: anchor.clone(),
+        anchor,
         timestamp: 3,
-        parent: Parent::Root(anchor),
+        parent: Parent::Receipt([3; 32]),
         account: [4; 33],
         inventory: [5; 32],
         inventory_revision: 0,
         difficulty: 6,
         uncles: List(vec![[7; 32]; MAX_JOB_UNCLES]),
-        tx_offset: [13; 32],
         transaction_only: [8; 32],
-        finder_value: 9,
         finder_reward: [11; 32],
         reward_append: [12; 32],
     };
-    let job = encode(&job).unwrap();
-    assert_eq!(job.len(), MAX_JOB_BYTES);
+    assert_eq!(encode(&job).unwrap().len(), MAX_JOB_BYTES);
     for network in [
         ChainTypes::Mainnet,
         ChainTypes::Testnet,
@@ -48,7 +43,7 @@ fn signed_core_ceiling_covers_each_native_share_profile() {
         }
         let core = Core {
             header: Blob(bytes),
-            job: Blob(job.clone()),
+            job: job.clone(),
             signature: [0; 64],
             bind_nonce: 12,
             binding_path: List(vec![[7; 32]; MAX_BINDING_PATH]),
@@ -72,10 +67,9 @@ fn reward_append_codec_enforces_each_field_ceiling_and_content_id() {
         hidden_kernels: Blob(vec![0, 0]),
     };
     let mut bytes = encode(&proof).unwrap();
-    assert_eq!(bytes.len(), 108);
+    assert_eq!(bytes.len(), 104);
     assert_eq!(decode::<RewardAppend>(&bytes).unwrap(), proof);
-    let kind = Kind::from_byte(12).unwrap();
-    assert_eq!(kind, Kind::RewardAppend);
+    let kind = Kind::RewardAppend;
     assert_eq!(kind.ceiling(), RewardAppend::MAX);
     let proof_id = id(&proof).unwrap();
     assert_eq!(Key::checked(kind, proof_id, &bytes).unwrap().id, proof_id);
@@ -114,7 +108,7 @@ fn reward_append_codec_enforces_each_field_ceiling_and_content_id() {
     oversized.bitmap_root.write(&mut raw).unwrap();
     oversized.output_slots.write(&mut raw).unwrap();
     oversized.hidden_outputs.write(&mut raw).unwrap();
-    oversized.hidden_kernels.write(&mut raw).unwrap();
+    raw.extend_from_slice(&oversized.hidden_kernels.0);
     assert!(raw.len() <= RewardAppend::MAX);
     assert!(matches!(
         decode::<RewardAppend>(&raw),
@@ -143,7 +137,7 @@ fn reward_append_accepts_the_byte_ceiling_and_rejects_weight_valid_oversize() {
         hidden_outputs: List(vec![[[0; 32]; 2]; usize::from(pairs)]),
         hidden_kernels: Blob([pairs.to_be_bytes().to_vec(), kernel.repeat(pairs.into())].concat()),
     };
-    assert_eq!(MAX_REWARD_APPEND_BYTES, 296_414);
+    assert_eq!(MAX_REWARD_APPEND_BYTES, 296_410);
     let bytes = encode(&proof).unwrap();
     assert_eq!(bytes.len(), MAX_REWARD_APPEND_BYTES);
     assert_eq!(decode::<RewardAppend>(&bytes).unwrap(), proof);
@@ -226,20 +220,22 @@ fn native_transaction_ceiling_covers_grins_largest_item_per_weight() {
 
 #[test]
 fn transaction_payload_borrows_the_encoding_and_checks_its_boundary() {
-    let transaction = TxOnly {
+    let mut transaction = TxOnly {
         native: Blob(vec![7, 8, 9]),
     };
+    let bytes = encode(&transaction).unwrap();
+    assert_eq!(bytes, [7, 8, 9]);
+    assert_eq!(TxOnly::payload(&bytes).unwrap().as_ptr(), bytes.as_ptr());
+
+    transaction.native.0.resize(MAX_NATIVE_TX_BYTES, 0);
     let mut bytes = encode(&transaction).unwrap();
-    assert_eq!(TxOnly::payload(&bytes).unwrap(), transaction.native.0);
-    assert_eq!(
-        TxOnly::payload(&bytes).unwrap().as_ptr(),
-        bytes[4..].as_ptr()
-    );
-    assert!(TxOnly::payload(&bytes[..bytes.len() - 1]).is_err());
+    assert_eq!(bytes.len(), MAX_NATIVE_TX_BYTES);
+    assert_eq!(decode::<TxOnly>(&bytes).unwrap(), transaction);
+    assert!(validate(TxOnly::DOMAIN, &bytes).is_ok());
     bytes.push(0);
+    assert!(decode::<TxOnly>(&bytes).is_err());
     assert!(validate(TxOnly::DOMAIN, &bytes).is_err());
-    bytes[..4].copy_from_slice(&((MAX_NATIVE_TX_BYTES + 1) as u32).to_be_bytes());
-    assert!(validate(TxOnly::DOMAIN, &bytes).is_err());
+    assert!(encode(&TxOnly { native: Blob(bytes) }).is_err());
 }
 
 #[test]
@@ -268,7 +264,7 @@ fn borrowed_coupon_pages_preserve_leaf_ids_and_encoding_checks() {
             assert_eq!(encoded.kernel, coupon.reward.kernel.0);
             assert_eq!(encoded.owner_auth, &coupon.owner_auth);
             assert_eq!(
-                encoded.ids().unwrap(),
+                encoded.ids(),
                 (id(coupon).unwrap(), id(&coupon.reward).unwrap())
             );
         }
@@ -284,25 +280,47 @@ fn borrowed_coupon_pages_preserve_leaf_ids_and_encoding_checks() {
 #[test]
 fn native_coupon_page_fits_two_lmdb_overflow_pages() {
     use crate::native::native_bytes;
-    use grin_core::libtx::{reward, ProofBuilder};
+    use grin_core::{
+        core::{FeeFields, TxKernel},
+        libtx::{reward, ProofBuilder},
+    };
 
     let (keys, path) = crate::node::tests::native_reward_key(92_001);
     let (output, kernel) =
         reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
-    let coupon = Coupon {
+    let output = native_bytes(&output).unwrap();
+    assert_eq!(output.len(), MAX_REWARD_OUTPUT);
+    let mut coupon = Coupon {
         reward: Reward {
-            output: Blob(native_bytes(&output).unwrap()),
+            output: Blob(output),
             kernel: Blob(native_bytes(&kernel).unwrap()),
         },
         owner_auth: [0; 64],
     };
     let page = CouponPage {
-        coupons: List(vec![coupon; MAX_COUPON_ROWS]),
+        coupons: List(vec![coupon.clone(); MAX_COUPON_ROWS]),
     };
     // The stored object is 8,017 bytes including its 32-byte header.
     let stored_bytes = encode(&page).unwrap().len() + 32;
     let lmdb_overflow_header_bytes = 16;
     assert!(stored_bytes + lmdb_overflow_header_bytes <= 2 * 4096);
+
+    // A non-coinbase kernel must still fit the structural coupon codec.
+    coupon.reward.kernel = Blob(
+        native_bytes(&TxKernel::with_features(KernelFeatures::HeightLocked {
+            fee: FeeFields::new(0, 1).unwrap(),
+            lock_height: 1,
+        }))
+        .unwrap(),
+    );
+    assert_eq!(encode(&coupon.reward).unwrap().len(), Reward::MAX);
+    assert_eq!(encode(&coupon).unwrap().len(), Coupon::MAX);
+    let page = CouponPage {
+        coupons: List(vec![coupon; MAX_COUPON_ROWS]),
+    };
+    let bytes = encode(&page).unwrap();
+    assert_eq!(bytes.len(), CouponPage::MAX);
+    assert_eq!(decode::<CouponPage>(&bytes).unwrap(), page);
 }
 
 #[test]

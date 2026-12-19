@@ -364,7 +364,7 @@ fn native_payment_refreshes_only_used_coupon_leaves() {
     )
     .unwrap();
     assert_eq!(own.block.outputs().len(), 1);
-    assert_eq!(own.job.finder_value, node.profile.subsidy);
+    crate::node::tests::assert_finder_amount(&own, node.profile.subsidy);
 
     let finder_data = dir.path().join("finder");
     let finder = payments::Payments::create(&finder_data, payments::tests::Offline).unwrap();

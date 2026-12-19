@@ -48,7 +48,7 @@ impl Estimate {
         Self {
             parent_tip: match record.parent {
                 crate::codec::Parent::Receipt(tip) => hex(&tip),
-                crate::codec::Parent::Root(_) => {
+                crate::codec::Parent::Root => {
                     unreachable!("selected payout has a receipt parent")
                 }
             },

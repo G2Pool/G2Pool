@@ -1,4 +1,5 @@
 use super::*;
+use crate::objects::Kind;
 use crate::storage::sharechain::{runtime_store::*, RoutingKey, SharechainDb};
 
 #[test]
@@ -51,7 +52,7 @@ fn one_budget_bounds_runtime_and_auxiliary_writes_but_preserves_solution_space()
             RuntimeBatch {
                 objects: &[RuntimeObject {
                     key: RoutingKey {
-                        kind: 1,
+                        kind: Kind::Transaction as u8,
                         id: [1; 32]
                     },
                     bytes: &bytes
@@ -61,7 +62,7 @@ fn one_budget_bounds_runtime_and_auxiliary_writes_but_preserves_solution_space()
                     binding: [11; 32],
                     parent: Some([10; 32]),
                     added: &[RoutingKey {
-                        kind: 1,
+                        kind: Kind::Transaction as u8,
                         id: [1; 32]
                     }],
                     removed: &[],
@@ -168,11 +169,11 @@ fn retirement_and_collection_progress_at_quota_without_copying_large_bodies() {
     let payload = vec![1; 3 * 1024 * 1024];
     let keys = [
         RoutingKey {
-            kind: 1,
+            kind: Kind::Transaction as u8,
             id: [1; 32],
         },
         RoutingKey {
-            kind: 1,
+            kind: Kind::Transaction as u8,
             id: [2; 32],
         },
     ];

@@ -421,8 +421,7 @@ impl<'a> View<'a> {
             self.check()?;
             return Ok(work.clone());
         }
-        let core = decode(bytes).map_err(candidate_data_error)?;
-        Ok(Arc::new(Work::verify_keyed(core, id, self)?))
+        Ok(Arc::new(Work::verify_keyed(bytes, id, self)?))
     }
     pub fn check(&self) -> Result<()> {
         let h = self.chain.head().map_err(unavailable)?;
@@ -1344,12 +1343,6 @@ pub struct Work {
     pub(crate) bind_nonce: u32,
 }
 
-impl Core {
-    pub(crate) fn job_and_header(&self) -> Result<(Job, BlockHeader)> {
-        Ok((decode(&self.job.0)?, parse(&self.header.0)?))
-    }
-}
-
 pub(crate) fn check_work_proof_shape(header: &BlockHeader, profile: &Profile) -> Result<()> {
     if header.pow.edge_bits() != profile.edge_bits
         || header.pow.proof.proof_size() != usize::from(profile.proof_size)
@@ -1400,7 +1393,7 @@ impl VerifiedCores {
         if !self.matches(view) {
             return Err(Error::View);
         }
-        let work = Work::verify_keyed(decode(&bytes).map_err(candidate_data_error)?, id, view)?;
+        let work = Work::verify_keyed(&bytes, id, view)?;
         self.cores.insert(id, (bytes, Arc::new(work)));
         Ok(())
     }
@@ -1424,10 +1417,7 @@ where
     F: FnMut(Id, Option<&Work>) -> Result<Arc<Work>>,
 {
     let mut cursor = match parent {
-        Parent::Root(anchor) => {
-            view.anchor(anchor)?;
-            None
-        }
+        Parent::Root => None,
         Parent::Receipt(id) => Some(*id),
     };
     let depth = usize::from(view.profile.uncle_depth);
@@ -1474,7 +1464,7 @@ where
         }
         newer_height = height;
         cursor = match work.job.parent {
-            Parent::Root(_) => None,
+            Parent::Root => None,
             Parent::Receipt(id) => Some(id),
         };
         spine.push(work);
@@ -1573,15 +1563,17 @@ impl Work {
         Self::verify_core(core, work_id, view)
     }
 
-    fn verify_keyed(core: Core, expected: Id, view: &View<'_>) -> Result<Self> {
-        if core.work_id() != expected {
+    fn verify_keyed(bytes: &[u8], expected: Id, view: &View<'_>) -> Result<Self> {
+        // Check routing before decoding the inline candidate job.
+        if Core::encoded_work_id(bytes).map_err(candidate_data_error)? != expected {
             return Err(Error::Invalid("core WorkID"));
         }
-        Self::verify_core(core, expected, view)
+        Self::verify_core(decode(bytes).map_err(candidate_data_error)?, expected, view)
     }
 
     fn verify_core(core: Core, work_id: Id, view: &View<'_>) -> Result<Self> {
-        let (job, header) = core.job_and_header().map_err(candidate_data_error)?;
+        let job = core.job;
+        let header: BlockHeader = parse(&core.header.0).map_err(candidate_data_error)?;
         if job.pool_id != view.profile.pool_id {
             return Err(Error::CandidateRejected("pool identity mismatch"));
         }
@@ -1596,11 +1588,9 @@ impl Work {
             return Err(Error::CandidateRejected("proof difficulty"));
         }
         let account = public_key(job.account).map_err(candidate_data_error)?;
-        if !signature_valid(core.signature, id(&job)?, &account) {
+        let job_id = id(&job).map_err(candidate_data_error)?;
+        if !signature_valid(core.signature, job_id, &account) {
             return Err(Error::CandidateRejected("job signature"));
-        }
-        if job.finder_value == 0 {
-            return Err(Error::CandidateRejected("finder zero"));
         }
         let anchor = view.work_anchor(&job.anchor)?;
         let parent = &anchor.header;
@@ -1643,16 +1633,13 @@ impl Work {
         if job.uncles.0.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(Error::CandidateRejected("uncle ordering"));
         }
-        if let Parent::Root(a) = &job.parent {
-            if a != &job.anchor || !job.uncles.0.is_empty() {
-                return Err(Error::CandidateRejected("root parent"));
-            }
+        if job.parent == Parent::Root && !job.uncles.0.is_empty() {
+            return Err(Error::CandidateRejected("root parent"));
         }
         let binding_job = verify_header_binding(
             &header,
             parent,
-            &core.job.0,
-            &job,
+            job_id,
             &core.signature,
             core.bind_nonce,
             &core.binding_path.0,
@@ -1779,13 +1766,16 @@ pub(crate) struct Binding {
     positive: KernelSigner,
 }
 
-pub(crate) fn binding_job(job_bytes: &[u8], signature: &Sig) -> Id {
-    hash("BINDING_JOB", &[job_bytes, signature].concat())
+pub(crate) fn binding_job(job_id: Id, signature: &Sig) -> Id {
+    let mut preimage = [0; 96];
+    preimage[..32].copy_from_slice(&job_id);
+    preimage[32..].copy_from_slice(signature);
+    hash("BINDING_JOB", &preimage)
 }
 
 impl Binding {
-    pub(crate) fn new(job_bytes: &[u8], signature: &Sig) -> Result<Self> {
-        Self::from_job(binding_job(job_bytes, signature))
+    pub(crate) fn new(job_id: Id, signature: &Sig) -> Result<Self> {
+        Self::from_job(binding_job(job_id, signature))
     }
 
     pub(crate) fn from_job(job: Id) -> Result<Self> {
@@ -1827,20 +1817,12 @@ impl Binding {
 pub(crate) fn verify_header_binding(
     header: &BlockHeader,
     parent: &BlockHeader,
-    job_bytes: &[u8],
-    job: &Job,
+    job_id: Id,
     signature: &Sig,
     bind_nonce: u32,
     binding_path: &[Id],
 ) -> Result<Id> {
     appended_counts(header, parent)?;
-    let offset = cumulative_offset(&parent.total_kernel_offset, &job.tx_offset)
-        .map_err(candidate_data_error)?
-        .ok_or(Error::CandidateRejected("cumulative offset"))?;
-    if header.total_kernel_offset != offset {
-        return Err(Error::CandidateRejected("cumulative offset"));
-    }
-
     let first_pos = insertion_to_pmmr_index(parent.kernel_mmr_count());
     let child_size = header.kernel_mmr_size;
     if first_pos >= child_size || binding_path.len() > MAX_BINDING_PATH {
@@ -1857,7 +1839,7 @@ pub(crate) fn verify_header_binding(
         return Err(Error::CandidateRejected("binding proof length"));
     }
 
-    let binding = Binding::new(job_bytes, signature).map_err(candidate_data_error)?;
+    let binding = Binding::new(job_id, signature).map_err(candidate_data_error)?;
     let expected_e1 = binding.positive(bind_nonce).map_err(candidate_data_error)?;
     let proof = MerkleProof {
         mmr_size: child_size,

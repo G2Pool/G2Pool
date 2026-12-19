@@ -4,18 +4,10 @@ struct LocalFailure {
     transient: bool,
 }
 fn healthy_core() -> Object {
-    let core = crate::codec::Core {
-        header: crate::codec::Blob(vec![1]),
-        job: crate::codec::Blob(vec![2]),
-        signature: [0; 64],
-        bind_nonce: 0,
-        binding_path: crate::codec::List(vec![]),
+    let Message::SharePush { core, .. } = wire::tests::share_push_fixture(0, 1) else {
+        unreachable!("share push fixture");
     };
-    Object::new(
-        Key::new(Kind::Core, core.work_id()),
-        crate::codec::encode(&core).unwrap(),
-    )
-    .unwrap()
+    core
 }
 impl Source for LocalFailure {
     fn read(&self, key: Key) -> Result<Arc<[u8]>> {

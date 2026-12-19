@@ -1,4 +1,5 @@
 use super::*;
+use crate::codec::Job;
 
 pub(in crate::network) fn share_push_fixture(hidden_outputs: usize, finder_padding: usize) -> Message {
     use crate::codec::{encode, Anchor, Blob, List, Reward, RewardAppend};
@@ -21,23 +22,21 @@ pub(in crate::network) fn share_push_fixture(hidden_outputs: usize, finder_paddi
     };
     let job = Job {
         pool_id: [0; 32],
-        anchor: anchor.clone(),
+        anchor,
         timestamp: 1,
-        parent: Parent::Root(anchor),
+        parent: Parent::Root,
         account: [0; 33],
         inventory: [0; 32],
         inventory_revision: 0,
         difficulty: 1,
         uncles: List(vec![]),
-        tx_offset: [0; 32],
         transaction_only: [0; 32],
         reward_append: reward_append.key.id,
-        finder_value: 0,
         finder_reward: finder.key.id,
     };
     let core = Core {
         header: Blob(vec![8]),
-        job: Blob(encode(&job).unwrap()),
+        job,
         signature: [0; 64],
         bind_nonce: 0,
         binding_path: List(vec![]),
@@ -53,8 +52,9 @@ pub(in crate::network) fn share_push_fixture(hidden_outputs: usize, finder_paddi
 }
 
 pub(in crate::network) fn largest_share_push() -> Message {
-    let base = share_push_fixture(110, 0).encode().unwrap().len();
-    share_push_fixture(110, super::super::transport::CONTROL - base)
+    let hidden_outputs = 111;
+    let base = share_push_fixture(hidden_outputs, 0).encode().unwrap().len();
+    share_push_fixture(hidden_outputs, super::super::transport::CONTROL - base)
 }
 
 #[test]
@@ -182,17 +182,15 @@ fn lineage_reply_accepts_only_a_linked_prefix_from_the_requested_core() {
             inventory_revision: 0,
             difficulty: 1,
             uncles: List(vec![]),
-            tx_offset: [0; 32],
             transaction_only: [0; 32],
             reward_append: [0; 32],
-            finder_value: 0,
             finder_reward: [0; 32],
         };
         Object::new(
             key,
             encode(&Core {
                 header,
-                job: Blob(encode(&job).unwrap()),
+                job,
                 signature: [0; 64],
                 bind_nonce: 0,
                 binding_path: List(vec![]),
@@ -201,9 +199,9 @@ fn lineage_reply_accepts_only_a_linked_prefix_from_the_requested_core() {
         )
         .unwrap()
     };
-    let root = object(0, Parent::Root(anchor.clone()));
+    let root = object(0, Parent::Root);
     let child = object(1, Parent::Receipt(root.key.id));
-    let other = object(2, Parent::Root(anchor.clone()));
+    let other = object(2, Parent::Root);
     let request = Message::GetLineage(child.key.id);
     let reply = |objects, missing| Message::Reply {
         objects,
@@ -298,7 +296,7 @@ fn lineage_reply_accepts_only_a_linked_prefix_from_the_requested_core() {
 }
 #[test]
 fn maximum_object_batches_include_envelope_overhead() {
-    use crate::codec::Object as _;
+    use crate::codec::Bounded as _;
 
     for (kind, count) in [
         (Kind::Transaction, 11),

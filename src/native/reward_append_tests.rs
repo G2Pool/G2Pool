@@ -91,8 +91,9 @@ fn empty_transaction_proof_authenticates_every_reward_leaf() {
     changed[0] = changed[1];
     rejects(&proof, &outputs, &changed);
     rejects(&proof, &outputs, &[binding[0], finder.1, coupon.1]);
+    let kernel_binding = Binding::new(hash("TEST_JOB", &101u32.to_be_bytes()), &[0; 64]).unwrap();
     let misplaced = (0u32..)
-        .map(|nonce| Binding::new(&101u32.to_be_bytes(), &[0; 64]).unwrap().positive(nonce).unwrap())
+        .map(|nonce| kernel_binding.positive(nonce).unwrap())
         .find(|kernel| kernel.hash() > binding[1].hash())
         .unwrap();
     let mut header = block.header.clone();
@@ -362,7 +363,7 @@ fn historical_parent_peaks_verify_spends_across_the_native_window_and_reorg() {
 }
 
 fn binding_pair(tag: u32, others: &[TxKernel]) -> [TxKernel; 2] {
-    let binding = Binding::new(&tag.to_be_bytes(), &[0; 64]).unwrap();
+    let binding = Binding::new(hash("TEST_JOB", &tag.to_be_bytes()), &[0; 64]).unwrap();
     crate::node::tests::grind_test_binding(&binding, others).1
 }
 

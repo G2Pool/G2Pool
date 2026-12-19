@@ -125,23 +125,20 @@ record!(Anchor {
 });
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Parent {
-    Root(Anchor),
+    Root,
     Receipt(Id),
 }
 impl Field for Parent {
     fn read(r: &mut Reader<'_>) -> Result<Self> {
         match u8::read(r)? {
-            0 => Ok(Self::Root(Anchor::read(r)?)),
+            0 => Ok(Self::Root),
             1 => Ok(Self::Receipt(Id::read(r)?)),
             _ => Err(Error::Invalid("parent tag")),
         }
     }
     fn write(&self, o: &mut Vec<u8>) -> Result<()> {
         match self {
-            Self::Root(a) => {
-                0u8.write(o)?;
-                a.write(o)
-            }
+            Self::Root => 0u8.write(o),
             Self::Receipt(id) => {
                 1u8.write(o)?;
                 id.write(o)
@@ -151,8 +148,9 @@ impl Field for Parent {
 }
 pub const COUPON_LEAVES_PER_ROW: usize = 12;
 pub const MAX_COUPON_ROWS: usize = 9;
-const MAX_REWARD_OUTPUT: usize = 2_048;
-const MAX_REWARD_KERNEL: usize = 256;
+pub(crate) const PUBLIC_UNIT_BUDGET: u16 = 511;
+const MAX_REWARD_OUTPUT: usize = MAX_NATIVE_OUTPUT_BYTES;
+const MAX_REWARD_KERNEL: usize = MAX_NATIVE_KERNEL_BYTES;
 record!(Reward { output:Blob<MAX_REWARD_OUTPUT>, kernel:Blob<MAX_REWARD_KERNEL> });
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,12 +195,9 @@ impl<'a> EncodedCoupon<'a> {
         })
     }
 
-    pub(crate) fn ids(&self) -> Result<(Id, Id)> {
-        if self.bytes.len() > Coupon::MAX {
-            return Err(Error::Invalid("object ceiling"));
-        }
+    pub(crate) fn ids(&self) -> (Id, Id) {
         let reward = &self.bytes[..self.bytes.len() - size_of::<Sig>()];
-        Ok((hash(Coupon::DOMAIN, self.bytes), hash(Reward::DOMAIN, reward)))
+        (hash(Coupon::DOMAIN, self.bytes), hash(Reward::DOMAIN, reward))
     }
 }
 record!(CouponPage { coupons:List<Coupon,MAX_COUPON_ROWS> });
@@ -247,27 +242,50 @@ record!(CouponAuth {
     epoch: Anchor,
     reward_id: Id
 });
+const MAX_NATIVE_OUTPUT_BYTES: usize = {
+    use grin_util::secp::constants::{MAX_PROOF_SIZE, PEDERSEN_COMMITMENT_SIZE};
+    1 + PEDERSEN_COMMITMENT_SIZE + size_of::<u64>() + MAX_PROOF_SIZE
+};
 // Grin's canonical transaction encoding (NATIVE_CODEC) writes a blinding
 // factor, three item counts, and the input, output and kernel vectors.
 const MAX_NATIVE_TX_BYTES: usize = {
     use grin_core::consensus::{INPUT_WEIGHT, KERNEL_WEIGHT, MAX_BLOCK_WEIGHT, OUTPUT_WEIGHT};
-    use grin_util::secp::constants::{MAX_PROOF_SIZE, PEDERSEN_COMMITMENT_SIZE, SECRET_KEY_SIZE};
+    use grin_util::secp::constants::{PEDERSEN_COMMITMENT_SIZE, SECRET_KEY_SIZE};
 
     let word = std::mem::size_of::<u64>();
     let input = PEDERSEN_COMMITMENT_SIZE;
-    let output = 1 + PEDERSEN_COMMITMENT_SIZE + word + MAX_PROOF_SIZE;
     let bytes_per_weight = MAX_NATIVE_KERNEL_BYTES.div_ceil(KERNEL_WEIGHT as usize);
     assert!(input <= bytes_per_weight * INPUT_WEIGHT as usize);
-    assert!(output <= bytes_per_weight * OUTPUT_WEIGHT as usize);
+    assert!(MAX_NATIVE_OUTPUT_BYTES <= bytes_per_weight * OUTPUT_WEIGHT as usize);
     SECRET_KEY_SIZE + 3 * word + bytes_per_weight * MAX_BLOCK_WEIGHT as usize
 };
-record!(TxOnly { native:Blob<MAX_NATIVE_TX_BYTES> });
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxOnly {
+    pub native: Blob<MAX_NATIVE_TX_BYTES>,
+}
 impl TxOnly {
     pub(crate) fn payload(bytes: &[u8]) -> Result<&[u8]> {
-        decode_with(bytes, Self::MAX, Blob::<MAX_NATIVE_TX_BYTES>::read_bytes)
+        if bytes.len() > Self::MAX {
+            return Err(Error::Invalid("object ceiling"));
+        }
+        Ok(bytes)
     }
 }
-pub const MAX_REWARD_SLOTS: usize = 1024;
+impl Field for TxOnly {
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let native = Self::payload(&r.bytes[r.offset..])?;
+        r.offset = r.bytes.len();
+        Ok(Self {
+            native: Blob(native.to_vec()),
+        })
+    }
+
+    fn write(&self, out: &mut Vec<u8>) -> Result<()> {
+        out.extend_from_slice(Self::payload(&self.native.0)?);
+        Ok(())
+    }
+}
+pub const MAX_REWARD_SLOTS: usize = PUBLIC_UNIT_BUDGET as usize + 1;
 pub const MAX_APPENDED_OUTPUTS: usize =
     (grin_core::consensus::MAX_BLOCK_WEIGHT / grin_core::consensus::OUTPUT_WEIGHT) as usize;
 pub const MAX_APPENDED_KERNELS: usize =
@@ -281,7 +299,7 @@ pub const MAX_NATIVE_KERNEL_BYTES: usize = {
 const MIN_HIDDEN_KERNEL_BYTES: usize = MAX_NATIVE_KERNEL_BYTES - size_of::<u64>();
 pub const MAX_HIDDEN_KERNELS_BYTES: usize =
     size_of::<u16>() + MAX_APPENDED_KERNELS * MAX_NATIVE_KERNEL_BYTES;
-const REWARD_APPEND_FIXED_BYTES: usize = size_of::<Id>() + 3 * size_of::<u16>() + size_of::<u32>();
+const REWARD_APPEND_FIXED_BYTES: usize = size_of::<Id>() + 3 * size_of::<u16>();
 pub(crate) const BINDING_KERNEL_COUNT: u64 = 2;
 // This envelope covers every stock-weight-valid Grin block with at least
 // one ordinary output per ordinary kernel. Matched pairs maximize bytes
@@ -304,7 +322,7 @@ pub struct RewardAppend {
     pub output_slots: List<u16, MAX_REWARD_SLOTS>,
     /// The positional identifier and rangeproof hashes for each hidden output.
     pub hidden_outputs: List<[Id; 2], MAX_APPENDED_OUTPUTS>,
-    /// Count followed by canonical transaction kernels in Grin's kernel order.
+    /// The remaining bytes contain the count and canonical kernels in Grin's kernel order.
     pub hidden_kernels: Blob<MAX_HIDDEN_KERNELS_BYTES>,
 }
 
@@ -383,8 +401,9 @@ impl Field for RewardAppend {
         let bitmap_root = Id::read(r)?;
         let output_slots: List<u16, MAX_REWARD_SLOTS> = List::read(r)?;
         let hidden_outputs: List<[Id; 2], MAX_APPENDED_OUTPUTS> = List::read(r)?;
-        let hidden_kernels = Blob::<MAX_HIDDEN_KERNELS_BYTES>::read_bytes(r)?;
+        let hidden_kernels = &r.bytes[r.offset..];
         Self::check_weight(output_slots.0.len(), hidden_outputs.0.len(), hidden_kernels)?;
+        r.offset = r.bytes.len();
         Ok(Self {
             bitmap_root,
             output_slots,
@@ -402,7 +421,8 @@ impl Field for RewardAppend {
         self.bitmap_root.write(out)?;
         self.output_slots.write(out)?;
         self.hidden_outputs.write(out)?;
-        self.hidden_kernels.write(out)
+        out.extend_from_slice(&self.hidden_kernels.0);
+        Ok(())
     }
 }
 pub(crate) const MAINNET_POOL_EDGE_BITS: u8 = 32;
@@ -423,13 +443,13 @@ const MAX_JOB_BYTES: usize = {
     use std::mem::size_of;
 
     let anchor = size_of::<Id>() + size_of::<u64>();
-    let parent = 1 + anchor;
+    let parent = size_of::<u8>() + size_of::<Id>();
     let uncles = size_of::<u16>() + MAX_JOB_UNCLES * size_of::<Id>();
-    6 * size_of::<Id>() + anchor + parent + 4 * size_of::<u64>() + size_of::<Point>() + uncles
+    5 * size_of::<Id>() + anchor + parent + 3 * size_of::<u64>() + size_of::<Point>() + uncles
 };
 // A u64-indexed MMR has at most 64 peak heights and therefore at most 64 proof hashes.
 pub const MAX_BINDING_PATH: usize = 64;
-const MAX_CORE_BYTES: usize = 2 * std::mem::size_of::<u32>()
+const MAX_CORE_BYTES: usize = size_of::<u32>()
     + MAX_SHARE_HEADER_BYTES
     + MAX_JOB_BYTES
     + size_of::<Sig>()
@@ -437,38 +457,56 @@ const MAX_CORE_BYTES: usize = 2 * std::mem::size_of::<u32>()
     + size_of::<u16>()
     + MAX_BINDING_PATH * size_of::<Id>();
 record!(Job { pool_id:Id, anchor:Anchor, timestamp:i64, parent:Parent, account:Point,
-    inventory:Id, inventory_revision:u64, difficulty:u64, uncles:List<Id,MAX_JOB_UNCLES>, tx_offset:Id, transaction_only:Id,
-    finder_value:u64, finder_reward:Id, reward_append:Id });
+    inventory:Id, inventory_revision:u64, difficulty:u64, uncles:List<Id,MAX_JOB_UNCLES>,
+    transaction_only:Id, finder_reward:Id, reward_append:Id });
 record!(Core {
     header: Blob<MAX_SHARE_HEADER_BYTES>,
-    job: Blob<MAX_JOB_BYTES>,
+    job: Job,
     signature: Sig,
     bind_nonce: u32,
     binding_path: List<Id, MAX_BINDING_PATH>,
 });
 impl Core {
+    pub(crate) fn encoded_work_id(bytes: &[u8]) -> Result<Id> {
+        if bytes.len() > Self::MAX {
+            return Err(Error::Invalid("object ceiling"));
+        }
+        let header = Blob::<MAX_SHARE_HEADER_BYTES>::read_bytes(&mut Reader { bytes, offset: 0 })?;
+        Ok(hash("WORK_ID", header))
+    }
+
     pub(crate) fn work_id(&self) -> Id {
         hash("WORK_ID", &self.header.0)
     }
 }
 
-pub trait Object: Field {
-    const DOMAIN: &'static str;
+pub trait Bounded: Field {
     const MAX: usize;
 }
-macro_rules! object {
-    ($($t:ty => ($d:literal, $m:expr)),* $(,)?) => {$ (impl Object for $t {
-        const DOMAIN: &'static str = $d; const MAX: usize = $m;
-    })*};
+pub trait Object: Bounded {
+    const DOMAIN: &'static str;
 }
-object!(Reward=> ("REWARD",4 + MAX_REWARD_OUTPUT + 4 + MAX_REWARD_KERNEL),Coupon=> ("COUPON",2048),
-    CouponPage=> ("COUPON_PAGE",2 + MAX_COUPON_ROWS * (Reward::MAX + size_of::<Sig>())),
-    Inventory=> ("INVENTORY",73 + COUPON_LEAVES_PER_ROW * std::mem::size_of::<Id>()),
-    WalletCatalogue=> ("WALLET_CATALOGUE",145),CouponAuth=> ("COUPON_AUTH",192),
-    TxOnly=> ("TX_ONLY",std::mem::size_of::<u32>() + MAX_NATIVE_TX_BYTES),
-    RewardAppend=> ("REWARD_APPEND",MAX_REWARD_APPEND_BYTES),
-    Job=> ("INDEPENDENT_JOB",MAX_JOB_BYTES),Core=> ("WORK_CORE",MAX_CORE_BYTES));
-pub fn encode<T: Object>(value: &T) -> Result<Vec<u8>> {
+macro_rules! object {
+    ($($t:ty => ($d:literal, $m:expr)),* $(,)?) => {$ (
+        impl Bounded for $t { const MAX: usize = $m; }
+        impl Object for $t { const DOMAIN: &'static str = $d; }
+    )*};
+}
+object!(
+    Reward => ("REWARD", 2 * size_of::<u32>() + MAX_REWARD_OUTPUT + MAX_REWARD_KERNEL),
+    Coupon => ("COUPON", Reward::MAX + size_of::<Sig>()),
+    CouponPage => ("COUPON_PAGE", size_of::<u16>() + MAX_COUPON_ROWS * Coupon::MAX),
+    Inventory => ("INVENTORY", 73 + COUPON_LEAVES_PER_ROW * size_of::<Id>()),
+    CouponAuth => ("COUPON_AUTH", 3 * size_of::<Id>() + size_of::<Point>() + size_of::<u64>()),
+    TxOnly => ("TX_ONLY", MAX_NATIVE_TX_BYTES),
+    RewardAppend => ("REWARD_APPEND", MAX_REWARD_APPEND_BYTES),
+    Job => ("JOB", MAX_JOB_BYTES),
+    Core => ("CORE", MAX_CORE_BYTES),
+);
+impl Bounded for WalletCatalogue {
+    const MAX: usize = 145;
+}
+pub fn encode<T: Bounded>(value: &T) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     value.write(&mut out)?;
     if out.len() > T::MAX {
@@ -476,7 +514,7 @@ pub fn encode<T: Object>(value: &T) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
-pub fn decode<T: Object>(bytes: &[u8]) -> Result<T> {
+pub fn decode<T: Bounded>(bytes: &[u8]) -> Result<T> {
     decode_with(bytes, T::MAX, T::read)
 }
 fn decode_with<'a, T>(
@@ -495,11 +533,11 @@ fn decode_with<'a, T>(
     Ok(value)
 }
 pub fn hash(domain: &str, bytes: &[u8]) -> Id {
+    debug_assert!(!domain.contains('\0'));
     let mut state = blake2::blake2b::Blake2b::new(32);
     state.update(b"G2POOL_");
     state.update(domain.as_bytes());
     state.update(b"\0");
-    state.update(&(bytes.len() as u32).to_be_bytes());
     state.update(bytes);
     state.finalize().as_bytes().try_into().unwrap()
 }
@@ -508,7 +546,12 @@ pub fn id<T: Object>(value: &T) -> Result<Id> {
 }
 impl Job {
     pub(crate) fn matches_uncle(&self, uncle: &Self, including_height: u64) -> bool {
-        self.parent == uncle.parent && uncle.anchor.height <= including_height
+        let siblings = match (&self.parent, &uncle.parent) {
+            (Parent::Root, Parent::Root) => self.anchor == uncle.anchor,
+            (Parent::Receipt(a), Parent::Receipt(b)) => a == b,
+            _ => false,
+        };
+        siblings && uncle.anchor.height <= including_height
     }
 }
 pub fn scalar(job: Id) -> Result<[u8; 32]> {
@@ -529,12 +572,12 @@ pub fn validate(domain: &str, bytes: &[u8]) -> Result<()> {
         };
     }
     match domain {
-        "COUPON_PAGE" => CouponPage::encoded_coupons(bytes).map(|_| ()),
-        "INVENTORY" => go!(Inventory),
-        "TX_ONLY" => TxOnly::payload(bytes).map(|_| ()),
-        "REWARD" => go!(Reward),
-        "REWARD_APPEND" => go!(RewardAppend),
-        "WORK_CORE" => go!(Core),
+        CouponPage::DOMAIN => CouponPage::encoded_coupons(bytes).map(|_| ()),
+        Inventory::DOMAIN => go!(Inventory),
+        TxOnly::DOMAIN => TxOnly::payload(bytes).map(|_| ()),
+        Reward::DOMAIN => go!(Reward),
+        RewardAppend::DOMAIN => go!(RewardAppend),
+        Core::DOMAIN => go!(Core),
         _ => Err(Error::Invalid("unknown object domain")),
     }
 }

@@ -1178,13 +1178,23 @@ fn cached_candidate_rejection_preserves_the_honest_provider_connection() {
         objects::{Key, Kind, Source},
         storage::Object,
     };
+    use crate::codec::{decode, RewardAppend};
     use grin_core::core::Transaction;
 
     let (mut donor, signer, payments, _donor_dir) = tests::setup();
     let mut rejected =
         tests::prepare_template(&mut donor, &signer, &payments, Transaction::empty()).unwrap();
     tests::rebind_template(&donor, &signer, &mut rejected, |template| {
-        template.job.finder_value += 1;
+        let index = template
+            .material
+            .iter()
+            .position(|object| object.key.kind == Kind::RewardAppend)
+            .unwrap();
+        let mut append: RewardAppend = decode(&template.material[index].bytes).unwrap();
+        append.output_slots.0[0] = 1;
+        let object = Object::content(&append).unwrap();
+        template.job.reward_append = object.key.id;
+        template.material[index] = object;
     });
     let (rejected_tip, mut objects) = tests::mine_template(&mut rejected);
     let supplied = objects.iter().map(|object| object.key).collect();

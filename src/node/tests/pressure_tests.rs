@@ -84,10 +84,8 @@ fn collection_unblocks_root_after_the_last_missing_head_expires() {
         .unwrap();
     assert!(node.recovery.is_empty());
     assert!(!node.published.read().unwrap().recovering);
-    assert_eq!(
-        node.parent().unwrap(),
-        Parent::Root(node.view().unwrap().head)
-    );
+    assert_eq!(node.parent().unwrap(), Parent::Root);
+    assert_eq!(node.revision().unwrap().anchor, node.view().unwrap().head);
 }
 
 #[test]

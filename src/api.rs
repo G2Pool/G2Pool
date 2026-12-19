@@ -52,7 +52,7 @@ impl Json {
         let mut json = Self::new(value)?;
         json.etag = Some(format!(
             "\"{}\"",
-            hex(&hash("G2POOL_API_ETAG", &json.bytes))
+            hex(&hash("API_ETAG", &json.bytes))
         ));
         Ok(Arc::new(json))
     }

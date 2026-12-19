@@ -20,7 +20,7 @@ impl<S: Source> Validator<'_, '_, S> {
         Ok(parent)
     }
 
-    fn check_finder(&mut self, work: &Work, minimum: u64) -> Result<(Output, TxKernel)> {
+    fn load_finder(&mut self, work: &Work) -> Result<(Output, TxKernel)> {
         let reward: Reward = self.object(work.job.finder_reward)?;
         let (finder, kernel) = native::reward_bytes(&reward.output.0, &reward.kernel.0)
             .map_err(native::candidate_data_error)?;
@@ -30,17 +30,23 @@ impl<S: Source> Validator<'_, '_, S> {
         if !native::kernel_passes_floor(&kernel) {
             return Err(Error::CandidateRejected("finder kernel floor"));
         }
-        if work.job.finder_value < minimum {
-            return Err(Error::CandidateRejected("finder allocation"));
-        }
-        let key = (work.job.finder_reward, work.job.finder_value);
+        Ok((finder, kernel))
+    }
+
+    fn verify_finder(
+        &mut self,
+        reward_id: Id,
+        finder_value: u64,
+        (finder, kernel): &(Output, TxKernel),
+    ) -> Result<()> {
+        let key = (reward_id, finder_value);
         if !self.facts.finder_rewards.contains_key(&key) {
             self.budget.check()?;
-            if !native::coupon_amount_valid(&finder, &kernel, work.job.finder_value)
+            if !native::coupon_amount_valid(finder, kernel, finder_value)
                 .map_err(native::candidate_data_error)?
-                || !native::output_proof_valid(&finder)
+                || !native::output_proof_valid(finder)
                 || !native::kernel_signature_valid(
-                    &kernel,
+                    kernel,
                     &native::commitment_key(kernel.excess).map_err(native::candidate_data_error)?,
                 )
             {
@@ -48,15 +54,16 @@ impl<S: Source> Validator<'_, '_, S> {
             }
             self.facts.finder_rewards.insert(key, ());
         }
-        Ok((finder, kernel))
+        Ok(())
     }
+
     pub fn full_check(&mut self, id: Id) -> Result<Option<Block>> {
         let work = self.work(id)?;
         self.parent(&work)?;
         self.uncles(&work)?;
         self.inventory(&work)?;
         let settlement = self.settlement_for(&work)?;
-        let finder = self.check_finder(&work, settlement.finder)?;
+        let finder = self.load_finder(&work)?;
         let parent = self.append_parent(&work.job.anchor)?;
         let counts = native::appended_counts(&work.header, &parent.header)?;
         let binding = native::Binding::from_job(work.binding_job)
@@ -71,6 +78,7 @@ impl<S: Source> Validator<'_, '_, S> {
             .into_iter()
             .chain(expected.iter().map(|(_, kernel)| *kernel))
             .collect();
+        self.budget.check()?;
         let append = proof.verify(
             &parent.header,
             &parent.peaks,
@@ -78,15 +86,12 @@ impl<S: Source> Validator<'_, '_, S> {
             &outputs,
             &kernels,
         )?;
-        if settlement
+        let finder_value = settlement
             .finder_with_fees(append.hidden_fees)
-            .map_err(native::candidate_data_error)?
-            != work.job.finder_value
-        {
-            return Err(Error::CandidateRejected("finder allocation"));
-        }
+            .map_err(native::candidate_data_error)?;
+        self.verify_finder(work.job.finder_reward, finder_value, &finder)?;
+        self.budget.check()?;
         if !work.meets_native_target() {
-            self.budget.check()?;
             if !append.nrd_lookbacks.is_empty()
                 && self.view.has_nrd_conflict(
                     Some(&parent.header),
@@ -115,15 +120,13 @@ impl<S: Source> Validator<'_, '_, S> {
         let tx: Transaction = TxOnly::payload(&tx_bytes)
             .and_then(native::parse)
             .map_err(native::candidate_data_error)?;
-        if tx.offset.as_ref() != work.job.tx_offset {
+        let offset = native::cumulative_offset(
+            &parent.header.total_kernel_offset,
+            tx.offset.as_ref().try_into().unwrap(),
+        )
+        .map_err(native::candidate_data_error)?;
+        if offset.as_ref() != Some(&work.header.total_kernel_offset) {
             return Err(Error::CandidateRejected("transaction offset"));
-        }
-        if settlement
-            .finder_with_fees(tx.fee())
-            .map_err(native::candidate_data_error)?
-            != work.job.finder_value
-        {
-            return Err(Error::CandidateRejected("finder allocation"));
         }
         let reward_pairs = expected.len() as u64;
         if counts

@@ -32,8 +32,10 @@ fn first_share_credits_the_newcomer_and_can_be_verified_by_the_prior_owner() {
     let (tip, template) = share(&mut newcomer, &signer, &wallet);
     let unit = newcomer.profile.payout_unit();
     let subsidy = newcomer.profile.subsidy;
-    let paid = subsidy - template.job.finder_value;
-    assert!(paid == 4 * unit || paid == 5 * unit);
+    let (finder, kernel) = crate::node::tests::finder_reward(&template);
+    assert!([4, 5].into_iter().any(|units| {
+        native::coupon_amount_valid(&finder, &kernel, subsidy - units * unit).unwrap()
+    }));
     assert_eq!(template.job.parent, Parent::Receipt(parent));
     assert_eq!(template.job.account, signer.account());
     assert!(template.block.outputs().len() > 1);
@@ -198,9 +200,9 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
     let template =
         crate::node::tests::prepare_template(&mut target, &signer, &payments, Transaction::empty())
             .unwrap();
-    assert_eq!(
-        template.job.finder_value,
-        target.profile.subsidy - u64::from(other_units) * unit
+    crate::node::tests::assert_finder_amount(
+        &template,
+        target.profile.subsidy - u64::from(other_units) * unit,
     );
     for (owner, output, kernel) in &financial.coupons {
         let included = *owner != signer.account();

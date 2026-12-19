@@ -98,7 +98,7 @@ fn join_with_wallet(source: &Node, data: &std::path::Path, tip: Id) -> (Node, Si
 fn confirm_payout(node: &mut Node, signer: &Signer, wallet: &Wallet, financial: &Financial) {
     let settlement = financial.settle(signer.account());
     let template = crate::mining::submission::tests::winning_template(node, signer, wallet);
-    assert_eq!(template.job.finder_value, settlement.finder);
+    crate::node::tests::assert_finder_amount(&template, settlement.finder);
     assert_eq!(template.block.outputs().len(), 1 + settlement.coupons.len());
     assert_eq!(
         template.block.kernels().len(),
