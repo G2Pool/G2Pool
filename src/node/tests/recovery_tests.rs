@@ -82,9 +82,7 @@ fn pruned_branch_bootstraps_across_native_extension_and_restart() {
     }
     // This fixture examines share pruning with a fixed native anchor. Native
     // winner durability has separate submission/journal tests.
-    crate::mining::submission::Solutions::new(&source.store)
-        .discard_test_intents()
-        .unwrap();
+    source.store.discard_test_intents().unwrap();
     let keep = source.collection_keep().unwrap();
     let now = crate::unix_now();
     for now in [now, now + crate::storage::ACQUISITION_LIFETIME] {
@@ -212,9 +210,7 @@ fn pruned_branch_bootstraps_across_native_extension_and_restart() {
                 .run();
         }
     };
-    crate::mining::submission::Solutions::new(&source.store)
-        .discard_test_intents()
-        .unwrap();
+    source.store.discard_test_intents().unwrap();
     let keep = source.collection_keep().unwrap();
     let now = crate::unix_now();
     for now in [now, now + crate::storage::ACQUISITION_LIFETIME] {

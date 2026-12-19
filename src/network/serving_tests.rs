@@ -1,60 +1,5 @@
 use super::*;
 
-struct LocalFailure {
-    transient: bool,
-}
-fn healthy_core() -> Object {
-    let Message::SharePush { core, .. } = wire::tests::share_push_fixture(0, 1) else {
-        unreachable!("share push fixture");
-    };
-    core
-}
-impl Source for LocalFailure {
-    fn read(&self, key: Key) -> Result<Arc<[u8]>> {
-        let healthy = healthy_core();
-        if key == healthy.key {
-            return Ok(healthy.bytes);
-        }
-        match key.id[0] {
-            2 if self.transient => Err(Error::NativeUnavailable("native history pruned".into())),
-            2 => Err(Error::Invalid("stored body corrupted")),
-            3 => Err(Error::View),
-            _ => Err(Error::Unavailable(key)),
-        }
-    }
-}
-#[test]
-fn transient_native_serving_defers_only_affected_keys() {
-    let keys = [healthy_core().key]
-        .into_iter()
-        .chain((2..=4).map(|n| Key::new(Kind::Core, [n; 32])))
-        .collect::<Vec<_>>();
-    let source = LocalFailure { transient: true };
-    let reply = serve_objects_from(keys.clone(), |key| source.read(key)).unwrap();
-    let Message::Reply {
-        objects,
-        missing,
-        deferred,
-    } = reply
-    else {
-        panic!("expected partial reply")
-    };
-    assert_eq!(
-        objects.iter().map(|o| o.key).collect::<Vec<_>>(),
-        vec![keys[0]]
-    );
-    assert_eq!(deferred, vec![keys[1], keys[2]]);
-    assert_eq!(missing, vec![keys[3]]);
-}
-#[test]
-fn corrupt_serving_material_is_not_disguised_as_missing() {
-    let source = LocalFailure { transient: false };
-    assert!(matches!(
-        serve_objects_from(vec![Key::new(Kind::Core, [2; 32])], |key| source.read(key)),
-        Err(Error::Invalid("stored body corrupted"))
-    ));
-}
-
 #[test]
 fn keyed_reply_reserves_only_the_payloads_it_can_serve() {
     use crate::{
@@ -71,8 +16,8 @@ fn keyed_reply_reserves_only_the_payloads_it_can_serve() {
         .unwrap()
     };
     let [first, deferred, small] = [
-        transaction(1, 4096),
-        transaction(2, 4096),
+        transaction(1, 240 * 1024),
+        transaction(2, 300 * 1024),
         transaction(3, 64),
     ];
     let missing = Key::new(Kind::Transaction, [4; 32]);
@@ -81,9 +26,11 @@ fn keyed_reply_reserves_only_the_payloads_it_can_serve() {
     let size = base + 2 * wire::OBJECT_LENGTH_BYTES + first.bytes.len() + small.bytes.len();
     let expected = [first.key, small.key];
     let skipped = deferred.key;
+    let large_first_size =
+        wire::keyed_reply_base(3) + wire::OBJECT_LENGTH_BYTES + deferred.bytes.len();
     store.stage_checked(&[first, deferred, small]).unwrap();
     let snapshot = store.snapshot().unwrap();
-    let reply = serve_keyed(&snapshot, keys.clone(), size).unwrap();
+    let reply = serve_keyed(&snapshot, keys.clone()).unwrap();
     reply.validate_reply(&Message::Get(keys)).unwrap();
     assert_eq!(reply.encode().unwrap().len(), size);
     assert!(matches!(
@@ -91,5 +38,17 @@ fn keyed_reply_reserves_only_the_payloads_it_can_serve() {
         Message::Reply { objects, deferred, missing: absent }
             if objects.iter().map(|object| object.key).eq(expected)
                 && deferred == [skipped] && absent == [missing]
+    ));
+
+    let keys = vec![skipped, expected[1], missing];
+    let reply = serve_keyed(&snapshot, keys.clone()).unwrap();
+    reply.validate_reply(&Message::Get(keys)).unwrap();
+    assert_eq!(reply.encode().unwrap().len(), large_first_size);
+    assert!(large_first_size > download::BULK_BATCH_BYTES);
+    assert!(matches!(
+        reply,
+        Message::Reply { objects, deferred, missing: absent }
+            if objects.iter().map(|object| object.key).eq([skipped])
+                && deferred == [expected[1]] && absent == [missing]
     ));
 }

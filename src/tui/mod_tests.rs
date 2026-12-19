@@ -81,8 +81,7 @@ fn render(screen: &mut Screen, reporting: &Reporting, width: u16, height: u16) -
         None,
         Vec::new(),
         None,
-    )
-    .unwrap();
+    );
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
         .draw(|frame| screen.draw(frame, &config, reporting, false))
@@ -212,10 +211,7 @@ fn warnings_box_measures_word_wrapping_and_scrolls_when_overflowing() {
     let reporting = reporting();
     // At width 24 (inner width 22), naive character div_ceil(22) yields 2 lines,
     // while word wrapping requires 3 lines so "tailtoken" must not be clipped.
-    reporting.condition(
-        "Disk",
-        Some("alpha longword1234567890 tailtoken".into()),
-    );
+    reporting.condition("Disk", Some("alpha longword1234567890 tailtoken".into()));
     let mut screen = screen();
     let wrapped = compact(&render(&mut screen, &reporting, 24, 24));
     assert!(wrapped.contains("Disk: alpha"), "{wrapped}");

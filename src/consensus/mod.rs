@@ -201,9 +201,6 @@ impl Facts {
     pub(crate) fn branch(&self) -> Option<&Ledger> {
         self.topology.as_deref()
     }
-    pub(crate) fn shared_branch(&self) -> Option<Arc<Ledger>> {
-        self.topology.clone()
-    }
 
     pub(crate) fn has_active_tip(&self, low: u64) -> bool {
         self.topology.as_ref().is_some_and(|ledger| {

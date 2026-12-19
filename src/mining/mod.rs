@@ -2,20 +2,31 @@ pub mod stratum;
 pub mod submission;
 use crate::{
     codec::*,
-    consensus::Validator,
+    consensus::{Facts, Validator},
+    limits::Limits,
     native,
     node::Node,
     objects::{Key, Kind, Source},
     storage::{Object, Revision, Snapshot},
-    wallet::Signer,
+    wallet::{CatalogueFreshness, CataloguePlan, Signer},
     Error, Result,
 };
 use grin_core::{
     consensus,
-    core::{hash::Hashed, Block, BlockHeader, Transaction, TxKernel, Weighting},
+    core::{
+        hash::Hashed, transaction::aggregate, Block, BlockHeader, Transaction, TxKernel, Weighting,
+    },
     pow::{Proof, ProofOfWork},
 };
-use std::collections::BTreeSet;
+use grin_util::secp::pedersen::Commitment;
+use std::{
+    collections::BTreeSet,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Instant,
+};
 
 pub struct Template {
     pub revision: Revision,
@@ -23,137 +34,11 @@ pub struct Template {
     pub(crate) job_signature: Sig,
     pub(crate) bind_nonce: u32,
     pub(crate) binding_path: Vec<Id>,
-    pub(crate) native_parent: BlockHeader,
     // This target belongs to the template's fixed native parent.
     native_target: u64,
     pub block: Block,
     pub material: Vec<Object>,
     dependencies: BTreeSet<Key>,
-}
-/// The only phase that owns the initial wallet-read snapshot.
-pub(crate) struct WalletPreparation {
-    source: Snapshot,
-    chain: std::sync::Arc<grin_chain::Chain>,
-    profile: native::Profile,
-    anchor: Anchor,
-    history: crate::wallet::CatalogueHistory,
-    published: std::sync::Arc<std::sync::RwLock<crate::node::Published>>,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-/// Proofs and signed objects, with no database snapshot retained.
-pub(crate) struct WalletReady {
-    registration: crate::wallet::CataloguePlan,
-    freshness: crate::wallet::CatalogueFreshness,
-}
-impl WalletPreparation {
-    pub(crate) fn new(node: &mut Node, account: Point) -> Result<Self> {
-        node.ensure_view()?;
-        let anchor = node.view()?.head;
-        let history = node.wallet_catalogue_history(account, &anchor);
-        Ok(Self {
-            source: node.store.snapshot()?,
-            chain: node.chain.clone(),
-            profile: node.profile.clone(),
-            anchor,
-            published: node.published.clone(),
-            history,
-            cancel: node.cancel.clone(),
-        })
-    }
-    pub(crate) fn run<C: grin_wallet_libwallet::NodeClient + 'static>(
-        self,
-        wallet: &Signer,
-        payments: &crate::wallet::payments::Payments<C>,
-    ) -> Result<WalletReady> {
-        let store = self.source;
-        store.check_deadline()?;
-        let view = native::View::pin(&self.chain, self.profile, crate::unix_now_i64())?;
-        if view.head != self.anchor {
-            return Err(Error::View);
-        }
-        let draft = wallet.plan_catalogue(&store, &view, &self.history)?;
-        let freshness = draft.freshness();
-        view.check()?;
-        drop(store);
-        // No reader clone survives into local proof generation.
-        let registration = draft.materialize(wallet, payments, || {
-            if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(Error::Cancelled);
-            }
-            {
-                let snapshot = self
-                    .published
-                    .read()
-                    .map_err(|_| Error::Invalid("publication snapshot poisoned"))?;
-                if snapshot.validation_anchor.as_ref() == Some(&self.anchor)
-                    && snapshot.wallet_catalogue_history.as_ref().is_some_and(
-                        |(account, history)| {
-                            *account == wallet.account() && freshness.invalidated_by(history)
-                        },
-                    )
-                {
-                    return Err(Error::View);
-                }
-            }
-            view.check()
-        })?;
-        Ok(WalletReady {
-            registration,
-            freshness,
-        })
-    }
-}
-impl WalletReady {
-    pub(crate) fn resume(mut self, node: &mut Node) -> Result<Preparation> {
-        node.ensure_view()?;
-        let view = node.view()?;
-        let registration: WalletCatalogue = decode(&self.registration.bytes)?;
-        let revision = node.revision()?;
-        // Wallet proofs only need the native state and previous registration.
-        // Commit them before choosing a sharechain parent.
-        if registration.birth != view.head
-            || registration.pool_id != view.profile.pool_id
-            || node.store.wallet_catalogue()? != self.registration.previous
-            || self
-                .freshness
-                .invalidated_by(&node.wallet_catalogue_history(registration.owner, &view.head))
-        {
-            return Err(Error::View);
-        }
-        let revision_is_current = view.head == revision.anchor;
-        view.anchor(&registration.birth)?;
-        view.check()?;
-        if node.cancel.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(Error::Cancelled);
-        }
-        if self.registration.previous.as_deref() != Some(self.registration.bytes.as_slice())
-            || self.registration.reserved_rewards.is_some()
-            || self.registration.derivation_floor.is_some()
-        {
-            node.store
-                .publish_wallet_catalogue(&mut self.registration)?;
-            node.wake_waiting_keys(self.registration.objects.iter().map(|object| object.key));
-        }
-        if !revision_is_current {
-            return Err(Error::View);
-        }
-        Preparation::new(node, revision, self.registration)
-    }
-}
-pub(crate) struct Preparation {
-    source: Snapshot,
-    chain: std::sync::Arc<grin_chain::Chain>,
-    profile: native::Profile,
-    revision: Revision,
-    registration: crate::wallet::CataloguePlan,
-    parent: Parent,
-    parent_dependencies: BTreeSet<Key>,
-    facts: Option<crate::consensus::Facts>,
-    limits: crate::limits::Limits,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    candidate_checks: std::sync::Arc<native::CandidateChecks>,
-    published: std::sync::Arc<std::sync::RwLock<crate::node::Published>>,
-    native_sync: std::sync::Arc<grin_chain::SyncState>,
 }
 pub(crate) struct Prepared {
     template: Template,
@@ -172,7 +57,7 @@ impl Prepared {
         {
             return Err(Error::View);
         }
-        if node.cancel.load(std::sync::atomic::Ordering::Acquire) {
+        if node.cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
         for (key, binding) in self.bindings {
@@ -183,340 +68,595 @@ impl Prepared {
         Ok(self.template)
     }
 }
-impl Preparation {
-    fn new(
-        node: &Node,
-        revision: Revision,
-        registration: crate::wallet::CataloguePlan,
-    ) -> Result<Self> {
-        Ok(Self {
-            source: node.store.snapshot()?,
-            chain: node.chain.clone(),
-            profile: node.profile.clone(),
-            parent: node.parent()?,
-            parent_dependencies: node.store.head_keys(&revision)?,
-            registration,
-            facts: node.verified_facts(&revision.anchor).cloned(),
-            revision,
-            limits: node.limits.clone(),
-            cancel: node.cancel.clone(),
-            candidate_checks: node.candidate_checks.clone(),
-            published: node.published.clone(),
-            native_sync: node.native_sync.clone(),
-        })
-    }
-    fn prepare<C: grin_wallet_libwallet::NodeClient + 'static>(
-        self,
-        wallet: &Signer,
-        payments: &crate::wallet::payments::Payments<C>,
-        current: Option<(&Template, std::time::Instant)>,
-        mut select_transactions: impl FnMut(&native::View<'_>, u64, usize, bool) -> Result<Transaction>,
-    ) -> Result<Option<Prepared>> {
-        let chain = self.chain;
-        let profile = self.profile;
-        let revision = self.revision;
-        let parent = self.parent;
-        let check_selection = || {
-            if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(Error::Cancelled);
+#[derive(Default)]
+pub(crate) struct TransactionSelection {
+    binding_fallback: Option<Id>,
+}
+
+impl TransactionSelection {
+    pub(crate) fn select<B: grin_pool::BlockChain>(
+        &mut self,
+        pool: impl std::ops::Deref<Target = grin_pool::Pool<B>>,
+        view: &native::View<'_>,
+        limit: u64,
+        reward_count: usize,
+        exclude_low_kernels: bool,
+        reserved_commitments: &BTreeSet<Commitment>,
+    ) -> Result<Transaction> {
+        if exclude_low_kernels {
+            self.binding_fallback = Some(view.head.hash);
+        }
+        let exclude = self.binding_fallback == Some(view.head.hash);
+        let blockchain = pool.blockchain.clone();
+        let transactions = pool.prepare_mineable_transactions(limit);
+        drop(pool);
+        let transactions = match transactions {
+            Ok(transactions) => transactions,
+            Err(error) => return Self::empty_fallback(view, error),
+        };
+        let selected = match aggregate(&transactions) {
+            Ok(selected) => selected,
+            Err(error) => return Self::empty_fallback(view, error),
+        };
+        let collides = |tx: &Transaction| {
+            tx.outputs()
+                .iter()
+                .any(|output| reserved_commitments.contains(&output.commitment()))
+        };
+        if (!exclude || selected.kernels().iter().all(native::kernel_passes_floor))
+            && !collides(&selected)
+            && RewardAppend::fits_transaction(reward_count, &selected)
+            && view.transaction_eligible(&selected)?
+        {
+            return Ok(selected);
+        }
+
+        // Grin's mempool can retain next-block constraints from a taller
+        // branch. Filter in dependency order for kernel floor, reserved
+        // commitments, eligibility, and append size. Check the cut-through
+        // inputs so children can spend a retained parent's output without
+        // requiring that output in the UTXO set.
+        let weighting = Weighting::AsLimitedTransaction(limit);
+        let mut retained = Vec::new();
+        let mut selected = Transaction::empty();
+        for tx in transactions {
+            if collides(&tx) || (exclude && !tx.kernels().iter().all(native::kernel_passes_floor)) {
+                continue;
             }
-            if self.native_sync.is_syncing()
-                || !self
-                    .published
-                    .read()
-                    .map_err(|_| Error::Invalid("publication snapshot poisoned"))?
-                    .selects(&revision)
+            retained.push(tx);
+            let candidate = match aggregate(&retained) {
+                Ok(candidate) => candidate,
+                Err(error) => return Self::empty_fallback(view, error),
+            };
+            if RewardAppend::fits_transaction(reward_count, &candidate)
+                && candidate.body.verify_features().is_ok()
+                && candidate.body.validate_read(weighting).is_ok()
+                && view.transaction_eligible(&candidate)?
+                && blockchain.validate_tx(&candidate).is_ok()
+            {
+                selected = candidate;
+                continue;
+            }
+            retained.pop();
+        }
+        Ok(selected)
+    }
+
+    fn empty_fallback(
+        view: &native::View<'_>,
+        error: impl std::fmt::Display,
+    ) -> Result<Transaction> {
+        view.check()?;
+        log::warn!("Grin mempool selection failed ({error}), mining without transactions");
+        Ok(Transaction::empty())
+    }
+}
+
+enum NodeAccess<'a> {
+    Mutex(&'a Mutex<Node>),
+    #[cfg(test)]
+    Mut(&'a mut Node),
+}
+
+impl NodeAccess<'_> {
+    fn with<T>(&mut self, f: impl FnOnce(&mut Node) -> Result<T>) -> Result<T> {
+        match self {
+            Self::Mutex(node) => {
+                let mut node = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+                f(&mut node)
+            }
+            #[cfg(test)]
+            Self::Mut(node) => f(node),
+        }
+    }
+}
+
+fn prepare_catalogue<C: grin_wallet_libwallet::NodeClient + 'static>(
+    node: &mut NodeAccess<'_>,
+    wallet: &Signer,
+    payments: &crate::wallet::payments::Payments<C>,
+) -> Result<(CataloguePlan, CatalogueFreshness)> {
+    let (store, chain, profile, anchor, history, published, cancel) = node.with(|node| {
+        node.ensure_view()?;
+        let anchor = node.view()?.head;
+        let history = node.wallet_catalogue_history(wallet.account(), &anchor);
+        Ok((
+            node.store.snapshot()?,
+            node.chain.clone(),
+            node.profile.clone(),
+            anchor,
+            history,
+            node.published.clone(),
+            node.cancel.clone(),
+        ))
+    })?;
+    store.check_deadline()?;
+    let view = native::View::pin(&chain, profile.clone(), crate::unix_now_i64())?;
+    if view.head != anchor {
+        return Err(Error::View);
+    }
+    let draft = wallet.plan_catalogue(&store, &view, &history)?;
+    let freshness = draft.freshness();
+    view.check()?;
+    drop(store);
+    // Generate wallet proofs after releasing the LMDB reader and Node guard.
+    let registration = draft.materialize(wallet, payments, || {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        {
+            let snapshot = published
+                .read()
+                .map_err(|_| Error::Invalid("publication snapshot poisoned"))?;
+            if snapshot.validation_anchor.as_ref() == Some(&anchor)
+                && snapshot
+                    .wallet_catalogue_history
+                    .as_ref()
+                    .is_some_and(|(account, history)| {
+                        *account == wallet.account() && freshness.invalidated_by(history)
+                    })
             {
                 return Err(Error::View);
             }
-            Ok(())
-        };
-        check_selection()?;
-        let store = self.source;
-        store.check_deadline()?;
-        let view = native::View::pin(&chain, profile.clone(), crate::unix_now_i64())?
-            .with_candidate_checks(self.candidate_checks);
-        if view.head != revision.anchor {
+        }
+        view.check()
+    })?;
+
+    Ok((registration, freshness))
+}
+
+fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
+    mut node: NodeAccess<'_>,
+    wallet: &Signer,
+    payments: &crate::wallet::payments::Payments<C>,
+    current: Option<(&Template, Instant)>,
+    mut select_transactions: impl FnMut(
+        &native::View<'_>,
+        u64,
+        usize,
+        bool,
+        &BTreeSet<Commitment>,
+    ) -> Result<Transaction>,
+) -> Result<Option<Prepared>> {
+    let (mut registration, freshness) = prepare_catalogue(&mut node, wallet, payments)?;
+    let (
+        chain,
+        profile,
+        revision,
+        published,
+        cancel,
+        native_sync,
+        candidate_checks,
+        inventory_revision,
+        store,
+        parent,
+        parent_dependencies,
+        facts,
+        limits,
+    ) = node.with(|node| {
+        let catalogue: WalletCatalogue = decode(&registration.bytes)?;
+        node.ensure_view()?;
+        let view = node.view()?;
+        let revision = node.revision()?;
+        // Wallet proofs only need the native state and previous registration.
+        // Commit them before choosing a sharechain parent.
+        if catalogue.birth != view.head
+            || catalogue.pool_id != view.profile.pool_id
+            || node.store.wallet_catalogue()? != registration.previous
+            || freshness.invalidated_by(&node.wallet_catalogue_history(catalogue.owner, &view.head))
+        {
             return Err(Error::View);
         }
-        let registration = self.registration;
-        let own_registration: WalletCatalogue = decode(&registration.bytes)?;
-        let inventory_id = registration.inventory;
-        let inventory = Key::new(Kind::Inventory, inventory_id);
-        let own_inventory: Inventory = decode(&store.read(inventory)?)?;
-        for page in own_inventory.page_keys() {
-            store.byte_length(page)?;
+        let revision_is_current = view.head == revision.anchor;
+        view.anchor(&catalogue.birth)?;
+        view.check()?;
+        if node.cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
         }
-        // The selected revision already owns the payout's replay closure.
-        // Only a plan computed here needs to supply its own dependencies.
-        let published_payout = revision
-            .tip
-            .and(self.facts.as_ref())
-            .and_then(|facts| facts.published_payout(&parent, &view));
-        let (difficulty, settlement, mut dependencies) = if let Some(financial) = published_payout {
-            (
-                financial.record.difficulty,
-                financial.settle(wallet.account()),
-                BTreeSet::new(),
-            )
-        } else {
-            let mut validator =
-                Validator::bounded(&store, &view, self.limits.clone(), self.cancel.clone());
-            if let Some(facts) = &self.facts {
-                validator.seed(facts);
-            }
-            let financial = validator.plan(&parent, &view.head, 0)?;
-            (
-                financial.record.difficulty,
-                financial.settle(wallet.account()),
-                validator.dependencies()?,
-            )
+        if registration.previous.as_deref() != Some(registration.bytes.as_slice())
+            || registration.reserved_rewards.is_some()
+            || registration.derivation_floor.is_some()
+        {
+            node.store.publish_wallet_catalogue(&mut registration)?;
+            node.wake_waiting_keys(registration.objects.iter().map(|object| object.key));
+        }
+        if !revision_is_current {
+            return Err(Error::View);
+        }
+        let parent = node.parent()?;
+        let parent_dependencies = node.store.head_keys(&revision)?;
+        let facts = node.verified_facts(&revision.anchor).cloned();
+        Ok((
+            node.chain.clone(),
+            node.profile.clone(),
+            revision,
+            node.published.clone(),
+            node.cancel.clone(),
+            node.native_sync.clone(),
+            node.candidate_checks.clone(),
+            catalogue.revision,
+            node.store.snapshot()?,
+            parent,
+            parent_dependencies,
+            facts,
+            node.limits.clone(),
+        ))
+    })?;
+    let check_selection = || {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        if native_sync.is_syncing()
+            || !published
+                .read()
+                .map_err(|_| Error::Invalid("publication snapshot poisoned"))?
+                .selects(&revision)
+        {
+            return Err(Error::View);
+        }
+        Ok(())
+    };
+    check_selection()?;
+    store.check_deadline()?;
+    let view = native::View::pin(&chain, profile.clone(), crate::unix_now_i64())?
+        .with_candidate_checks(candidate_checks.clone());
+    if view.head != revision.anchor {
+        return Err(Error::View);
+    }
+    let inventory_id = registration.inventory;
+    let inventory = Key::new(Kind::Inventory, inventory_id);
+    let own_inventory: Inventory = decode(&store.read(inventory)?)?;
+    for page in own_inventory.page_keys() {
+        store.byte_length(page)?;
+    }
+    // The selected revision already owns the payout's replay closure.
+    // Only a plan computed here needs to supply its own dependencies.
+    let published_payout = revision
+        .tip
+        .and(facts.as_ref())
+        .and_then(|facts| facts.published_payout(&parent, &view));
+    let (difficulty, settlement, mut dependencies) = if let Some(financial) = published_payout {
+        (
+            financial.record.difficulty,
+            financial.settle(wallet.account()),
+            BTreeSet::new(),
+        )
+    } else {
+        let mut validator = Validator::bounded(&store, &view, limits.clone(), cancel.clone());
+        if let Some(facts) = &facts {
+            validator.seed(facts);
+        }
+        let financial = validator.plan(&parent, &view.head, 0)?;
+        (
+            financial.record.difficulty,
+            financial.settle(wallet.account()),
+            validator.dependencies()?,
+        )
+    };
+    dependencies.insert(inventory);
+    // Mandatory planning finishes before optional selection.
+    check_selection()?;
+    let evaluated_uncles = uncles(
+        &store,
+        &view,
+        &parent,
+        &limits,
+        &cancel,
+        facts.as_ref(),
+        &check_selection,
+    )?;
+    let mut uncles = Vec::with_capacity(evaluated_uncles.len());
+    for evaluation in evaluated_uncles {
+        uncles.push(evaluation.tip);
+        dependencies.extend(evaluation.required);
+    }
+    // Keep the verified parent's full replay closure with this job.
+    // The parent can lose its head owner before the job or its solution
+    // lease ends. Its material already belongs to this revision.
+    dependencies.retain(|key| !parent_dependencies.contains(key));
+    let mut bindings = store.bindings(&dependencies)?;
+    check_selection()?;
+    view.check()?;
+    drop(store);
+    check_selection()?;
+    // Grin reserves the ordinary finder output/kernel in its transaction selector.
+    // Only foreign coupon pairs and the binding kernels need extra space.
+    let reward_count = 1 + settlement.coupons.len();
+    let pairs = settlement.coupons.len() as u64;
+    let native_limit = grin_core::global::max_block_weight();
+    let selector_limit = native_limit
+        .checked_sub(Transaction::weight_by_iok(
+            0,
+            pairs,
+            pairs + BINDING_KERNEL_COUNT,
+        ))
+        .ok_or(Error::Invalid("payout exceeds native block weight"))?;
+    let native_parent = view.anchor(&view.head)?;
+    let target = view.target(&view.head)?;
+    let timestamp = view.now.max(
+        native_parent
+            .timestamp
+            .timestamp()
+            .checked_add(1)
+            .ok_or(Error::Invalid("timestamp overflow"))?,
+    );
+    let height = native_parent.height + 1;
+    let reserved_commitments = settlement
+        .coupons
+        .iter()
+        .map(|(output, _)| output.commitment())
+        .collect();
+    let mut selection = Some(false);
+    loop {
+        // Selection validates the aggregate body, native eligibility and append size.
+        let transaction = match selection {
+            Some(exclude_low_kernels) => select_transactions(
+                &view,
+                selector_limit,
+                reward_count,
+                exclude_low_kernels,
+                &reserved_commitments,
+            )?,
+            None => Transaction::empty(),
         };
-        dependencies.insert(inventory);
-        // Mandatory planning finishes before optional selection.
-        check_selection()?;
-        let evaluated_uncles = uncles(
-            &store,
-            &view,
-            &parent,
-            UncleBudget {
-                limits: &self.limits,
-                cancel: &self.cancel,
-                facts: self.facts.as_ref(),
-            },
-            &check_selection,
-        )?;
-        let mut uncles = Vec::with_capacity(evaluated_uncles.len());
-        for evaluation in evaluated_uncles {
-            uncles.push(evaluation.tip);
-            dependencies.extend(evaluation.required);
-        }
-        // Keep the verified parent's full replay closure with this job.
-        // The parent can lose its head owner before the job or its solution
-        // lease ends. Its material already belongs to this revision.
-        let parent_dependencies = self.parent_dependencies;
-        dependencies.retain(|key| !parent_dependencies.contains(key));
-        let mut bindings = store.bindings(&dependencies)?;
+        let empty = transaction == Transaction::empty();
+        let tx_offset = transaction.offset.as_ref().try_into().unwrap();
+        let Some(offset) =
+            native::cumulative_offset(&native_parent.total_kernel_offset, &tx_offset)?
+        else {
+            if !empty {
+                selection = None;
+                continue;
+            }
+            return Err(Error::NativeUnavailable(
+                "cumulative offset cancellation".into(),
+            ));
+        };
         check_selection()?;
         view.check()?;
-        drop(store);
-        // Grin reserves the ordinary finder output/kernel in its transaction selector.
-        // Only foreign coupon pairs and the binding kernels need extra space.
-        let reward_count = 1 + settlement.coupons.len();
-        let pairs = settlement.coupons.len() as u64;
-        let native_limit = grin_core::global::max_block_weight();
-        let selector_limit = native_limit
-            .checked_sub(Transaction::weight_by_iok(
-                0,
-                pairs,
-                pairs + BINDING_KERNEL_COUNT,
-            ))
-            .ok_or(Error::Invalid("payout exceeds native block weight"))?;
-        let native_parent = view.anchor(&view.head)?;
-        let target = view.target(&view.head)?;
-        let timestamp = view.now.max(
-            native_parent
-                .timestamp
-                .timestamp()
-                .checked_add(1)
-                .ok_or(Error::Invalid("timestamp overflow"))?,
-        );
-        let height = native_parent.height + 1;
-        let mut selection = Some(false);
-        loop {
-            let transaction = match selection {
-                Some(exclude_low_kernels) => {
-                    select_transactions(&view, selector_limit, reward_count, exclude_low_kernels)?
-                }
-                None => Transaction::empty(),
-            };
-            let empty = transaction == Transaction::empty();
-            let tx_offset = transaction.offset.as_ref().try_into().unwrap();
-            let Some(offset) =
-                native::cumulative_offset(&native_parent.total_kernel_offset, &tx_offset)?
-            else {
-                if !empty {
-                    selection = None;
-                    continue;
-                }
-                return Err(Error::NativeUnavailable(
-                    "cumulative offset cancellation".into(),
-                ));
-            };
-            check_selection()?;
-            view.check()?;
-            if !RewardAppend::fits_transaction(reward_count, &transaction) {
-                return Err(Error::Invalid("reward append size"));
-            }
-            if transaction != Transaction::empty() {
-                // Grin checks signatures and proofs in the completed block.
-                transaction
-                    .body
-                    .verify_features()
-                    .and_then(|_| {
-                        transaction
-                            .body
-                            .validate_read(Weighting::AsLimitedTransaction(selector_limit))
-                    })
-                    .map_err(|_| Error::Invalid("template transaction body"))?;
-            }
-            let finder_value = settlement.finder_with_fees(transaction.fee())?;
-            let tx = Object::content(&TxOnly {
-                native: Blob(native::native_bytes(&transaction)?),
-            })?;
-            // The revision fixes the native anchor and pool parent. Keep their
-            // existing signed work if the optional inputs did not change it.
-            if current.is_some_and(|(template, refresh)| {
-                std::time::Instant::now() < refresh
-                    && template.revision == revision
-                    && template.job.inventory == inventory_id
-                    && template.job.inventory_revision == own_registration.revision
-                    && template.job.difficulty == difficulty
-                    && template.job.uncles.0 == uncles
-                    && template.job.transaction_only == tx.key.id
-            }) {
-                return Ok(None);
-            }
-            // The selector and finder proof generation hold no pool database snapshot.
-            let reward = payments.finder_reward(wallet, &view.head, finder_value)?;
-            let finder = Object::content(&Reward {
-                output: Blob(native::native_bytes(&reward.output)?),
-                kernel: Blob(native::native_bytes(&reward.kernel)?),
-            })?;
-            let expected_outputs: Vec<_> = std::iter::once(reward.output)
-                .chain(settlement.coupons.iter().map(|(output, _)| *output))
-                .collect();
-            let mut block_outputs = transaction.outputs().to_vec();
-            block_outputs.extend_from_slice(&expected_outputs);
-            block_outputs.sort_unstable();
-            let bitmap_root = view.preview_bitmap_root(
-                &native_parent,
-                &transaction.body.inputs,
-                &block_outputs,
-                height,
-            )?;
-            let reward_append = RewardAppend::from_parts(
-                &native_parent,
-                &block_outputs,
-                &expected_outputs,
-                transaction.kernels(),
-                bitmap_root,
-            )?;
-            let append = Object::content(&reward_append)?;
-            let job = Job {
-                pool_id: profile.pool_id,
-                anchor: view.head.clone(),
-                timestamp,
-                parent: parent.clone(),
-                account: wallet.account(),
-                inventory: inventory_id,
-                inventory_revision: own_registration.revision,
-                difficulty,
-                uncles: List(uncles.clone()),
-                transaction_only: tx.key.id,
-                finder_reward: finder.key.id,
-                reward_append: append.key.id,
-            };
-            check_selection()?;
-            let (job_id, job_signature) = wallet.sign_job(&job)?;
-            let binding = native::Binding::new(job_id, &job_signature)?;
-            let e2 = binding.negative()?;
-            let smallest = transaction
-                .kernels()
-                .first()
-                .into_iter()
-                .chain(settlement.coupons.iter().map(|(_, kernel)| kernel))
-                .chain([&reward.kernel, &e2])
-                .map(Hashed::hash)
-                .min()
-                .expect("finder and negative binding kernel");
-            let Some((bind_nonce, e1)) = grind_binding(&binding, smallest, check_selection)? else {
-                if empty {
-                    return Err(Error::NativeUnavailable(
-                        "binding nonce search exhausted".into(),
-                    ));
-                }
-                selection = if selection == Some(false)
-                    && transaction
-                        .kernels()
-                        .iter()
-                        .any(|kernel| !native::kernel_passes_floor(kernel))
-                {
-                    Some(true)
-                } else {
-                    None
-                };
-                continue;
-            };
-            let mut block = Block {
-                header: BlockHeader {
-                    version: consensus::header_version(height),
-                    height,
-                    timestamp: chrono::DateTime::from_timestamp(timestamp, 0)
-                        .ok_or(Error::Invalid("timestamp"))?,
-                    prev_hash: native_parent.hash(),
-                    total_kernel_offset: offset,
-                    pow: ProofOfWork {
-                        total_difficulty: native_parent.total_difficulty() + target.difficulty,
-                        secondary_scaling: target.secondary_scaling,
-                        nonce: 0,
-                        proof: Proof {
-                            edge_bits: profile.edge_bits(),
-                            nonces: vec![0; profile.proof_size() as usize],
-                        },
-                    },
-                    ..BlockHeader::default()
-                },
-                body: native::add_pool_rewards(
-                    transaction.body,
-                    [e1, e2],
-                    (reward.output, reward.kernel),
-                    settlement.coupons,
-                )?,
-            };
-            check_selection()?;
-            if native::hash_bytes(view.finish_template(&mut block)?) != reward_append.bitmap_root {
-                return Err(Error::Invalid("template bitmap preview mismatch"));
-            }
-            if block.kernels().first() != Some(&e1) {
-                return Err(Error::Invalid("template binding kernel position"));
-            }
-            let parent_peaks = view.parent_peaks(&native_parent)?;
-            let (kernel_root, kernel_size, binding_path) =
-                native::kernel_first_leaf_proof(&parent_peaks, block.kernels())?;
-            if (kernel_root, kernel_size)
-                != (block.header.kernel_root, block.header.kernel_mmr_size)
-            {
-                return Err(Error::Invalid("template kernel proof mismatch"));
-            }
-            let material = vec![tx, finder, append];
-            // The job owns these bytes and hands them to submission. A match
-            // with historical material needs no separate storage pin or binding.
-            for object in &material {
-                bindings.remove(&object.key);
-                dependencies.remove(&object.key);
-            }
-            view.check()?;
-            dependencies.extend(parent_dependencies);
-            let template = Template {
-                revision,
-                job,
-                job_signature,
-                bind_nonce,
-                binding_path,
-                native_parent,
-                native_target: target.difficulty.to_num(),
-                block,
-                material,
-                dependencies,
-            };
-            return Ok(Some(Prepared {
-                template,
-                registration: registration.bytes,
-                bindings,
-                checked_at: view.now,
-            }));
+        let finder_value = settlement.finder_with_fees(transaction.fee())?;
+        let tx = Object::content(&TxOnly {
+            native: Blob(native::native_bytes(&transaction)?),
+        })?;
+        // The revision fixes the native anchor and pool parent. Keep their
+        // existing signed work if the optional inputs did not change it.
+        if current.is_some_and(|(template, refresh)| {
+            Instant::now() < refresh
+                && template.revision == revision
+                && template.job.inventory == inventory_id
+                && template.job.inventory_revision == inventory_revision
+                && template.job.difficulty == difficulty
+                && template.job.uncles.0 == uncles
+                && template.job.transaction_only == tx.key.id
+        }) {
+            return Ok(None);
         }
+        // The selector and finder proof generation hold no pool database snapshot.
+        let reward = payments.finder_reward(wallet, &view.head, finder_value)?;
+        let finder = Object::content(&Reward {
+            output: Blob(native::native_bytes(&reward.output)?),
+            kernel: Blob(native::native_bytes(&reward.kernel)?),
+        })?;
+        let expected_outputs: Vec<_> = std::iter::once(reward.output)
+            .chain(settlement.coupons.iter().map(|(output, _)| *output))
+            .collect();
+        let mut block_outputs = transaction.outputs().to_vec();
+        block_outputs.extend_from_slice(&expected_outputs);
+        block_outputs.sort_unstable();
+        let bitmap_root = match view.preview_bitmap_root(
+            &native_parent,
+            &transaction.body.inputs,
+            &block_outputs,
+            height,
+        ) {
+            Err(Error::CandidateRejected(_)) if !empty => {
+                selection = None;
+                continue;
+            }
+            result => result?,
+        };
+        let reward_append = RewardAppend::from_parts(
+            &native_parent,
+            &block_outputs,
+            &expected_outputs,
+            transaction.kernels(),
+            bitmap_root,
+        )?;
+        let append = Object::content(&reward_append)?;
+        let job = Job {
+            pool_id: profile.pool_id,
+            anchor: view.head.clone(),
+            timestamp,
+            parent: parent.clone(),
+            account: wallet.account(),
+            inventory: inventory_id,
+            inventory_revision,
+            difficulty,
+            uncles: List(uncles.clone()),
+            transaction_only: tx.key.id,
+            finder_reward: finder.key.id,
+            reward_append: append.key.id,
+        };
+        check_selection()?;
+        let (job_id, job_signature) = wallet.sign_job(&job)?;
+        let binding = native::Binding::new(job_id, &job_signature)?;
+        let e2 = binding.negative()?;
+        let smallest = transaction
+            .kernels()
+            .first()
+            .into_iter()
+            .chain(settlement.coupons.iter().map(|(_, kernel)| kernel))
+            .chain([&reward.kernel, &e2])
+            .map(Hashed::hash)
+            .min()
+            .expect("finder and negative binding kernel");
+        let Some((bind_nonce, e1)) = grind_binding(&binding, smallest, check_selection)? else {
+            if empty {
+                return Err(Error::NativeUnavailable(
+                    "binding nonce search exhausted".into(),
+                ));
+            }
+            selection = if selection == Some(false)
+                && transaction
+                    .kernels()
+                    .iter()
+                    .any(|kernel| !native::kernel_passes_floor(kernel))
+            {
+                Some(true)
+            } else {
+                None
+            };
+            continue;
+        };
+        let mut block = Block {
+            header: BlockHeader {
+                version: consensus::header_version(height),
+                height,
+                timestamp: chrono::DateTime::from_timestamp(timestamp, 0)
+                    .ok_or(Error::Invalid("timestamp"))?,
+                prev_hash: native_parent.hash(),
+                total_kernel_offset: offset,
+                pow: ProofOfWork {
+                    total_difficulty: native_parent.total_difficulty() + target.difficulty,
+                    secondary_scaling: target.secondary_scaling,
+                    nonce: 0,
+                    proof: Proof {
+                        edge_bits: profile.edge_bits(),
+                        nonces: vec![0; profile.proof_size() as usize],
+                    },
+                },
+                ..BlockHeader::default()
+            },
+            body: native::add_pool_rewards(
+                transaction.body,
+                [e1, e2],
+                (reward.output, reward.kernel),
+                settlement.coupons.clone(),
+            )?,
+        };
+        check_selection()?;
+        let binding_path = match finish_block(
+            &view,
+            &native_parent,
+            &mut block,
+            reward_append.bitmap_root,
+            &e1,
+        ) {
+            Err(Error::CandidateRejected(_)) if !empty => {
+                selection = None;
+                continue;
+            }
+            result => result?,
+        };
+        let material = vec![tx, finder, append];
+        // The job owns these bytes and hands them to submission. A match
+        // with historical material needs no separate storage pin or binding.
+        for object in &material {
+            bindings.remove(&object.key);
+            dependencies.remove(&object.key);
+        }
+        view.check()?;
+        dependencies.extend(parent_dependencies);
+        let template = Template {
+            revision: revision.clone(),
+            job,
+            job_signature,
+            bind_nonce,
+            binding_path,
+            native_target: target.difficulty.to_num(),
+            block,
+            material,
+            dependencies,
+        };
+        return Ok(Some(Prepared {
+            template,
+            registration: registration.bytes,
+            bindings,
+            checked_at: view.now,
+        }));
+    }
+}
+
+fn finish_block(
+    view: &native::View<'_>,
+    native_parent: &BlockHeader,
+    block: &mut Block,
+    bitmap_root: Id,
+    binding_kernel: &TxKernel,
+) -> Result<Vec<Id>> {
+    if native::hash_bytes(view.finish_template(block)?) != bitmap_root {
+        return Err(Error::Invalid("template bitmap preview mismatch"));
+    }
+    if block.kernels().first() != Some(binding_kernel) {
+        return Err(Error::Invalid("template binding kernel position"));
+    }
+    let parent_peaks = view.parent_peaks(native_parent)?;
+    let (kernel_root, kernel_size, binding_path) =
+        native::kernel_first_leaf_proof(&parent_peaks, block.kernels())?;
+    if (kernel_root, kernel_size) != (block.header.kernel_root, block.header.kernel_mmr_size) {
+        return Err(Error::Invalid("template kernel proof mismatch"));
+    }
+    Ok(binding_path)
+}
+
+impl Template {
+    pub(crate) fn prepare_unpublished<C: grin_wallet_libwallet::NodeClient + 'static>(
+        node: &Mutex<Node>,
+        wallet: &Signer,
+        payments: &crate::wallet::payments::Payments<C>,
+        current: Option<(&Template, Instant)>,
+        select_transactions: impl FnMut(
+            &native::View<'_>,
+            u64,
+            usize,
+            bool,
+            &BTreeSet<Commitment>,
+        ) -> Result<Transaction>,
+    ) -> Result<Option<Prepared>> {
+        prepare_template(
+            NodeAccess::Mutex(node),
+            wallet,
+            payments,
+            current,
+            select_transactions,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_for_test<C: grin_wallet_libwallet::NodeClient + 'static>(
+        node: &mut Node,
+        wallet: &Signer,
+        payments: &crate::wallet::payments::Payments<C>,
+        transaction: Transaction,
+    ) -> Result<Prepared> {
+        prepare_template(
+            NodeAccess::Mut(node),
+            wallet,
+            payments,
+            None,
+            |_, _, _, _, _| Ok(transaction.clone()),
+        )?
+        .ok_or(Error::Invalid("a new template was requested"))
     }
 }
 
@@ -551,22 +691,6 @@ impl Template {
             .filter(move |object| winner || object.key.kind != Kind::Transaction)
     }
 
-    pub(crate) fn prepare_unpublished<C: grin_wallet_libwallet::NodeClient + 'static>(
-        node: &std::sync::Arc<std::sync::Mutex<Node>>,
-        wallet: &Signer,
-        payments: &crate::wallet::payments::Payments<C>,
-        current: Option<(&Template, std::time::Instant)>,
-        select_transactions: impl FnMut(&native::View<'_>, u64, usize, bool) -> Result<Transaction>,
-    ) -> Result<Option<Prepared>> {
-        let preparation = WalletPreparation::new(
-            &mut *node.lock().map_err(|_| Error::Invalid("node poisoned"))?,
-            wallet.account(),
-        )?;
-        let ready = preparation.run(wallet, payments)?;
-        let preparation =
-            ready.resume(&mut *node.lock().map_err(|_| Error::Invalid("node poisoned"))?)?;
-        preparation.prepare(wallet, payments, current, select_transactions)
-    }
     pub fn pre_pow(&self) -> String {
         let bytes = self.block.header.pre_pow();
         crate::objects::hex(&bytes[..bytes.len() - 8])
@@ -585,17 +709,13 @@ struct Uncle {
     required: BTreeSet<Key>,
 }
 
-struct UncleBudget<'a> {
-    limits: &'a crate::limits::Limits,
-    cancel: &'a std::sync::Arc<std::sync::atomic::AtomicBool>,
-    facts: Option<&'a crate::consensus::Facts>,
-}
-
 fn uncles(
     store: &Snapshot,
     view: &native::View<'_>,
     parent: &Parent,
-    budget: UncleBudget<'_>,
+    limits: &Limits,
+    cancel: &Arc<AtomicBool>,
+    facts: Option<&Facts>,
     check_selection: &impl Fn() -> Result<()>,
 ) -> Result<Vec<Uncle>> {
     let Parent::Receipt(tip) = parent else {
@@ -607,15 +727,9 @@ fn uncles(
         return Ok(vec![]);
     }
     let mut uncles = Vec::new();
-    let mut validator =
-        Validator::bounded(store, view, budget.limits.clone(), budget.cancel.clone());
-    if let Some(facts) = budget.facts {
+    let mut validator = Validator::bounded(store, view, limits.clone(), cancel.clone());
+    if let Some(facts) = facts {
         validator.seed(facts);
-    }
-    match validator.check_budget() {
-        Ok(()) => {}
-        Err(Error::EvaluationTime) => return Ok(uncles),
-        Err(error) => return Err(error),
     }
     let mut cursor = Some(*tip);
     let mut ancestors = Vec::new();
@@ -676,12 +790,6 @@ fn uncles(
             break;
         }
         check_selection()?;
-        if let Err(error) = validator.check_budget() {
-            match error {
-                Error::EvaluationTime => break,
-                error => return Err(error),
-            }
-        }
         let required = match validator.uncle_dependencies(id, |job| {
             job.anchor.height >= view.profile.finance_low(view.head.height)
                 && ancestors

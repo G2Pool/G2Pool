@@ -517,7 +517,7 @@ pub fn encode<T: Bounded>(value: &T) -> Result<Vec<u8>> {
 pub fn decode<T: Bounded>(bytes: &[u8]) -> Result<T> {
     decode_with(bytes, T::MAX, T::read)
 }
-fn decode_with<'a, T>(
+pub(crate) fn decode_with<'a, T>(
     bytes: &'a [u8],
     max: usize,
     read: impl FnOnce(&mut Reader<'a>) -> Result<T>,

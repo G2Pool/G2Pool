@@ -1,18 +1,5 @@
 use super::*;
 
-impl Preparation {
-    pub(crate) fn run<C: grin_wallet_libwallet::NodeClient + 'static>(
-        self,
-        wallet: &Signer,
-        payments: &crate::wallet::payments::Payments<C>,
-        select_transactions: impl FnMut(&native::View<'_>, u64, usize, bool) -> Result<Transaction>,
-    ) -> Result<Prepared> {
-        Ok(self
-            .prepare(wallet, payments, None, select_transactions)?
-            .expect("a new template was requested"))
-    }
-}
-
 impl Template {
     pub(crate) fn native_target(&self) -> u64 {
         self.native_target
@@ -192,11 +179,9 @@ fn selected_uncle_dependencies_are_covered_by_branch_evaluation_and_template_pin
             &target.store.snapshot().unwrap(),
             &view,
             &parent,
-            UncleBudget {
-                limits: &target.limits,
-                cancel: &target.cancel,
-                facts,
-            },
+            &target.limits,
+            &target.cancel,
+            facts,
             &|| Ok(()),
         )
         .unwrap();
@@ -234,16 +219,9 @@ fn selected_uncle_dependencies_are_covered_by_branch_evaluation_and_template_pin
         }
     }
 
-    let template = WalletPreparation::new(&mut target, signer.account())
-        .unwrap()
-        .run(&signer, &payments)
-        .unwrap()
-        .resume(&mut target)
-        .unwrap()
-        .run(&signer, &payments, |_, _, _, _| Ok(Transaction::empty()))
-        .unwrap()
-        .finish(&mut target)
-        .unwrap();
+    let template =
+        crate::node::tests::prepare_template(&mut target, &signer, &payments, Transaction::empty())
+            .unwrap();
     assert_eq!(template.job.uncles.0.len(), 2);
     let pins = template.pins();
     assert!(pins.contains(&Key::new(Kind::Inventory, template.job.inventory)));
@@ -263,120 +241,14 @@ fn selected_uncle_dependencies_are_covered_by_branch_evaluation_and_template_pin
         assert!(required.is_subset(&pins));
     }
     target.limits.duration = std::time::Duration::ZERO;
-    let basic = WalletPreparation::new(&mut target, signer.account())
-        .unwrap()
-        .run(&signer, &payments)
-        .unwrap()
-        .resume(&mut target)
-        .unwrap()
-        .run(&signer, &payments, |_, _, _, _| Ok(Transaction::empty()))
-        .unwrap()
-        .finish(&mut target)
-        .unwrap();
+    let basic =
+        crate::node::tests::prepare_template(&mut target, &signer, &payments, Transaction::empty())
+            .unwrap();
     assert!(
         basic.job.uncles.0.is_empty(),
         "optional exhaustion preserves basic template"
     );
     target.view().unwrap().candidate(&basic.block).unwrap();
-}
-
-#[test]
-fn failed_uncle_candidate_does_not_leak_dependencies_into_later_checks() {
-    use crate::node::tests::{
-        acquire, losing_share_with_transaction, setup_with_difficulty, synchronized,
-    };
-    use crate::objects::Source;
-    use std::cell::Cell;
-    use std::sync::Arc;
-
-    let (first, signer, payments, dir) = setup_with_difficulty(Some(10_240));
-    let mut producers = vec![first];
-    let mut tips = Vec::new();
-    let mut finder_keys = Vec::new();
-    for i in 0..2 {
-        if i > 0 {
-            let node = Node::start(
-                producers[0].chain.clone(),
-                producers[0].profile.clone(),
-                crate::storage::Store::open(
-                    &dir.path().join(format!("producer-{i}")),
-                    producers[0].profile.pool_id,
-                    crate::storage::StorageLimits::default(),
-                )
-                .unwrap(),
-                crate::limits::Limits::default(),
-                synchronized(),
-            )
-            .unwrap();
-            producers.push(node);
-        }
-        payments.forget_finder_reward();
-        let (tip, template) = losing_share_with_transaction(
-            &mut producers[i],
-            &signer,
-            &payments,
-            Transaction::empty(),
-            None,
-        );
-        tips.push(tip);
-        finder_keys.push(Key::new(Kind::Finder, template.job.finder_reward));
-    }
-    let mut target = Node::start(
-        producers[0].chain.clone(),
-        producers[0].profile.clone(),
-        crate::storage::Store::open(
-            &dir.path().join("target"),
-            producers[0].profile.pool_id,
-            crate::storage::StorageLimits::default(),
-        )
-        .unwrap(),
-        crate::limits::Limits::default(),
-        synchronized(),
-    )
-    .unwrap();
-    for i in (0..2).rev() {
-        acquire(&producers[i], &mut target, tips[i]);
-    }
-    struct Failing<'a> {
-        store: &'a crate::storage::Store,
-        missing: Cell<Option<Key>>,
-    }
-    impl Source for Failing<'_> {
-        fn read(&self, key: Key) -> Result<Arc<[u8]>> {
-            if self.missing.get() == Some(key) {
-                return Err(Error::Unavailable(key));
-            }
-            self.store.read(key)
-        }
-    }
-    let view = target.view().unwrap();
-    let source = Failing {
-        store: &target.store,
-        missing: Cell::new(None),
-    };
-    let missing = finder_keys[0];
-    let mut validator =
-        Validator::bounded(&source, &view, target.limits.clone(), target.cancel.clone());
-    source.missing.set(Some(missing));
-    assert!(matches!(
-        validator.uncle_dependencies(tips[0], |_| true),
-        Err(Error::Unavailable(key)) if key == missing
-    ));
-    source.missing.set(None);
-    let required = validator
-        .uncle_dependencies(tips[1], |_| true)
-        .unwrap()
-        .unwrap();
-    let mut fresh =
-        Validator::bounded(&source, &view, target.limits.clone(), target.cancel.clone());
-    assert_eq!(
-        fresh
-            .uncle_dependencies(tips[1], |_| true)
-            .unwrap()
-            .unwrap(),
-        required
-    );
-    assert!(!required.contains(&Key::new(Kind::Core, tips[0])));
 }
 
 #[test]
@@ -425,7 +297,11 @@ fn sparse_payout_fills_native_weight_and_pays_all_transaction_fees() {
     let kernel = transaction.kernels()[0];
     let node = std::sync::Arc::new(std::sync::Mutex::new(node));
     let prepared =
-        Template::prepare_unpublished(&node, &signer, &payments, None, |_, limit, _, _| {
+        Template::prepare_unpublished(&node, &signer, &payments, None, |_, limit, _, _, _| {
+            assert!(
+                node.try_lock().is_ok(),
+                "transaction selection must run off-lock"
+            );
             transaction
                 .body
                 .validate_read(Weighting::AsLimitedTransaction(limit))
@@ -450,79 +326,18 @@ fn sparse_payout_fills_native_weight_and_pays_all_transaction_fees() {
 }
 
 #[test]
-fn published_wallet_catalogue_invalidates_ready_preparation() {
-    use crate::node::tests::setup;
-
-    let (mut node, wallet, payments, _dir) = setup();
-    let mut ready = WalletPreparation::new(&mut node, wallet.account())
-        .unwrap()
-        .run(&wallet, &payments)
-        .unwrap();
-    node.store
-        .publish_wallet_catalogue(&mut ready.registration)
-        .unwrap();
-    assert!(matches!(ready.resume(&mut node), Err(Error::View)));
-}
-
-#[test]
-fn catalogue_renews_when_view_advances_before_resume() {
-    use crate::node::tests::{native_block, setup};
-
-    let (mut node, wallet, payments, _dir) = setup();
-    let prepare = |node: &mut Node| {
-        WalletPreparation::new(node, wallet.account())
-            .unwrap()
-            .run(&wallet, &payments)
-            .unwrap()
-    };
-    let catalogue = |ready: &WalletReady| {
-        ready
-            .registration
-            .objects
-            .iter()
-            .filter(|object| object.key.kind == Kind::CouponPage)
-            .flat_map(|object| decode::<CouponPage>(&object.bytes).unwrap().coupons.0)
-            .collect::<Vec<_>>()
-    };
-    let ready = prepare(&mut node);
-    let before = catalogue(&ready);
-    assert_eq!(
-        before.len(),
-        usize::from(node.profile.coupon_rows()) * COUPON_LEAVES_PER_ROW
-    );
-    let old = ready.registration.inventory;
-    let parent = node.chain.head_header().unwrap();
-    let block = native_block(&node, &parent, 89_002);
-    node.chain
-        .process_block(block, grin_chain::Options::MINE)
-        .unwrap();
-    assert!(matches!(ready.resume(&mut node), Err(Error::View)));
-    assert!(node.store.wallet_catalogue().unwrap().is_none());
-
-    let ready = prepare(&mut node);
-    let after = catalogue(&ready);
-    assert_ne!(ready.registration.inventory, old);
-    assert_eq!(before.len(), after.len());
-    for (previous, current) in before.iter().zip(after) {
-        assert_eq!(previous.reward, current.reward);
-        assert_ne!(previous.owner_auth, current.owner_auth);
-    }
-    ready.resume(&mut node).unwrap();
-}
-
-#[test]
 fn prepared_template_is_fenced_by_native_view_advance() {
     use crate::node::tests::{native_block, prepare_template, setup};
 
-    let (mut node, wallet, payments, _dir) = setup();
-    let prepared = WalletPreparation::new(&mut node, wallet.account())
+    let (node, wallet, payments, _dir) = setup();
+    let shared = Mutex::new(node);
+    let prepared =
+        Template::prepare_unpublished(&shared, &wallet, &payments, None, |_, _, _, _, _| {
+            Ok(Transaction::empty())
+        })
         .unwrap()
-        .run(&wallet, &payments)
-        .unwrap()
-        .resume(&mut node)
-        .unwrap()
-        .run(&wallet, &payments, |_, _, _, _| Ok(Transaction::empty()))
         .unwrap();
+    let mut node = shared.into_inner().unwrap();
     let saved = node.store.wallet_catalogue().unwrap().unwrap();
     let head = node.chain.head_header().unwrap();
     let block = native_block(&node, &head, 200);

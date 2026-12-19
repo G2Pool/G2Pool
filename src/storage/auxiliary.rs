@@ -4,6 +4,12 @@ const ACCOUNT: &[u8] = b"wallet/account";
 const WALLET_CATALOGUE: &[u8] = b"wallet/catalogue";
 const WALLET_DERIVATION_FLOOR: &[u8] = b"wallet/derivation-floor";
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SolutionIntent {
+    pub bytes: Vec<u8>,
+    pub native_only: bool,
+}
+
 impl Snapshot {
     pub fn wallet_catalogue(&self) -> Result<Option<Vec<u8>>> {
         self.inspect(|tx| self.reader.wallet_catalogue(tx))
@@ -166,12 +172,19 @@ impl Store {
         tx.commit()?;
         Ok(true)
     }
-    pub(crate) fn solution(&self, id: Id) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn solution(&self, id: Id) -> Result<Option<SolutionIntent>> {
         let tx = self.reader.env.read_txn()?;
         self.reader
             .aux
             .get(&tx, &prefixed_key(SOLUTION_PREFIX, &id))?
-            .map(|bytes| Ok(solution_record(bytes)?.1.to_vec()))
+            .map(|bytes| {
+                let (required, block) = solution_record(bytes)?;
+                Ok(SolutionIntent {
+                    bytes: block.to_vec(),
+                    // Only locally verified native-only winners pin just their Core.
+                    native_only: required == key_bytes(Key::new(Kind::Core, id)),
+                })
+            })
             .transpose()
     }
     pub(crate) fn pending_solutions(&self) -> Result<Vec<Id>> {

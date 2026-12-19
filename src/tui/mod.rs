@@ -158,7 +158,17 @@ pub(crate) fn run(
                     screen.snapshot = sources.map(|sources| Snapshot {
                         node: sources.node.snapshot().map_err(|error| error.to_string()),
                         wallet: sources.wallet.snapshot().map_err(|error| error.to_string()),
-                        job: sources.mining.job().map_err(|error| error.to_string()),
+                        job: {
+                            let status = sources.mining.status();
+                            if status["state"] == "ready" {
+                                Ok(status)
+                            } else {
+                                Err(status["reason"]
+                                    .as_str()
+                                    .unwrap_or("no prepared mining job")
+                                    .to_owned())
+                            }
+                        },
                         stratum: sources.mining.telemetry().snapshot(),
                         sync: sources.node.sync_status(),
                     });

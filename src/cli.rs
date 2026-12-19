@@ -48,12 +48,7 @@ fn network(matches: &ArgMatches) -> grin_core::global::ChainTypes {
     }
 }
 fn data_dir(matches: &ArgMatches) -> PathBuf {
-    let name = if network(matches) == grin_core::global::ChainTypes::Testnet {
-        "testnet"
-    } else {
-        "mainnet"
-    };
-    base(matches).join(name)
+    daemon::network_dir(base(matches), network(matches))
 }
 fn wallet_passphrase_file(matches: &ArgMatches) -> Option<&Path> {
     matches
@@ -70,7 +65,7 @@ pub(crate) fn config(matches: &ArgMatches) -> crate::Result<daemon::Config> {
             .get_many::<SocketAddr>("pool-listen")
             .map_or_else(Vec::new, |addresses| addresses.copied().collect()),
         matches.get_one::<SocketAddr>("grin-listen").copied(),
-    )?;
+    );
     config.grin_api = matches.get_one::<SocketAddr>("grin-api-listen").copied();
     config.pool_api = matches.get_one::<SocketAddr>("pool-api-listen").copied();
     config.validate_listeners()?;
@@ -122,16 +117,15 @@ fn read_mnemonic(input: impl BufRead, terminal: bool) -> anyhow::Result<ZeroingS
 pub fn run() -> anyhow::Result<()> {
     let matches = command().get_matches();
     validate_daemon_options(&matches)?;
-    let data = data_dir(&matches);
     match matches.subcommand() {
         Some(("status", _)) => {
-            let response = control::call(&data, control::Command::Status)?;
+            let response = control::call(&data_dir(&matches), control::Command::Status)?;
             println!("{}", serde_json::to_string_pretty(&response)?);
             if let control::ResponseResult::Err { message, .. } = response.result {
                 anyhow::bail!(message);
             }
         }
-        Some(("wallet", args)) => run_wallet(&matches, args, &data)?,
+        Some(("wallet", args)) => run_wallet(&matches, args, &data_dir(&matches))?,
         None => daemon::run(config(&matches)?, !matches.get_flag("no-tui"))?,
         _ => unreachable!(),
     }

@@ -147,11 +147,7 @@ pub(crate) fn prepare_template(
     transaction: Transaction,
 ) -> Result<Template> {
     recover(node);
-    crate::mining::WalletPreparation::new(node, wallet.account())?
-        .run(wallet, payments)?
-        .resume(node)?
-        .run(wallet, payments, |_, _, _, _| Ok(transaction.clone()))?
-        .finish(node)
+    Template::prepare_for_test(node, wallet, payments, transaction)?.finish(node)
 }
 
 pub(crate) fn chain_block(chain: &Chain, parent: &BlockHeader, child: u32) -> Block {
@@ -439,7 +435,12 @@ pub(crate) fn recover(node: &mut Node) {
 fn fetch_missing(source: &Node, target: &mut Node, tip: Id, key: Key) {
     let keys = vec![key];
     let request = target
-        .reserve_download(tip, "127.0.0.1:3417".parse().unwrap(), keys.clone())
+        .reserve_download(
+            tip,
+            "127.0.0.1:3417".parse().unwrap(),
+            keys.clone(),
+            &crate::network::download::Cooldowns::default(),
+        )
         .unwrap()
         .unwrap();
     let objects = keys
@@ -543,7 +544,5 @@ pub(super) fn copy_fixture_material(source: &Node, target: &mut Store, tip: Id) 
 pub(crate) fn copy_fixture_history(source: &Node, target: &mut Node, tip: Id) {
     copy_fixture_material(source, &mut target.store, tip);
     acquire(source, target, tip);
-    crate::mining::submission::Solutions::new(&target.store)
-        .discard_test_intents()
-        .unwrap();
+    target.store.discard_test_intents().unwrap();
 }

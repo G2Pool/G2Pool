@@ -314,32 +314,6 @@ impl Signer {
         Ok(floor)
     }
 
-    pub(crate) fn catalogue_rewards_needed<C: grin_wallet_libwallet::NodeClient + 'static>(
-        &self,
-        payments: &payments::Payments<C>,
-        profile: &native::Profile,
-    ) -> Result<bool> {
-        // Both the registration draft and refill request use at most one
-        // catalogue of the daemon's fixed denominations.
-        Ok(payments.unpublished_rewards(self.account)?.entries.len()
-            < usize::from(profile.coupon_rows()) * COUPON_LEAVES_PER_ROW)
-    }
-
-    pub(crate) fn prepare_catalogue_rewards<C: grin_wallet_libwallet::NodeClient + 'static>(
-        &self,
-        payments: &payments::Payments<C>,
-        profile: &native::Profile,
-        mut check: impl FnMut() -> Result<()>,
-    ) -> Result<()> {
-        check()?;
-        let amounts = (0..profile.coupon_rows())
-            .map(|row| profile.face(row))
-            .collect::<Result<Vec<_>>>()?
-            .repeat(COUPON_LEAVES_PER_ROW);
-        drop(payments.prepare_unpublished_rewards(self, &amounts, check)?);
-        Ok(())
-    }
-
     pub(crate) fn from_keychain(keychain: ExtKeychain) -> Result<Self> {
         let account_secret = keychain
             .derive_key(

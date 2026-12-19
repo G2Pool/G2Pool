@@ -35,7 +35,12 @@ fn speculative_tip_screening_precedes_peer_work_and_acquisition_pins() {
     share(&mut receiver, &signer, &payments);
     assert_eq!(receiver.view().unwrap().head.height, 8);
     let (_, stale_lease) = receiver
-        .request_missing(stale, peer, stale_key)
+        .request_missing(
+            stale,
+            peer,
+            stale_key,
+            &crate::network::download::Cooldowns::default(),
+        )
         .unwrap()
         .unwrap();
     let stale_stage = receiver

@@ -6,81 +6,19 @@ use crate::{
 };
 use std::thread;
 
-pub(super) fn chain_type(node: &Arc<Mutex<Node>>) -> Result<grin_core::global::ChainTypes> {
-    Ok(lock(node)?.profile.network)
-}
+use super::test_support::TestNetwork as Link;
 
-pub(super) fn start(
-    addresses: &[SocketAddr],
-    node: Arc<Mutex<Node>>,
-    stop: Arc<AtomicBool>,
-    max_sessions: usize,
-) -> Result<thread::JoinHandle<Result<()>>> {
-    let (handle, worker) = transport::tests::start(addresses, node.clone(), stop, max_sessions)?;
-    lock(&node)?.transport = Some(handle);
-    Ok(worker)
-}
-
-impl Client {
-    pub(super) fn synchronize(
-        &mut self,
-        node: &Arc<Mutex<Node>>,
-        stop: &AtomicBool,
-    ) -> Result<usize> {
-        self.synchronize_turns(node, stop, 256)
-    }
-
-    pub(super) fn synchronize_turns(
-        &mut self,
-        node: &Arc<Mutex<Node>>,
-        stop: &AtomicBool,
-        turns: usize,
-    ) -> Result<usize> {
-        grin_core::global::set_local_chain_type(chain_type(node)?);
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?
-            .block_on(self.synchronize_turns_async(node, stop, turns))
-    }
-
-    pub(super) fn request(
-        &mut self,
-        message: Message,
-        stop: &AtomicBool,
-    ) -> Result<transport::Packet> {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?
-            .block_on(self.request_async(message, stop))
-    }
-}
-
-struct Link {
-    stop: Arc<AtomicBool>,
-    workers: Vec<thread::JoinHandle<Result<()>>>,
-}
 impl Link {
-    fn new() -> Self {
-        Self {
-            stop: Arc::new(AtomicBool::new(false)),
-            workers: vec![],
-        }
-    }
-    fn listen(&mut self, node: &Arc<Mutex<Node>>) -> SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-        self.workers
-            .push(start(&[address], node.clone(), self.stop.clone(), 4).unwrap());
-        address
-    }
-}
-impl Drop for Link {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        for worker in self.workers.drain(..) {
-            worker.join().unwrap().unwrap();
-        }
+    fn connect_nodes(&mut self, target: &Arc<Mutex<Node>>, donor: &Arc<Mutex<Node>>) {
+        let address = self.start(donor.clone(), [127, 0, 0, 1]);
+        lock(target)
+            .unwrap()
+            .peers
+            .write()
+            .unwrap()
+            .seed(address)
+            .unwrap();
+        self.start(target.clone(), [127, 0, 0, 1]);
     }
 }
 
@@ -151,27 +89,37 @@ fn a_cold_node_follows_a_moving_branch_from_an_independent_root() {
         .unwrap()
         .clone();
     let published = donor.published.clone();
-    published.write().unwrap().heads = vec![first_advertised];
+    let heads_wake = donor.heads_wake.clone();
+    let advertise = |tip| {
+        let mut snapshot = published.write().unwrap();
+        snapshot.heads = vec![tip];
+        drop(snapshot);
+        heads_wake.notify_waiters();
+    };
+    advertise(first_advertised);
     let donor = Arc::new(Mutex::new(donor));
     let mut link = Link::new();
-    link.listen(&target);
-    let mut client = Client::new(link.listen(&donor), profile.pool_id);
-    client.synchronize_turns(&target, &link.stop, 1).unwrap();
-    {
-        let target = lock(&target).unwrap();
-        assert!(target
+    link.connect_nodes(&target, &donor);
+    let wait_core = |tip| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while lock(&target)
+            .unwrap()
             .store
-            .byte_length(Key::new(Kind::Core, first_advertised))
-            .is_ok());
-        assert_eq!(target.parent().unwrap(), Parent::Receipt(incumbent));
-    }
-
-    published.write().unwrap().heads = vec![middle_advertised];
-    client.heads_refresh = HeadsRefresh::Scheduled(Instant::now());
-    client.synchronize_turns(&target, &link.stop, 3).unwrap();
-    published.write().unwrap().heads = vec![tip];
-    client.heads_refresh = HeadsRefresh::Scheduled(Instant::now());
-    synchronize(&mut client, &target, tip, &link.stop);
+            .byte_length(Key::new(Kind::Core, tip))
+            .is_err()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "moving branch core was not acquired"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_core(first_advertised);
+    advertise(middle_advertised);
+    wait_core(middle_advertised);
+    advertise(tip);
+    synchronize(&target, tip);
     let mut target = lock(&target).unwrap();
     assert_eq!(target.parent().unwrap(), Parent::Receipt(tip));
     assert_eq!(
@@ -191,7 +139,7 @@ fn a_cold_node_follows_a_moving_branch_from_an_independent_root() {
 
 #[test]
 fn cold_join_losing_shares_without_transaction_objects() {
-    use crate::{mining::submission::Solutions, node::tests};
+    use crate::node::tests;
     use grin_core::{
         core::{hash::Hashed, FeeFields, KernelFeatures, Transaction},
         libtx::{build, tx_fee, ProofBuilder},
@@ -214,9 +162,7 @@ fn cold_join_losing_shares_without_transaction_objects() {
         StorageLimits::default(),
     )
     .unwrap();
-    let target_chain = native.clone();
-    let (native_submissions, native_blocks) = std::sync::mpsc::sync_channel(8);
-    let mut target_node = Node::start(
+    let target_node = Node::start(
         native,
         profile.clone(),
         store,
@@ -224,19 +170,7 @@ fn cold_join_losing_shares_without_transaction_objects() {
         tests::synchronized(),
     )
     .unwrap();
-    target_node.native_submissions = Some(native_submissions);
     let target = Arc::new(Mutex::new(target_node));
-    let submit_stop = Arc::new(AtomicBool::new(false));
-    let submit_worker = thread::spawn({
-        let stop = submit_stop.clone();
-        move || {
-            grin_core::global::set_local_chain_type(
-                grin_core::global::ChainTypes::AutomatedTesting,
-            );
-            crate::mining::submission::submit_peer_winners(&target_chain, native_blocks, &stop);
-        }
-    });
-
     let (keys, input) = tests::native_reward_key(funding);
     let (_, output) = tests::native_reward_key(funding + 5);
     let fee = tx_fee(1, 1, 1);
@@ -252,7 +186,7 @@ fn cold_join_losing_shares_without_transaction_objects() {
         &ProofBuilder::new(&keys),
     )
     .unwrap();
-    let solutions = Solutions::new(&donor.store);
+    let solutions = donor.store.clone();
     let donor = Arc::new(Mutex::new(donor));
     let mut tip = None;
     let mut transactions = BTreeSet::new();
@@ -304,9 +238,8 @@ fn cold_join_losing_shares_without_transaction_objects() {
     };
 
     let mut link = Link::new();
-    link.listen(&target);
-    let mut client = Client::new(link.listen(&donor), profile.pool_id);
-    synchronize(&mut client, &target, tip, &link.stop);
+    link.connect_nodes(&target, &donor);
+    synchronize(&target, tip);
 
     {
         let target = lock(&target).unwrap();
@@ -368,7 +301,6 @@ fn cold_join_losing_shares_without_transaction_objects() {
     assert!(submitted.pool_accepted && submitted.native_accepted);
     assert_eq!(submitted.work_id, winner_tip);
 
-    client.heads_refresh = super::HeadsRefresh::Scheduled(Instant::now());
     let deadline = Instant::now() + Duration::from_secs(60);
     while {
         let target = lock(&target).unwrap();
@@ -378,7 +310,7 @@ fn cold_join_losing_shares_without_transaction_objects() {
             Instant::now() < deadline,
             "native winner synchronization timed out"
         );
-        client.synchronize(&target, &link.stop).unwrap();
+        thread::sleep(Duration::from_millis(10));
     }
     let target = lock(&target).unwrap();
     assert_eq!(target.selected_tip(), Some(winner_tip));
@@ -423,11 +355,9 @@ fn cold_join_losing_shares_without_transaction_objects() {
         .iter()
         .all(|key| key.kind != Kind::Transaction));
     drop(target);
-    submit_stop.store(true, std::sync::atomic::Ordering::Release);
-    submit_worker.join().unwrap();
 }
 
-fn synchronize(client: &mut Client, target: &Arc<Mutex<Node>>, tip: Id, stop: &AtomicBool) {
+fn synchronize(target: &Arc<Mutex<Node>>, tip: Id) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !lock(target).unwrap().knows_head(tip) {
         if Instant::now() >= deadline {
@@ -439,25 +369,15 @@ fn synchronize(client: &mut Client, target: &Arc<Mutex<Node>>, tip: Id, stop: &A
                 guard.acquisition_heads()
             );
         }
-        client.synchronize(target, stop).unwrap_or_else(|error| {
-            let guard = lock(target).unwrap();
-            panic!(
-                "partition synchronize tip {} selected {:?} acquisitions {:?}: {error}",
-                crate::objects::hex(&tip),
-                guard.parent(),
-                guard.acquisition_heads()
-            );
-        });
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
 pub(crate) fn synchronize_over_loopback(source: Node, target: &Arc<Mutex<Node>>, tip: Id) {
-    let pool_id = source.profile.pool_id;
     let source = Arc::new(Mutex::new(source));
     let mut link = Link::new();
-    link.listen(target);
-    let address = link.listen(&source);
-    synchronize(&mut Client::new(address, pool_id), target, tip, &link.stop);
+    link.connect_nodes(target, &source);
+    synchronize(target, tip);
 }
 
 fn assert_no_transaction(store: &Store, id: Id) {
@@ -507,12 +427,8 @@ fn recover(node: &mut Node) {
                 node.parent(),
                 Err(crate::Error::View | crate::Error::Capacity("pool recovery is incomplete"))
             ) {
-                let waiting: Vec<_> = node
-                    .acquisition_heads()
-                    .into_iter()
-                    .map(|tip| (tip, node.indexed_dependency(tip)))
-                    .collect();
-                panic!("partition recovery stalled: {waiting:?}");
+                let heads = node.acquisition_heads();
+                panic!("partition recovery stalled: {heads:?}");
             }
             return;
         };
@@ -524,8 +440,15 @@ fn recover(node: &mut Node) {
 
 #[test]
 fn partition_heals_to_stronger_branch_over_transport_and_survives_restart_collection() {
-    let (mut strong, signer, payments, dir) = crate::node::tests::setup();
-    let common = crate::node::tests::share(&mut strong, &signer, &payments).0;
+    use crate::node::tests::{losing_share_with_transaction, setup_with_difficulty};
+    use grin_core::core::Transaction;
+
+    let (mut strong, signer, payments, dir) = setup_with_difficulty(Some(1_024));
+    // Keep the native advance below explicit even when peer validation submits winners.
+    let share = |node: &mut Node| {
+        losing_share_with_transaction(node, &signer, &payments, Transaction::empty(), None).0
+    };
+    let common = share(&mut strong);
     let profile = strong.profile.clone();
     let chain = strong.chain.clone();
     let weak_path = dir.path().join("partition-weak");
@@ -542,18 +465,16 @@ fn partition_heals_to_stronger_branch_over_transport_and_survives_restart_collec
     // path. Dropping the listeners below creates the pool-network partition.
     {
         let mut link = Link::new();
-        link.listen(&weak);
-        let address = link.listen(&strong);
-        let mut client = Client::new(address, profile.pool_id);
-        synchronize(&mut client, &weak, common, &link.stop);
+        link.connect_nodes(&weak, &strong);
+        synchronize(&weak, common);
         assert_eq!(
             lock(&weak).unwrap().parent().unwrap(),
             Parent::Receipt(common)
         );
     }
 
-    let weak_tip = crate::node::tests::share(&mut lock(&weak).unwrap(), &signer, &payments).0;
-    let strong_first = crate::node::tests::share(&mut lock(&strong).unwrap(), &signer, &payments).0;
+    let weak_tip = share(&mut lock(&weak).unwrap());
+    let strong_first = share(&mut lock(&strong).unwrap());
     assert_ne!(weak_tip, strong_first);
 
     // Both pool nodes follow the same advancing Grin chain while their pool
@@ -566,7 +487,7 @@ fn partition_heals_to_stronger_branch_over_transport_and_survives_restart_collec
         .process_block(block, grin_chain::Options::MINE)
         .unwrap();
     recover(&mut lock(&weak).unwrap());
-    let strong_tip = crate::node::tests::share(&mut lock(&strong).unwrap(), &signer, &payments).0;
+    let strong_tip = share(&mut lock(&strong).unwrap());
     assert_eq!(
         lock(&weak).unwrap().parent().unwrap(),
         Parent::Receipt(weak_tip)
@@ -576,10 +497,8 @@ fn partition_heals_to_stronger_branch_over_transport_and_survives_restart_collec
 
     {
         let mut link = Link::new();
-        link.listen(&weak);
-        let strong_address = link.listen(&strong);
-        let mut to_strong = Client::new(strong_address, profile.pool_id);
-        synchronize(&mut to_strong, &weak, strong_tip, &link.stop);
+        link.connect_nodes(&weak, &strong);
+        synchronize(&weak, strong_tip);
         assert_eq!(
             lock(&weak).unwrap().parent().unwrap(),
             Parent::Receipt(strong_tip)
@@ -590,8 +509,7 @@ fn partition_heals_to_stronger_branch_over_transport_and_survives_restart_collec
         );
     }
 
-    let mut weak = Arc::try_unwrap(weak).ok().unwrap().into_inner().unwrap();
-    weak.transport = None;
+    let weak = Arc::try_unwrap(weak).ok().unwrap().into_inner().unwrap();
     drop(weak);
     let reopen = || {
         Node::start(
