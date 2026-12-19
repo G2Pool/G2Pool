@@ -194,11 +194,13 @@ fn mined_branch_recovers_after_six_native_blocks_without_a_share() {
             .unwrap();
         if height >= 5 {
             let view = source.view().unwrap();
+            let mut state = crate::consensus::EvalState::default();
             let mut validator = Validator::bounded(
                 &source.store,
                 &view,
                 source.limits.clone(),
                 source.cancel.clone(),
+                &mut state,
             );
             assert_eq!(
                 validator
@@ -265,7 +267,7 @@ fn mined_branch_recovers_after_six_native_blocks_without_a_share() {
     let (warm, _) = source.evaluate_cached(tip).unwrap();
     assert_eq!(warm.required, cold.required);
     let (_, facts) = target.evaluate_cached(tip).unwrap();
-    let record = facts.zero_fee_payout().unwrap();
+    let record = &facts.zero_fee_plan().unwrap().record;
     assert_eq!(
         record
             .receipts
@@ -357,8 +359,8 @@ fn slow_rolling_window_matches_cold_recovery_and_reorg() {
         full
     );
     assert_eq!(
-        facts.financial().unwrap().record,
-        warm.financial().unwrap().record
+        facts.zero_fee_plan().unwrap().record,
+        warm.zero_fee_plan().unwrap().record
     );
     assert_eq!(facts.branch().unwrap().anchored_work(low), expected_score);
     let parent = cold.chain.get_header_by_height(23).unwrap();

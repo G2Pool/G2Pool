@@ -1,5 +1,5 @@
 use super::*;
-use imbl::{OrdMap, OrdSet, Vector};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Contribution {
@@ -13,9 +13,7 @@ pub(crate) struct Frame {
     primary: Contribution,
     pub(super) uncles: Vec<Contribution>,
     pub parent: Option<Id>,
-    pub(super) trace: Arc<Trace>,
-    pub(super) checked_at: i64,
-    pub(super) uncle_depth: u8,
+    pub(super) keys: BTreeSet<Key>,
 }
 impl Frame {
     pub fn id(&self) -> Id {
@@ -31,9 +29,9 @@ impl Frame {
 
 #[derive(Default, Clone)]
 pub(crate) struct Ledger {
-    pub frames: Vector<Arc<Frame>>,
-    spine: OrdMap<Id, Arc<Frame>>,
-    seen: OrdSet<Id>,
+    pub frames: VecDeque<Arc<Frame>>,
+    spine: HashMap<Id, usize>,
+    seen: HashSet<Id>,
     pub boundary: Option<Id>,
 }
 
@@ -43,7 +41,7 @@ impl Ledger {
     }
 
     pub(super) fn frame(&self, id: &Id) -> Option<&Arc<Frame>> {
-        self.spine.get(id)
+        self.frames.get(*self.spine.get(id)?)
     }
 
     pub fn contains_ancestor(&self, id: &Id) -> bool {
@@ -63,10 +61,8 @@ impl Ledger {
             .ancestry()
             .enumerate()
             .find(|(_, id)| other.contains_ancestor(id))?;
-        other
-            .ancestry()
-            .position(|other| other == id)
-            .map(|right| (left, right))
+        let right = other.spine.get(&id).copied().unwrap_or(other.frames.len());
+        Some((left, right))
     }
 
     pub(super) fn receipt_count(&self) -> usize {
@@ -86,13 +82,40 @@ impl Ledger {
             self.undo(&frame);
         }
     }
-    pub fn recent(&self, limit: usize, low: u64) -> impl Iterator<Item = &Contribution> {
-        self.suffix(usize::MAX, limit, low)
+
+    /// Borrow the retained ancestry starting at `id`, with the same receipt
+    /// limits and boundary as a fresh traversal from that primary.
+    pub(super) fn suffix_for_score(
+        &self,
+        id: Id,
+        window: usize,
+        score_low: u64,
+        score_limit: usize,
+    ) -> Option<(
+        impl DoubleEndedIterator<Item = &Arc<Frame>> + ExactSizeIterator + Clone + '_,
+        Option<Id>,
+    )> {
+        let start = *self.spine.get(&id)?;
+        let mut end = start;
+        let mut receipts = 0;
+        for frame in self.frames.range(start..) {
+            if receipts >= window && (frame.height() < score_low || receipts >= score_limit) {
+                break;
+            }
+            receipts += frame.contributions().count();
+            end += 1;
+        }
+        let boundary = self
+            .frames
+            .get(end)
+            .map(|frame| frame.id())
+            .or(self.boundary);
+        Some((self.frames.range(start..end), boundary))
     }
-    fn suffix(&self, frames: usize, limit: usize, low: u64) -> impl Iterator<Item = &Contribution> {
+
+    pub fn recent(&self, limit: usize, low: u64) -> impl Iterator<Item = &Contribution> {
         self.frames
             .iter()
-            .take(frames)
             .flat_map(|frame| frame.contributions())
             .take(limit)
             .filter(move |entry| entry.height >= low)
@@ -110,17 +133,6 @@ impl Ledger {
             .sum()
     }
 
-    fn insert(&mut self, frame: &Arc<Frame>) -> Result<()> {
-        let mut unique = BTreeSet::new();
-        for entry in frame.contributions() {
-            if self.seen.contains(&entry.id) || !unique.insert(entry.id) {
-                return Err(Error::Invalid("duplicate contribution"));
-            }
-        }
-        self.seen.extend(unique);
-        self.spine.insert(frame.id(), frame.clone());
-        Ok(())
-    }
     pub fn append(&mut self, frame: Arc<Frame>) -> Result<()> {
         if self
             .frames
@@ -129,38 +141,21 @@ impl Ledger {
         {
             return Err(Error::Invalid("spine cycle/regression"));
         }
-        self.insert(&frame)?;
-        self.frames.push_back(frame);
-        Ok(())
-    }
-    pub fn prepend(&mut self, frame: Arc<Frame>) -> Result<()> {
-        let parent = self
-            .frames
-            .front()
-            .map(|first| first.id())
-            .or(self.boundary);
-        if frame.parent != parent
-            || self
-                .frames
-                .front()
-                .is_some_and(|first| first.height() > frame.height())
-        {
-            return Err(Error::Invalid("spine cycle/regression"));
+        let mut unique = HashSet::new();
+        for entry in frame.contributions() {
+            if self.seen.contains(&entry.id) || !unique.insert(entry.id) {
+                return Err(Error::Invalid("duplicate contribution"));
+            }
         }
-        self.insert(&frame)?;
-        self.frames.push_front(frame);
+        self.seen.extend(unique);
+        self.spine.insert(frame.id(), self.frames.len());
+        self.frames.push_back(frame);
         Ok(())
     }
     fn undo(&mut self, frame: &Frame) {
         self.spine.remove(&frame.id());
         for entry in frame.contributions() {
             self.seen.remove(&entry.id);
-        }
-    }
-    pub fn rewind_to(&mut self, id: Id) {
-        while self.frames.front().is_some_and(|frame| frame.id() != id) {
-            let frame = self.frames.pop_front().expect("nonempty ledger");
-            self.undo(&frame);
         }
     }
 }
@@ -184,9 +179,7 @@ impl<S: Source> Validator<'_, '_, S> {
                 .map(|work| contribution(work, 1))
                 .collect::<Result<Vec<_>>>()?,
             parent,
-            trace: Trace::join(self.traces.iter().cloned()),
-            checked_at: self.view.now,
-            uncle_depth: self.view.profile.uncle_depth(),
+            keys: std::mem::take(&mut self.keys),
         }))
     }
 }

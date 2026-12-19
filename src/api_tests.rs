@@ -441,6 +441,7 @@ async fn active_window_and_winning_share_report_consensus_payouts() {
         &node.view().unwrap(),
         node.limits.clone(),
         node.cancel.clone(),
+        &mut crate::consensus::EvalState::default(),
     )
     .plan(&winner.job.parent, &winner.job.anchor, fee)
     .unwrap()

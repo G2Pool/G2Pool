@@ -1,5 +1,5 @@
 use super::*;
-use crate::{limits::Budget, native::VerifiedCores, network::download::Lease};
+use crate::{limits::Budget, native::Work, network::download::Lease};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
@@ -26,7 +26,7 @@ struct CoreStage {
 pub(crate) struct VerifiedStage<'a> {
     origin: StageOrigin<'a>,
     tip_anchor: Option<u64>,
-    cores: Option<VerifiedCores>,
+    core_view: Option<(Anchor, i64)>,
     objects: Vec<Object>,
 }
 
@@ -54,28 +54,30 @@ impl<'a> Stage<'a> {
             }) => Some(View::pin(chain, profile, crate::unix_now_i64())?),
             None => None,
         };
-        let mut cores = view.as_ref().map(VerifiedCores::new);
         let budget = Budget::new(self.limits, self.cancel);
         for object in &self.objects {
             budget.check()?;
             if object.key.kind == Kind::Core {
-                cores.as_mut().expect("core stage").check(
+                Work::verify_keyed(
+                    &object.bytes,
                     object.key.id,
-                    object.bytes.clone(),
                     view.as_ref().expect("core view"),
                 )?;
             } else {
                 Key::checked(object.key.kind, object.key.id, &object.bytes)?;
             }
         }
-        if let Some(view) = view {
+        let core_view = if let Some(view) = view {
             view.check()?;
-        }
+            Some((view.head, view.now))
+        } else {
+            None
+        };
         budget.check()?;
         Ok(VerifiedStage {
             origin: self.origin,
             tip_anchor: self.tip_anchor,
-            cores,
+            core_view,
             objects: self.objects,
         })
     }
@@ -153,11 +155,11 @@ impl Node {
         }))
     }
 
-    pub(crate) fn finish_stage(&mut self, mut verified: VerifiedStage<'_>) -> Result<bool> {
+    pub(crate) fn finish_stage(&mut self, verified: VerifiedStage<'_>) -> Result<bool> {
         if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        if let Some(cores) = &mut verified.cores {
+        if let Some((head, checked_at)) = &verified.core_view {
             self.ensure_view()?;
             let view = self.view()?;
             // A native advance during verification can move the work horizon.
@@ -167,7 +169,10 @@ impl Node {
             {
                 return Ok(false);
             }
-            cores.rebase(&view)?;
+            if view.now < *checked_at || (view.head != *head && !view.extends(head)?) {
+                return Err(Error::View);
+            }
+            view.check()?;
         }
         let owner = match verified.origin {
             StageOrigin::Download { tip, lease } => {
@@ -194,7 +199,6 @@ impl Node {
             }
             result => result?,
         }
-        self.remember_staged_cores(verified.cores);
         Ok(true)
     }
 
@@ -220,12 +224,5 @@ impl Node {
         }
         self.wake_waiting_keys(keys);
         Ok(())
-    }
-
-    fn remember_staged_cores(&mut self, cores: Option<VerifiedCores>) {
-        // Keep one package. Reads still require the exact committed bytes.
-        if let Some(cores) = cores {
-            self.staged_cores = Some(Arc::new(cores));
-        }
     }
 }

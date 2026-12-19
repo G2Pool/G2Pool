@@ -16,7 +16,10 @@ const TESTING_UNIT_BUDGET: u16 =
 const _: () = {
     assert!(PUBLIC_UNIT_BUDGET > 0);
     assert!(TESTING_UNIT_BUDGET > 0);
-    assert!(PUBLIC_UNIT_BUDGET as u64 * PAYOUT_OUTPUT_WEIGHT + PAYOUT_OVERHEAD_WEIGHT <= consensus::MAX_BLOCK_WEIGHT);
+    assert!(
+        PUBLIC_UNIT_BUDGET as u64 * PAYOUT_OUTPUT_WEIGHT + PAYOUT_OVERHEAD_WEIGHT
+            <= consensus::MAX_BLOCK_WEIGHT
+    );
     assert!((PUBLIC_UNIT_BUDGET.ilog2() as usize + 1) <= MAX_COUPON_ROWS);
 };
 
@@ -37,7 +40,6 @@ pub(crate) fn derive_pool_id(version: u32, pool_key: Id, genesis: Id) -> Id {
 #[cfg(test)]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ProfileOverrides {
-    pub(crate) subsidy: Option<u64>,
     pub(crate) unit_budget: Option<u16>,
     pub(crate) share_divisor: Option<u64>,
     pub(crate) retarget_receipts: Option<usize>,
@@ -45,7 +47,6 @@ pub(crate) struct ProfileOverrides {
     pub(crate) lifetime: Option<u64>,
     pub(crate) score_receipts: Option<usize>,
     pub(crate) maturity: Option<u64>,
-    pub(crate) uncle_depth: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,11 +76,7 @@ impl Profile {
     }
 
     pub fn subsidy(&self) -> u64 {
-        #[cfg(test)]
-        if let Some(subsidy) = self.overrides.subsidy {
-            return subsidy;
-        }
-        60_000_000_000
+        consensus::REWARD
     }
 
     pub fn finder_floor(&self) -> u64 {
@@ -148,10 +145,6 @@ impl Profile {
     }
 
     pub fn uncle_depth(&self) -> u8 {
-        #[cfg(test)]
-        if let Some(depth) = self.overrides.uncle_depth {
-            return depth;
-        }
         8
     }
 
@@ -169,7 +162,9 @@ impl Profile {
 
     pub fn proof_size(&self) -> u16 {
         match self.network {
-            global::ChainTypes::Mainnet | global::ChainTypes::Testnet => consensus::PROOFSIZE as u16,
+            global::ChainTypes::Mainnet | global::ChainTypes::Testnet => {
+                consensus::PROOFSIZE as u16
+            }
             global::ChainTypes::AutomatedTesting => global::AUTOMATED_TESTING_PROOF_SIZE as u16,
             global::ChainTypes::UserTesting => global::USER_TESTING_PROOF_SIZE as u16,
         }

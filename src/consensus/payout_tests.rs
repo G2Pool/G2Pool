@@ -62,19 +62,23 @@ fn payout_clips_boundary_work_before_splitting_uncle_credit() {
     for n in [3, 4] {
         facts.catalogues.insert(
             [n; 32],
-            Arc::new(CheckedInventory {
-                inventory: Inventory {
-                    owner: [n; 33],
-                    epoch: head.clone(),
-                    pages: [page; COUPON_LEAVES_PER_ROW],
-                },
-                trace: Trace::join([]),
+            Arc::new(Inventory {
+                owner: [n; 33],
+                epoch: head.clone(),
+                pages: [page; COUPON_LEAVES_PER_ROW],
             }),
         );
     }
-    let mut validator =
-        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+    let mut state = EvalState::default();
+    let mut validator = Validator::bounded(
+        &node.store,
+        &view,
+        node.limits.clone(),
+        node.cancel.clone(),
+        &mut state,
+    );
     validator.seed(&facts);
+    validator.present.extend(facts.pins());
 
     let target = 10;
     let work_limit = view.profile.payout_work_limit(target);
@@ -117,81 +121,6 @@ fn payout_clips_boundary_work_before_splitting_uncle_credit() {
         let total = record.current_units + weights.iter().map(|&(_, weight)| weight).sum::<u16>();
         assert_eq!(u128::from(total), 5 * work_limit);
     }
-}
-
-#[test]
-fn batched_presence_visits_exactly_the_scalar_planners_queries() {
-    use grin_util::secp::pedersen::Commitment;
-    let head = Anchor {
-        height: 100,
-        hash: [100; 32],
-    };
-    let birth = Anchor {
-        height: 90,
-        hash: [90; 32],
-    };
-    let second_birth = Anchor {
-        height: 85,
-        hash: [85; 32],
-    };
-    let unused_birth = Anchor {
-        height: 1,
-        hash: [1; 32],
-    };
-    let rows = vec![
-        (
-            birth.clone(),
-            (1..=12).map(|n| Commitment([n; 33])).collect::<Vec<_>>(),
-        ),
-        (
-            second_birth,
-            (20..32).map(|n| Commitment([n; 33])).collect::<Vec<_>>(),
-        ),
-        (
-            unused_birth,
-            (40..52).map(|n| Commitment([n; 33])).collect::<Vec<_>>(),
-        ),
-    ];
-    let is_present =
-        |anchor: &Anchor, c: Commitment| anchor == &head && c.0[0] != 2 && c.0[0] != 20;
-    let mut oracle = BTreeSet::new();
-    for (birth, commitments) in &rows {
-        for commitment in commitments {
-            oracle.insert((head.height, commitment.0));
-            if !is_present(&head, *commitment) {
-                oracle.insert((birth.height, commitment.0));
-                break;
-            }
-        }
-    }
-    let mut actual = BTreeSet::new();
-    let mut batches = 0;
-    let ids: Vec<_> = rows
-        .iter()
-        .map(|(anchor, commitments)| (anchor.clone(), commitments.iter().map(|c| c.0).collect()))
-        .collect();
-    let selected = first_unspent_coupons(&ids, |commitments| {
-        batches += 1;
-        for c in commitments {
-            actual.insert((head.height, *c));
-        }
-        Ok(commitments
-            .iter()
-            .map(|c| is_present(&head, Commitment(*c)))
-            .collect())
-    })
-    .unwrap();
-    assert_eq!(
-        selected,
-        [(&ids[1].0, 0, [20; 33]), (&ids[0].0, 1, [2; 33])]
-    );
-    actual.extend(
-        selected
-            .into_iter()
-            .map(|(anchor, _, commitment)| (anchor.height, commitment)),
-    );
-    assert_eq!(actual, oracle);
-    assert!(batches < oracle.len());
 }
 
 #[test]

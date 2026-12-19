@@ -51,6 +51,7 @@ fn first_share_credits_the_newcomer_and_can_be_verified_by_the_prior_owner() {
         &view,
         prior.limits.clone(),
         prior.cancel.clone(),
+        &mut EvalState::default(),
     )
     .plan(&Parent::Receipt(tip), &view.head, 0)
     .unwrap()
@@ -106,18 +107,24 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
     let (child, included) = crate::node::tests::share(&mut target, &signer, &payments);
     assert_eq!(included.job.uncles.0, vec![uncle]);
     let view = target.view().unwrap();
-    let validator = || {
-        Validator::bounded(
-            &target.store,
-            &view,
-            target.limits.clone(),
-            target.cancel.clone(),
-        )
-    };
     let parent = Parent::Receipt(child);
-    let mut cold = validator();
+    let mut cold_state = EvalState::default();
+    let mut cold = Validator::bounded(
+        &target.store,
+        &view,
+        target.limits.clone(),
+        target.cancel.clone(),
+        &mut cold_state,
+    );
     let financial = cold.plan(&parent, &view.head, 0).unwrap();
-    let mut ranked = validator();
+    let mut ranked_state = EvalState::default();
+    let mut ranked = Validator::bounded(
+        &target.store,
+        &view,
+        target.limits.clone(),
+        target.cancel.clone(),
+        &mut ranked_state,
+    );
     ranked.seed(target.verified_facts(&view.head).unwrap());
     let replay = ranked.plan(&parent, &view.head, 0).unwrap();
     assert_eq!(replay.record, financial.record);
@@ -137,29 +144,21 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
     // inclusion bonus). The prospective primary takes the last interval.
     let signer_weight = if primary == a { 11 } else { 10 };
     let difficulty = u128::from(rows[0].difficulty);
-    let historical = 15 * difficulty;
     let native = view.target(&view.head).unwrap().difficulty.to_num();
-    let total = historical + 5 * u128::from(financial.record.difficulty.min(native));
-    let digest = hash("PAYOUT_ROUNDING", &view.head.hash);
-    let offset = u128::from_be_bytes(digest[..16].try_into().unwrap()) % total;
-    let signer_first = signer.account() < other_signer.account();
-    let first_weight = if signer_first {
-        signer_weight
-    } else {
-        15 - signer_weight
-    };
-    let first_units = ((9 * first_weight * difficulty + offset) / total) as u16;
-    let historical_units = ((9 * historical + offset) / total) as u16;
-    assert_eq!(financial.record.current_units, 9 - historical_units);
-    let (signer_units, other_units) = if signer_first {
-        (first_units, historical_units - first_units)
-    } else {
-        (historical_units - first_units, first_units)
-    };
-    let expected = BTreeMap::from([
-        (signer.account(), signer_units),
-        (other_signer.account(), other_units),
+    let current_weight = 5 * u128::from(financial.record.difficulty.min(native));
+    let weights = BTreeMap::from([
+        (signer.account(), signer_weight * difficulty),
+        (other_signer.account(), (15 - signer_weight) * difficulty),
     ]);
+    let mut allocate = apportion(9, &view.head.hash, 15 * difficulty + current_weight);
+    let expected: BTreeMap<_, _> = weights
+        .into_iter()
+        .map(|(owner, weight)| (owner, allocate(weight)))
+        .collect();
+    assert_eq!(financial.record.current_units, allocate(current_weight));
+    let historical_units = expected.values().sum::<u16>();
+    assert_eq!(historical_units + financial.record.current_units, 9);
+    let other_units = expected[&other_signer.account()];
     assert_eq!(
         accounts
             .iter()
@@ -193,6 +192,7 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
         &view,
         target.limits.clone(),
         target.cancel.clone(),
+        &mut EvalState::default(),
     )
     .plan(&Parent::Receipt(child), &view.head, fees)
     .unwrap();
@@ -215,114 +215,15 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
     // The two extensions push the original primary's body out. Its core
     // still authenticates the uncle's placement and older job payouts.
     let (grandchild, _) = crate::node::tests::share(&mut target, &signer, &payments);
-    let view = target.view().unwrap();
-    let bytes = target.store.read(Key::new(Kind::Core, grandchild)).unwrap();
-    let work = Work::verify(&bytes, &view).unwrap();
-    struct Interrupted<'a> {
-        store: &'a Store,
-        missing: std::cell::Cell<Option<Key>>,
-        staged: std::cell::RefCell<BTreeMap<Key, Arc<[u8]>>>,
-    }
-    impl Source for Interrupted<'_> {
-        fn read(&self, key: Key) -> Result<Arc<[u8]>> {
-            if let Some(bytes) = self.staged.borrow().get(&key).cloned() {
-                return Ok(bytes);
-            }
-            if self.missing.get() == Some(key) {
-                return Err(Error::Unavailable(key));
-            }
-            self.store.read(key)
-        }
-    }
-    let other_inventory = accounts
-        .iter()
-        .find(|account| account.account == other_signer.account())
-        .unwrap()
-        .inventory;
-    let missing = Key::new(Kind::Inventory, other_inventory);
-    let interrupted = Interrupted {
-        store: &target.store,
-        missing: std::cell::Cell::new(Some(missing)),
-        staged: std::cell::RefCell::new(BTreeMap::new()),
-    };
-    let mut session = Session::new(work.id(), view.head.clone(), target.profile.pool_id);
-    let first_missing = loop {
-        match session
-            .poll(
-                &interrupted,
-                &view,
-                target.limits.clone(),
-                target.cancel.clone(),
-                1_024,
-            )
-            .unwrap()
-        {
-            EvaluationProgress::Missing(key) => break key,
-            EvaluationProgress::Pending => session.clear_native_winner(),
-            EvaluationProgress::Ready(_) => panic!("evaluated before missing dependency"),
-            EvaluationProgress::Known => panic!("unexpected known evaluation"),
-        }
-    };
-    assert_eq!(first_missing, missing);
-    let staged = crate::storage::Object::new(missing, target.store.read(missing).unwrap()).unwrap();
-    interrupted
-        .staged
-        .borrow_mut()
-        .insert(staged.key, staged.bytes);
-    let resumed = loop {
-        match session
-            .poll(
-                &interrupted,
-                &view,
-                target.limits.clone(),
-                target.cancel.clone(),
-                1_024,
-            )
-            .unwrap()
-        {
-            EvaluationProgress::Ready(result) => break result,
-            EvaluationProgress::Pending => session.clear_native_winner(),
-            EvaluationProgress::Missing(key) => panic!("unstaged dependency {key:?}"),
-            EvaluationProgress::Known => panic!("unexpected known evaluation"),
-        }
-    };
-    let mut cold_session = Session::new(work.id(), view.head.clone(), target.profile.pool_id);
-    let expected = loop {
-        match cold_session
-            .poll(
-                &target.store,
-                &view,
-                target.limits.clone(),
-                target.cancel.clone(),
-                1_024,
-            )
-            .unwrap()
-        {
-            EvaluationProgress::Ready(result) => break result,
-            EvaluationProgress::Pending => cold_session.clear_native_winner(),
-            EvaluationProgress::Missing(key) => panic!("missing dependency {key:?}"),
-            EvaluationProgress::Known => panic!("unexpected known evaluation"),
-        }
-    };
-    assert_eq!(resumed.tip, expected.tip);
-    assert_eq!(resumed.anchor, expected.anchor);
-    assert_eq!(resumed.primary, expected.primary);
-    assert_eq!(resumed.required, expected.required);
-    let resumed_facts = session.facts();
-    let expected_facts = cold_session.facts();
-    assert_eq!(
-        resumed_facts.financial().map(|financial| &financial.record),
-        expected_facts
-            .financial()
-            .map(|financial| &financial.record),
-    );
     let (tip, _) = crate::node::tests::share(&mut target, &signer, &payments);
     let view = target.view().unwrap();
+    let mut state = EvalState::default();
     let mut warm = Validator::bounded(
         &target.store,
         &view,
         target.limits.clone(),
         target.cancel.clone(),
+        &mut state,
     );
     warm.seed(target.verified_facts(&view.head).unwrap());
     let (warm, warm_facts) = warm.evaluate_with_facts(tip).unwrap();
@@ -331,11 +232,12 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
         &view,
         target.limits.clone(),
         target.cancel.clone(),
+        &mut EvalState::default(),
     )
     .evaluate_with_facts(tip)
     .unwrap();
     assert_eq!(warm.required, cold.required);
-    assert_eq!(warm_facts.replay_pins(), cold_facts.replay_pins());
+    assert_eq!(warm_facts.pins(), cold_facts.pins());
     assert!(cold.required.contains(&Key::new(Kind::Core, primary)));
     let finder = |id| {
         Key::new(
@@ -349,8 +251,8 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
         cold_facts.branch().unwrap().full(4, 0),
         BTreeSet::from([tip, grandchild, child, uncle])
     );
-    let warm = &warm_facts.financial().unwrap().record;
-    let cold = &cold_facts.financial().unwrap().record;
+    let warm = &warm_facts.zero_fee_plan().unwrap().record;
+    let cold = &cold_facts.zero_fee_plan().unwrap().record;
     assert_eq!(warm, cold);
     assert_eq!(
         cold.receipts

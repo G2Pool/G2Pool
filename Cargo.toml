@@ -13,7 +13,6 @@ name = "g2pool"
 path = "src/bin/g2pool.rs"
 
 [dependencies]
-imbl = "7.0.2"
 blake2 = { package = "blake2-rfc", version = "0.2.18" }
 chrono = "0.4.45"
 crossterm = { version = "0.29.0", features = ["osc52"] }

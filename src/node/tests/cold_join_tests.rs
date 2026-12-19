@@ -52,7 +52,6 @@ fn cold_join_rescues_a_native_winner_below_the_advertised_tip() {
         session.take_native_winner().unwrap().block.hash(),
         winner.block.hash()
     );
-    session.clear_native_winner();
     assert!(matches!(
         session.poll(&source, &view, node.limits.clone(), node.cancel.clone(), 64),
         Ok(EvaluationProgress::Missing(key)) if key == absent
@@ -124,7 +123,7 @@ fn cold_join_recovers_independent_contributors_after_native_advancement() {
         .evaluate_cached(tip)
         .unwrap()
         .1
-        .financial()
+        .zero_fee_plan()
         .unwrap()
         .record
         .clone();
@@ -172,7 +171,7 @@ fn cold_join_recovers_independent_contributors_after_native_advancement() {
             .evaluate_cached(tip)
             .unwrap()
             .1
-            .financial()
+            .zero_fee_plan()
             .unwrap()
             .record,
         record
@@ -224,6 +223,6 @@ fn cold_join_recovers_independent_contributors_after_native_advancement() {
     }
     let (again, facts) = target.evaluate_cached(tip).unwrap();
     assert_eq!(again.primary.len(), source.profile.receipt_window());
-    assert_eq!(facts.financial().unwrap().record, record);
+    assert_eq!(facts.zero_fee_plan().unwrap().record, record);
     assert!(turns > 1, "cold join must span multiple evaluation turns");
 }

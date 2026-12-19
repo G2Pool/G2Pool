@@ -197,7 +197,10 @@ impl<'a> EncodedCoupon<'a> {
 
     pub(crate) fn ids(&self) -> (Id, Id) {
         let reward = &self.bytes[..self.bytes.len() - size_of::<Sig>()];
-        (hash(Coupon::DOMAIN, self.bytes), hash(Reward::DOMAIN, reward))
+        (
+            hash(Coupon::DOMAIN, self.bytes),
+            hash(Reward::DOMAIN, reward),
+        )
     }
 }
 record!(CouponPage { coupons:List<Coupon,MAX_COUPON_ROWS> });
@@ -563,23 +566,6 @@ pub fn scalar(job: Id) -> Result<[u8; 32]> {
         }
     }
     Err(Error::Invalid("scalar rejection bound"))
-}
-
-pub fn validate(domain: &str, bytes: &[u8]) -> Result<()> {
-    macro_rules! go {
-        ($t:ty) => {
-            decode::<$t>(bytes).map(|_| ())
-        };
-    }
-    match domain {
-        CouponPage::DOMAIN => CouponPage::encoded_coupons(bytes).map(|_| ()),
-        Inventory::DOMAIN => go!(Inventory),
-        TxOnly::DOMAIN => TxOnly::payload(bytes).map(|_| ()),
-        Reward::DOMAIN => go!(Reward),
-        RewardAppend::DOMAIN => go!(RewardAppend),
-        Core::DOMAIN => go!(Core),
-        _ => Err(Error::Invalid("unknown object domain")),
-    }
 }
 
 #[cfg(test)]

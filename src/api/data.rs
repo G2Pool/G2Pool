@@ -1,7 +1,7 @@
 use super::HotCache;
 use crate::{
     codec::{self, decode, Anchor, Core, Id, Parent, Point, RewardAppend},
-    consensus::{CouponVerdict, PayoutRecord, Validator},
+    consensus::{CouponVerdict, EvalState, PayoutRecord, Validator},
     limits::Limits,
     native::{self, Profile, View, Work},
     node::{Node, Published},
@@ -272,8 +272,9 @@ impl Reader {
         &self,
         store: &'a Snapshot,
         view: &'a View<'v>,
+        state: &'a mut EvalState,
     ) -> Validator<'a, 'v, Snapshot> {
-        Validator::bounded(store, view, self.limits.clone(), self.cancel.clone())
+        Validator::bounded(store, view, self.limits.clone(), self.cancel.clone(), state)
     }
 }
 
@@ -353,7 +354,8 @@ impl Refresher {
                     .and_then(|node| node.verified_facts(&view.head).cloned());
                 let plan = (|| {
                     let store = reader.source.open()?;
-                    let mut validator = reader.validator(&store, view);
+                    let mut state = EvalState::default();
+                    let mut validator = reader.validator(&store, view, &mut state);
                     if let Some(facts) = &facts {
                         validator.seed(facts);
                     }
@@ -542,7 +544,7 @@ pub(super) fn payouts(reader: &Reader, id: Id) -> Result<Option<Payouts>> {
     let plan = (|| {
         let view = reader.view()?;
         let plan = reader
-            .validator(&store, &view)
+            .validator(&store, &view, &mut EvalState::default())
             .plan(&job.parent, &job.anchor, 0)?;
         view.check()?;
         Ok::<_, Error>(plan)

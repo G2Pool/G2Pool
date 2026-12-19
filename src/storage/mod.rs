@@ -652,18 +652,20 @@ impl SnapshotReader {
         let (bytes, _) = self.read_reserving(tx, Key::new(Kind::Core, work), |_| Ok(()))?;
         Ok(decode::<Core>(&bytes)?.job.parent)
     }
-    fn inspect_certified<T>(
-        &self,
-        tx: &RoTxn<'_>,
-        key: Key,
-        expected: Id,
-        inspect: impl FnOnce(&[u8]) -> T,
-    ) -> Result<T> {
+    fn check_present(&self, tx: &RoTxn<'_>, key: Key, expected_digest: Option<Id>) -> Result<()> {
         let (digest, bytes) = self.get_object(tx, key)?;
-        if digest != expected || physical_digest(bytes) != digest {
+        if expected_digest.is_some_and(|expected| expected != digest) {
             return Err(Error::Invalid("stored object digest"));
         }
-        Ok(inspect(bytes))
+        if key.kind == Kind::Core {
+            if physical_digest(bytes) != digest {
+                return Err(Error::Invalid("stored object digest"));
+            }
+            Key::checked(key.kind, key.id, bytes)?;
+        } else if hash(key.kind.domain(), bytes) != key.id {
+            return Err(Error::Invalid("stored object digest"));
+        }
+        Ok(())
     }
     pub(crate) fn used_bytes(&self) -> Result<u64> {
         let tx = self.env.read_txn()?;
@@ -727,14 +729,8 @@ impl Source for Snapshot {
     fn read_with_digest(&self, key: Key) -> Result<(Arc<[u8]>, Id)> {
         self.read_reserving(key, |_| Ok(()))
     }
-    fn read_certified(&self, key: Key, digest: Id) -> Result<Arc<[u8]>> {
-        self.inspect(|tx| {
-            self.reader
-                .inspect_certified(tx, key, digest, |bytes| Arc::from(bytes))
-        })
-    }
-    fn check_certified(&self, key: Key, digest: Id) -> Result<usize> {
-        self.inspect(|tx| self.reader.inspect_certified(tx, key, digest, <[u8]>::len))
+    fn check_present(&self, key: Key, expected_digest: Option<Id>) -> Result<()> {
+        self.inspect(|tx| self.reader.check_present(tx, key, expected_digest))
     }
 }
 impl Source for Store {
@@ -752,14 +748,9 @@ impl Source for Store {
     fn read_with_digest(&self, key: Key) -> Result<(Arc<[u8]>, Id)> {
         self.read_reserving(key, |_| Ok(()))
     }
-    fn read_certified(&self, key: Key, digest: Id) -> Result<Arc<[u8]>> {
+    fn check_present(&self, key: Key, expected_digest: Option<Id>) -> Result<()> {
         let tx = self.reader.env.read_txn()?;
-        self.reader
-            .inspect_certified(&tx, key, digest, |bytes| Arc::from(bytes))
-    }
-    fn check_certified(&self, key: Key, digest: Id) -> Result<usize> {
-        let tx = self.reader.env.read_txn()?;
-        self.reader.inspect_certified(&tx, key, digest, <[u8]>::len)
+        self.reader.check_present(&tx, key, expected_digest)
     }
 }
 

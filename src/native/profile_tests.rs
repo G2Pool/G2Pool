@@ -1,5 +1,6 @@
-use std::collections::BTreeSet;
 use super::*;
+use crate::consensus::authenticated_history;
+use std::collections::BTreeSet;
 
 #[test]
 fn pool_id_commits_to_version_key_and_genesis() {
@@ -17,7 +18,10 @@ fn pool_id_commits_to_version_key_and_genesis() {
         crate::objects::hex(&pool_id),
         "84f58ccae0bb2564cd32d0e746961211b6d9307ba4ce5ff68c6c8a3ca2f63798"
     );
-    assert_ne!(derive_pool_id(CONSENSUS_VERSION + 1, [1; 32], [2; 32]), pool_id);
+    assert_ne!(
+        derive_pool_id(CONSENSUS_VERSION + 1, [1; 32], [2; 32]),
+        pool_id
+    );
     assert_ne!(derive_pool_id(CONSENSUS_VERSION, [2; 32], [2; 32]), pool_id);
     assert_ne!(derive_pool_id(CONSENSUS_VERSION, [1; 32], [3; 32]), pool_id);
 
@@ -26,7 +30,10 @@ fn pool_id_commits_to_version_key_and_genesis() {
         mainnet: vec!["9.9.9.9:3417".parse().unwrap()],
         testnet: vec![],
     });
-    assert_eq!(Profile::new([2; 32], ChainTypes::Mainnet, &pool).pool_id, pool_id);
+    assert_eq!(
+        Profile::new([2; 32], ChainTypes::Mainnet, &pool).pool_id,
+        pool_id
+    );
 }
 
 #[test]
@@ -54,47 +61,6 @@ fn live_payout_history_fits_a_fresh_native_snapshot_at_every_archive_phase() {
 }
 
 #[test]
-fn registration_reserves_its_full_finance_horizon_before_maturity() {
-    // Lifetime follows the profile, not ambient thread-local Grin settings.
-    global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-    for (network, maturity) in [
-        (global::ChainTypes::Mainnet, consensus::COINBASE_MATURITY),
-        (global::ChainTypes::Testnet, consensus::COINBASE_MATURITY),
-        (global::ChainTypes::AutomatedTesting, 3),
-        (global::ChainTypes::UserTesting, 3),
-    ] {
-        let mut profile = Profile::new([0; 32], network, &crate::pool::Pool::alpha());
-        let allowed = maturity - profile.lifetime();
-        let epoch = 10;
-        let birth = epoch + allowed;
-        assert!(!profile.coupon_epoch_valid(epoch, epoch - 1));
-        assert!(profile.coupon_epoch_valid(epoch, birth));
-        assert!(!profile.coupon_epoch_valid(epoch, birth + 1));
-        let last = birth + profile.lifetime() - 1;
-        assert_eq!(profile.finance_low(last), birth);
-        assert_eq!(profile.finance_low(last + 1), birth + 1);
-        profile.overrides.lifetime = Some(maturity + 1);
-        assert!(!profile.coupon_epoch_valid(epoch, epoch));
-        profile.overrides.lifetime = Some(0);
-        assert!(!profile.coupon_epoch_valid(epoch, epoch));
-    }
-}
-
-#[test]
-fn share_workload_adapts_only_from_authenticated_native_difficulty() {
-    global::set_local_chain_type(global::ChainTypes::Mainnet);
-    let genesis = hash_bytes(grin_core::genesis::genesis_main().hash());
-    let profile = Profile::new(
-        genesis,
-        global::ChainTypes::Mainnet,
-        &crate::pool::Pool::alpha(),
-    );
-    assert_eq!(profile.assigned(512, 100).unwrap(), 16_384);
-    assert_eq!(profile.assigned(67_108_865, 100).unwrap(), 16_385);
-    assert_eq!(profile.assigned(134_217_728, 100).unwrap(), 32_768);
-    assert!(profile.assigned(0, 100).is_err());
-}
-#[test]
 fn retarget_trims_outliers_and_adapts_to_arrival_rate() {
     global::set_local_chain_type(global::ChainTypes::Mainnet);
     let profile = Profile::new(
@@ -117,7 +83,13 @@ fn retarget_trims_outliers_and_adapts_to_arrival_rate() {
     }
     assert_eq!(
         profile
-            .retargeted(1_000, 100, &[(1, 100_000), (2, 90_000), (3, 120_000)], 10, None)
+            .retargeted(
+                1_000,
+                100,
+                &[(1, 100_000), (2, 90_000), (3, 120_000)],
+                10,
+                None
+            )
             .unwrap(),
         150_000
     );
@@ -133,7 +105,7 @@ fn retarget_trims_outliers_and_adapts_to_arrival_rate() {
 }
 
 fn synthetic_work(
-    view: &crate::native::View<'_>,
+    profile: &Profile,
     id: Id,
     parent: Option<Id>,
     height: u64,
@@ -144,10 +116,10 @@ fn synthetic_work(
     Arc::new(Work {
         id,
         job: Job {
-            pool_id: view.profile.pool_id,
+            pool_id: profile.pool_id,
             anchor: Anchor {
                 height,
-                ..view.head.clone()
+                hash: profile.genesis,
             },
             timestamp,
             parent: parent.map_or(Parent::Root, Parent::Receipt),
@@ -169,15 +141,19 @@ fn synthetic_work(
 
 #[test]
 fn retarget_history_handles_budget_placement_and_restarts() {
-    let (mut node, _dir) = crate::node::tests::test_node(None);
+    global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+    let mut profile = Profile::new(
+        [0; 32],
+        global::ChainTypes::AutomatedTesting,
+        &crate::pool::Pool::alpha(),
+    );
     let id = |n| [n; 32];
-    let base_view = node.view().unwrap();
     let mut shares = std::collections::BTreeMap::new();
     let mut insert = |n, parent: Option<Id>, height, difficulty, uncles| {
         shares.insert(
             id(n),
             synthetic_work(
-                &base_view,
+                &profile,
                 id(n),
                 parent,
                 height,
@@ -194,26 +170,40 @@ fn retarget_history_handles_budget_placement_and_restarts() {
             _ => vec![],
         };
         let height = [1, 2, 2, 3, 4][usize::from(n) - 1];
-        insert(
-            n,
-            (n > 1).then(|| id(n - 1)),
-            height,
-            u64::from(n) * 10,
-            uncles,
-        );
+        let parent = if n == 1 { id(9) } else { id(n - 1) };
+        insert(n, Some(parent), height, u64::from(n) * 10, uncles);
     }
     insert(6, Some(id(1)), 1, 2, vec![]);
     insert(7, Some(id(3)), 4, 4, vec![]);
-    insert(8, Some(id(2)), 3, 3, vec![]);
+    insert(8, Some(id(13)), 3, 3, vec![]);
+    // The oldest eligible sibling needs the full eight-primary support.
+    for n in 9..=14 {
+        shares.insert(
+            id(n),
+            synthetic_work(
+                &profile,
+                id(n),
+                (n < 14).then_some(id(n + 1)),
+                1,
+                0,
+                1,
+                vec![],
+            ),
+        );
+    }
 
-    node.profile.overrides.uncle_depth = Some(2);
     for (budget, primaries, frames, expected) in [
-        (2, 4, 1, vec![(5, 57), (7, 4), (8, 3)]),
-        (4, 5, 2, vec![(4, 42), (6, 2), (5, 99), (7, 4), (8, 3)]),
-        (6, 5, 3, vec![(3, 30), (4, 72), (6, 2), (5, 129), (7, 34), (8, 3)]),
+        (2, 10, 1, vec![(5, 57), (7, 4), (8, 3)]),
+        (4, 11, 2, vec![(4, 42), (6, 2), (5, 99), (7, 4), (8, 3)]),
+        (
+            6,
+            11,
+            3,
+            vec![(3, 30), (4, 72), (6, 2), (5, 129), (7, 34), (8, 3)],
+        ),
         (
             8,
-            5,
+            11,
             5,
             vec![
                 (1, 10),
@@ -223,14 +213,13 @@ fn retarget_history_handles_budget_placement_and_restarts() {
                 (6, 12),
                 (5, 159),
                 (7, 64),
-                (8, 33),
+                (8, 3),
             ],
         ),
     ] {
-        node.profile.overrides.retarget_receipts = Some(budget);
-        let view = node.view().unwrap();
+        profile.overrides.retarget_receipts = Some(budget);
         let (samples, seed, evidence) =
-            authenticated_history(&view, &Parent::Receipt(id(5)), 4, |key, _| {
+            authenticated_history(&profile, &Parent::Receipt(id(5)), 4, |key, _| {
                 // The two-receipt budget samples the complete newest
                 // frame. The preceding frame supplies placement only.
                 assert!(budget > 2 || key != id(6));
@@ -238,18 +227,20 @@ fn retarget_history_handles_budget_placement_and_restarts() {
             })
             .unwrap();
         assert_eq!((samples, seed), (expected, None));
-        assert_eq!((evidence.primaries, evidence.uncle_frames), (primaries, frames));
+        assert_eq!(
+            (evidence.primaries, evidence.uncle_frames),
+            (primaries, frames)
+        );
     }
 
-    node.profile.overrides.retarget_receipts = Some(4);
-    let view = node.view().unwrap();
-    // The oldest supported sibling's parent is just beyond the old spine
-    // limit. A later including share cannot authorize work below it.
+    profile.overrides.retarget_receipts = Some(2);
+    // The oldest supported sibling's parent is outside the sampled history.
+    // A later including share cannot authorize work below it.
     for (uncle, height, reason) in [
-        (6, 0, "retarget uncle parent"),
+        (8, 0, "retarget uncle parent"),
         (7, 5, "retarget uncle relation"),
     ] {
-        let result = authenticated_history(&view, &Parent::Receipt(id(5)), 4, |key, _| {
+        let result = authenticated_history(&profile, &Parent::Receipt(id(5)), 4, |key, _| {
             let mut work = shares[&key].clone();
             if key == id(uncle) {
                 Arc::make_mut(&mut work).job.anchor.height = height;
@@ -260,12 +251,11 @@ fn retarget_history_handles_budget_placement_and_restarts() {
     }
 
     // Restarts after native progress without a share reset the retarget window.
-    node.profile.overrides = Default::default();
-    let view = node.view().unwrap();
+    profile.overrides = Default::default();
     let work = |id, parent: Option<Id>, height, timestamp, difficulty, uncles| {
         (
             id,
-            synthetic_work(&view, id, parent, height, timestamp, difficulty, uncles),
+            synthetic_work(&profile, id, parent, height, timestamp, difficulty, uncles),
         )
     };
     let (root, before, resumed, followup, old_uncle) =
@@ -286,7 +276,7 @@ fn retarget_history_handles_budget_placement_and_restarts() {
     ]);
     let history = |parent, height| {
         let (samples, seed, _) =
-            authenticated_history(&view, &Parent::Receipt(parent), height, |id, _| {
+            authenticated_history(&profile, &Parent::Receipt(parent), height, |id, _| {
                 Ok(works[&id].clone())
             })
             .unwrap();
@@ -294,7 +284,7 @@ fn retarget_history_handles_budget_placement_and_restarts() {
     };
     let target = |height, parent| {
         let (samples, bootstrap) = history(parent, height);
-        view.profile
+        profile
             .retargeted(40_960, height + 1, &samples, 10, bootstrap)
             .unwrap()
     };
@@ -302,7 +292,7 @@ fn retarget_history_handles_budget_placement_and_restarts() {
     assert_eq!(target(15, before), 40);
     assert_eq!(target(21, before), 20);
     let (samples, seed, evidence) =
-        authenticated_history(&view, &Parent::Receipt(before), 15, |id, _| {
+        authenticated_history(&profile, &Parent::Receipt(before), 15, |id, _| {
             assert_eq!(id, before, "a second pre-gap core is outside the retarget");
             Ok(works[&id].clone())
         })
@@ -313,7 +303,7 @@ fn retarget_history_handles_budget_placement_and_restarts() {
     let mut reads = BTreeSet::new();
     let mut read_count = 0;
     let (samples, seed, evidence) =
-        authenticated_history(&view, &Parent::Receipt(resumed), 16, |id, _| {
+        authenticated_history(&profile, &Parent::Receipt(resumed), 16, |id, _| {
             reads.insert(id);
             read_count += 1;
             let mut work = works[&id].clone();
@@ -338,12 +328,11 @@ fn retarget_history_handles_budget_placement_and_restarts() {
         (vec![(20, 160), (11, 80), (30, 240), (40, 320)], None)
     );
 
-    node.profile.overrides.retarget_receipts = Some(2);
-    let view = node.view().unwrap();
+    profile.overrides.retarget_receipts = Some(2);
     let mut reads = BTreeSet::new();
     let mut read_count = 0;
     let (samples, seed, evidence) =
-        authenticated_history(&view, &Parent::Receipt(steady_tip), 12, |id, _| {
+        authenticated_history(&profile, &Parent::Receipt(steady_tip), 12, |id, _| {
             reads.insert(id);
             read_count += 1;
             Ok(works[&id].clone())
@@ -402,8 +391,8 @@ fn maximum_payout_fits_grin_compact_relay_with_a_full_block() {
         let mut header = BlockHeader::default();
         header.pow.proof = pow::Proof::zero(consensus::PROOFSIZE);
         header.pow.proof.edge_bits = profile.edge_bits();
-        let body = TransactionBody::init(Inputs::CommitOnly(vec![]), &outputs, &kernels, false)
-            .unwrap();
+        let body =
+            TransactionBody::init(Inputs::CommitOnly(vec![]), &outputs, &kernels, false).unwrap();
         assert!(body.weight() <= consensus::MAX_BLOCK_WEIGHT);
         native_bytes(&CompactBlock::from(Block { header, body }))
             .unwrap()

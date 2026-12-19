@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    consensus::Validator,
+    consensus::{EvalState, Validator},
     limits::Limits,
     node::Node,
     objects::{Kind, Source},
@@ -52,12 +52,17 @@ fn source(chain: Arc<Chain>, path: &Path, lifetime: u64) -> (Node, Signer, Walle
     (node, signer, wallet)
 }
 
-fn validator<'a, 'v>(store: &'a Store, view: &'a View<'v>) -> Validator<'a, 'v, Store> {
+fn validator<'a, 'v>(
+    store: &'a Store,
+    view: &'a View<'v>,
+    state: &'a mut EvalState,
+) -> Validator<'a, 'v, Store> {
     Validator::bounded(
         store,
         view,
         Limits::default(),
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        state,
     )
 }
 
@@ -85,8 +90,7 @@ fn partial_native_segments_defer_body_state_reads() {
     let view = View::pin(&restored, node.profile.clone(), 0).unwrap();
     let commitment = first.outputs()[0].commitment();
     let groups = [(&view.head, std::slice::from_ref(&commitment))];
-    let mut history = OutputHistory::default();
-    assert_eq!(view.unspent_groups(&groups, &mut history).unwrap(), [true]);
+    assert_eq!(view.unspent_groups(&groups).unwrap(), [true]);
     view.candidate(&second).unwrap();
 
     // PIBD appends authenticated kernel data before it installs the body
@@ -126,7 +130,7 @@ fn partial_native_segments_defer_body_state_reads() {
         second.header.kernel_mmr_size
     );
     assert!(matches!(
-        view.unspent_groups(&groups, &mut history),
+        view.unspent_groups(&groups),
         Err(Error::NativeUnavailable(_))
     ));
     assert!(matches!(
@@ -221,7 +225,9 @@ fn snapshot_bootstrap_cold_validation_requires_the_full_nested_finance_horizon()
     ] {
         let view = source.view().unwrap();
         // Each validation starts with empty facts, including on the full source.
-        let expected = validator(&source.store, &view).evaluate(tip).unwrap();
+        let expected = validator(&source.store, &view, &mut EvalState::default())
+            .evaluate(tip)
+            .unwrap();
         let mut keys = expected.required.clone();
         let inventories: Vec<Inventory> = keys
             .iter()
@@ -256,16 +262,16 @@ fn snapshot_bootstrap_cold_validation_requires_the_full_nested_finance_horizon()
             cold.unspent_many(&anchor(archive_height - 1), &[]),
             Err(Error::NativeUnavailable(_))
         ));
-        let result = validator(&store, &cold).evaluate(tip);
+        let result = validator(&store, &cold, &mut EvalState::default()).evaluate(tip);
         if succeeds {
             let actual = result.unwrap();
             assert_eq!(actual.tip, expected.tip);
             assert_eq!(actual.required, expected.required);
             let parent = Parent::Receipt(tip);
-            let expected_payout = validator(&source.store, &view)
+            let expected_payout = validator(&source.store, &view, &mut EvalState::default())
                 .plan(&parent, &view.head, 0)
                 .unwrap();
-            let actual_payout = validator(&store, &cold)
+            let actual_payout = validator(&store, &cold, &mut EvalState::default())
                 .plan(&parent, &cold.head, 0)
                 .unwrap();
             assert_eq!(actual_payout.record, expected_payout.record);
