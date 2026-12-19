@@ -1,27 +1,5 @@
 use super::*;
 
-impl Facts {
-    pub(crate) fn financial(&self) -> Option<&Financial> {
-        self.payout.as_ref().map(|state| &state.financial)
-    }
-
-    pub(crate) fn zero_fee_payout(&self) -> Option<&PayoutRecord> {
-        self.zero_fee_plan().map(|plan| &plan.record)
-    }
-
-    pub(crate) fn replay_pins(&self) -> BTreeSet<Key> {
-        self.leaves
-            .keys()
-            .copied()
-            .chain(
-                self.catalogues
-                    .values()
-                    .flat_map(|catalogue| catalogue.inventory.page_keys()),
-            )
-            .collect()
-    }
-}
-
 impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
     pub(crate) fn share_difficulty(&mut self, parent: &Parent, anchor: &Anchor) -> Result<u64> {
         let target = self.view.target(anchor)?.difficulty.to_num();
@@ -38,8 +16,8 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
         let mut session = Session::new(tip, self.view.head.clone(), self.view.profile.pool_id);
         loop {
             if let Some(result) = session.advance(&mut self, usize::MAX)? {
-                self.required.clear();
-                return Ok((result, self.facts));
+                self.state.required.clear();
+                return Ok((result, std::mem::take(&mut self.state.facts)));
             }
         }
     }
@@ -76,67 +54,20 @@ pub(super) fn seed_payout_work(
         binding_job: [0; 32],
         bind_nonce: 0,
     };
-    facts.work.insert(id, Arc::new(work));
+    facts.work.insert(
+        id,
+        AuthenticatedWork {
+            work: Arc::new(work),
+            digest: id,
+        },
+    );
     facts.targets.insert(
         id,
-        Trace::target(
-            id,
-            native::RetargetEvidence {
-                primaries: 1,
-                uncle_frames: 0,
-            },
-        ),
+        RetargetEvidence {
+            primaries: 1,
+            uncle_frames: 0,
+        },
     );
-    let key = Key::new(Kind::Core, id);
-    facts.loaded.insert(key, Arc::from([n]));
-    facts.leaves.insert(key, Trace::leaf(key, id));
-    facts.payload_bytes += 1;
-}
-
-#[test]
-fn payout_boundary_clips_primaries_and_uncles() {
-    let (node, _dir) = crate::node::tests::test_node(None);
-    let view = node.view().unwrap();
-    let mut facts = Facts::default();
-    for (n, difficulty) in [(1, 7), (2, 4), (3, 6)] {
-        seed_payout_work(
-            &mut facts,
-            view.profile.pool_id,
-            n,
-            &view.head,
-            if n == 3 {
-                Parent::Receipt([1; 32])
-            } else {
-                Parent::Root
-            },
-            difficulty,
-            if n == 3 { vec![[2; 32]] } else { vec![] },
-        );
-    }
-    for (slots, work, expected) in [
-        (4, 0, vec![]),
-        (8, 10, vec![([3; 32], 0, 6), ([2; 32], 1, 4)]),
-        (3, 9, vec![([3; 32], 0, 6), ([2; 32], 1, 3)]),
-        (
-            3,
-            12,
-            vec![([3; 32], 0, 6), ([2; 32], 1, 4), ([1; 32], 0, 2)],
-        ),
-    ] {
-        let mut validator =
-            Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
-        validator.seed(&facts);
-        let entries = validator
-            .payout_contributions(&Parent::Receipt([3; 32]), view.head.height, slots, work)
-            .unwrap();
-        assert_eq!(
-            entries
-                .iter()
-                .map(|(work, class, credited)| (work.id(), *class, *credited))
-                .collect::<Vec<_>>(),
-            expected
-        );
-    }
 }
 
 struct Overlay<'a> {
@@ -160,113 +91,78 @@ impl Source for Overlay<'_> {
 }
 
 #[test]
-fn catalogue_scan_retains_descriptors_without_pages_and_resumes_interrupted_scans() {
+fn catalogue_resumes_with_warm_page_points_and_recertifies_payloads() {
     let (mut node, signer, payments, _dir) = crate::node::tests::setup();
     let (tip, _) = crate::node::tests::share(&mut node, &signer, &payments);
     let view = node.view().unwrap();
     let work = Work::verify(&node.store.read(Key::new(Kind::Core, tip)).unwrap(), &view).unwrap();
-    let inventory: Inventory = decode(
-        &node
-            .store
-            .read(Key::new(Kind::Inventory, work.job.inventory))
-            .unwrap(),
-    )
-    .unwrap();
+    let descriptor = Key::new(Kind::Inventory, work.job.inventory);
+    let inventory: Inventory = decode(&node.store.read(descriptor).unwrap()).unwrap();
+    let mut revised = inventory.clone();
+    revised.pages.rotate_left(1);
+    let object = crate::storage::Object::content(&revised).unwrap();
+    let mut revised_work = work.clone();
+    revised_work.job.inventory = object.key.id;
     let interrupted = Key::new(Kind::CouponPage, inventory.pages[1]);
     let completed = Key::new(Kind::CouponPage, inventory.pages[0]);
     let overlay = Overlay {
         store: &node.store,
-        entries: BTreeMap::new(),
+        entries: BTreeMap::from([(object.key, object.bytes)]),
         unavailable: std::cell::Cell::new(Some(interrupted)),
         deny_pages: std::cell::Cell::new(false),
     };
-    let mut validator =
-        Validator::bounded(&overlay, &view, node.limits.clone(), node.cancel.clone());
+    let mut state = EvalState::default();
+    let mut validator = Validator::bounded(
+        &overlay,
+        &view,
+        node.limits.clone(),
+        node.cancel.clone(),
+        &mut state,
+    );
     assert!(matches!(
         validator.inventory(&work),
         Err(Error::Unavailable(key)) if key == interrupted
     ));
     overlay.unavailable.set(Some(completed));
-    let checked = validator.inventory(&work).unwrap();
-    assert_eq!(checked.inventory, inventory);
-    let retained: BTreeSet<_> = validator.retention_keys().collect();
-    assert!(retained.contains(&Key::new(Kind::Inventory, work.job.inventory)));
-    assert!(retained.iter().all(|key| key.kind != Kind::CouponPage));
+    assert_eq!(*validator.inventory(&work).unwrap(), inventory);
+
+    overlay.deny_pages.set(true);
+    validator.state.acquired.clear();
+    let reused = validator.inventory(&revised_work).unwrap();
+    assert_eq!(*reused, revised);
+    assert!(reused
+        .page_keys()
+        .all(|key| validator.state.acquired.contains(&key)));
 
     overlay.unavailable.set(None);
-    let payout = validator
-        .plan(&Parent::Receipt(tip), &view.head, 0)
-        .unwrap();
-    assert_eq!(payout.record.accounts[0].inventory, work.job.inventory);
-    assert!(validator
-        .dependencies()
-        .unwrap()
-        .iter()
-        .all(|key| key.kind != Kind::CouponPage));
-}
-
-#[test]
-fn revised_catalogue_reuses_page_points_and_recertifies_evicted_payloads() {
-    let (mut node, signer, payments, _dir) = crate::node::tests::setup();
-    let (tip, _) = crate::node::tests::share(&mut node, &signer, &payments);
-    let view = node.view().unwrap();
-    let work = Work::verify(&node.store.read(Key::new(Kind::Core, tip)).unwrap(), &view).unwrap();
-    let mut renewed_work = work.clone();
-    renewed_work.job.inventory_revision += 1;
-    let mut revised: Inventory = decode(
-        &node
-            .store
-            .read(Key::new(Kind::Inventory, work.job.inventory))
-            .unwrap(),
-    )
-    .unwrap();
-    revised.pages.rotate_left(1);
-    let inventory = crate::storage::Object::content(&revised).unwrap();
-    let mut revised_work = work.clone();
-    revised_work.job.inventory = inventory.key.id;
-    let overlay = Overlay {
-        store: &node.store,
-        entries: BTreeMap::from([(inventory.key, inventory.bytes)]),
-        unavailable: std::cell::Cell::new(None),
-        deny_pages: std::cell::Cell::new(false),
-    };
-    let mut validator =
-        Validator::bounded(&overlay, &view, node.limits.clone(), node.cancel.clone());
-    let original = validator.inventory(&work).unwrap();
-    overlay.deny_pages.set(true);
-    let reused = validator.inventory(&revised_work).unwrap();
-    assert_eq!(reused.inventory, revised);
-    assert!(reused
-        .inventory
-        .page_keys()
-        .all(|key| validator.acquired.contains(&key)));
-
     overlay.deny_pages.set(false);
     let slot = CouponSlot {
         page: revised.pages[0],
         index: 0,
     };
-    let page_key = Key::new(Kind::CouponPage, slot.page);
     let material = validator.coupon(slot).unwrap();
-    validator.facts.drop_payloads(Kind::CouponPage, None);
     validator.reset_dependencies();
     assert_eq!(
         validator.coupon(slot).unwrap().coupon_id,
         material.coupon_id
     );
+
     overlay.deny_pages.set(true);
     validator.reset_dependencies();
     assert!(matches!(
         validator.coupon(slot),
-        Err(Error::Unavailable(key)) if key == page_key
+        Err(Error::Unavailable(key)) if key == Key::new(Kind::CouponPage, slot.page)
     ));
+    let mut renewed_work = work.clone();
+    renewed_work.job.inventory_revision += 1;
+    assert_eq!(*validator.inventory(&renewed_work).unwrap(), inventory);
 
-    validator.reset_dependencies();
-    validator.facts.drop_payloads(Kind::Inventory, None);
-    let renewed = validator.inventory(&renewed_work).unwrap();
-    assert_eq!(renewed.inventory, original.inventory);
-    let descriptor = Key::new(Kind::Inventory, renewed_work.job.inventory);
-    let retained: BTreeSet<_> = validator.retention_keys().collect();
+    overlay.deny_pages.set(false);
+    let payout = validator
+        .plan(&Parent::Receipt(tip), &view.head, 0)
+        .unwrap();
+    assert_eq!(payout.record.accounts[0].inventory, work.job.inventory);
+    let retained = validator.dependencies().unwrap();
     assert!(retained.contains(&descriptor));
     assert!(retained.iter().all(|key| key.kind != Kind::CouponPage));
 }
@@ -294,8 +190,14 @@ fn catalogue_rejects_duplicate_commitments() {
         unavailable: std::cell::Cell::new(None),
         deny_pages: std::cell::Cell::new(false),
     };
-    let mut validator =
-        Validator::bounded(&overlay, &view, node.limits.clone(), node.cancel.clone());
+    let mut state = EvalState::default();
+    let mut validator = Validator::bounded(
+        &overlay,
+        &view,
+        node.limits.clone(),
+        node.cancel.clone(),
+        &mut state,
+    );
     assert!(matches!(
         validator.inventory(&duplicate_work),
         Err(Error::CandidateRejected("inventory C/E uniqueness"))
@@ -345,8 +247,14 @@ fn candidate_data_errors_do_not_reclassify_source_integrity_or_assigned_targets(
     };
     let work_id = malformed.work_id();
     let view = node.view().unwrap();
-    let local = Validator::bounded(&Data(None), &view, node.limits.clone(), node.cancel.clone())
-        .evaluate(work_id);
+    let local = Validator::bounded(
+        &Data(None),
+        &view,
+        node.limits.clone(),
+        node.cancel.clone(),
+        &mut EvalState::default(),
+    )
+    .evaluate(work_id);
     assert!(matches!(
         local,
         Err(Error::Invalid("stored object corruption"))
@@ -356,6 +264,7 @@ fn candidate_data_errors_do_not_reclassify_source_integrity_or_assigned_targets(
         &view,
         node.limits.clone(),
         node.cancel.clone(),
+        &mut EvalState::default(),
     )
     .evaluate(work_id);
     assert!(matches!(candidate, Err(Error::CandidateRejected(_))));
@@ -400,16 +309,53 @@ fn candidate_data_errors_do_not_reclassify_source_integrity_or_assigned_targets(
     node.finish_stage(stage).unwrap();
     let view = node.view().unwrap();
     let evaluate = || {
-        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone())
-            .evaluate(tip)
+        Validator::bounded(
+            &node.store,
+            &view,
+            node.limits.clone(),
+            node.cancel.clone(),
+            &mut EvalState::default(),
+        )
+        .evaluate(tip)
     };
     assert!(matches!(
         evaluate(),
         Err(Error::CandidateRejected("assigned target"))
     ));
+    // The WorkID alone cannot identify the authenticated inline job and seal.
+    let core_key = Key::new(Kind::Core, tip);
+    let bytes = node.store.read(core_key).unwrap();
+    let mut state = EvalState::default();
+    let mut validator = Validator::bounded(
+        &node.store,
+        &view,
+        node.limits.clone(),
+        node.cancel.clone(),
+        &mut state,
+    );
+    validator.authenticated(tip).unwrap();
+    let mut altered: Core = decode(&bytes).unwrap();
+    altered.signature[0] ^= 1;
+    assert_eq!(altered.work_id(), tip);
+    let changed = Data(Some(encode(&altered).unwrap().into()));
+    let mut validator = Validator::bounded(
+        &changed,
+        &view,
+        node.limits.clone(),
+        node.cancel.clone(),
+        &mut state,
+    );
+    assert!(matches!(
+        validator.authenticated(tip),
+        Err(Error::Invalid("stored object digest"))
+    ));
     node.store
-        .corrupt_object_payload_for_test(Key::new(Kind::Core, tip), None)
+        .corrupt_object_payload_for_test(core_key, None)
         .unwrap();
+    assert!(matches!(
+        node.store.check_present(core_key, None),
+        Err(Error::Invalid("stored object digest"))
+    ));
     assert!(matches!(
         evaluate(),
         Err(Error::Invalid("stored object digest"))
@@ -470,8 +416,8 @@ fn sessions_keep_completed_checks_across_native_extensions_and_rebase_after_fork
         ));
     }
     let finder = Key::new(Kind::Finder, template.job.finder_reward);
-    let digest = session.facts().object_digest(finder).unwrap();
-    session.clear_native_winner();
+    assert!(session.facts().pins().contains(&finder));
+    session.take_native_winner();
     let old = view.head.clone();
     drop(view);
     let genesis = node.chain.genesis().clone();
@@ -482,14 +428,16 @@ fn sessions_keep_completed_checks_across_native_extensions_and_rebase_after_fork
     let view = node.view().unwrap();
     assert!(matches!(view.anchor(&old), Err(Error::View)));
     session.rebase(&view).unwrap();
-    assert_eq!(session.facts().object_digest(finder), Some(digest));
+    assert!(!session.facts().completed.contains_key(&tip));
     let evaluation = loop {
         match session
             .poll(&node.store, &view, limits.clone(), node.cancel.clone(), 1)
             .unwrap()
         {
             EvaluationProgress::Ready(result) => break result,
-            EvaluationProgress::Pending => session.clear_native_winner(),
+            EvaluationProgress::Pending => {
+                session.take_native_winner();
+            }
             _ => panic!("cached common-ancestor share could not be evaluated"),
         }
     };

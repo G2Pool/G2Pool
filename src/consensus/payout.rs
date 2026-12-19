@@ -1,26 +1,5 @@
 use super::*;
 
-pub(super) struct PayoutInputs {
-    parent: Parent,
-    anchor: Anchor,
-    work_limit: u128,
-    profile: native::Profile,
-    checked_at: i64,
-    entries: Vec<(Arc<Work>, u8, u128)>,
-    ancestry: Vec<Arc<Trace>>,
-    inventories: Vec<Arc<CheckedInventory>>,
-}
-
-impl PayoutInputs {
-    pub(super) fn checked_inventories(&self) -> usize {
-        self.inventories.len()
-    }
-
-    pub(super) fn unchecked_entries(&self) -> &[(Arc<Work>, u8, u128)] {
-        &self.entries[self.inventories.len()..]
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PayoutRecord {
     pub anchor: Anchor,
@@ -169,10 +148,10 @@ impl<S: Source> Validator<'_, '_, S> {
     ) -> Result<CouponVerdict> {
         let (output, kernel) = (&material.output, &material.kernel);
         let key = (slot, owner, epoch.height, epoch.hash, value);
-        if let Some(verdict) = self.facts.coupons.get(&key) {
+        if let Some(verdict) = self.state.facts.coupons.get(&key) {
             return Ok(*verdict);
         }
-        self.budget.check()?;
+        self.state.budget().check()?;
         let verdict = if !native::coupon_amount_valid(output, kernel, value)? {
             CouponVerdict::WrongAmount
         } else if !output.is_coinbase() || !kernel.is_coinbase() {
@@ -199,7 +178,7 @@ impl<S: Source> Validator<'_, '_, S> {
                 _ => CouponVerdict::InvalidKernel,
             }
         };
-        self.facts.coupons.insert(key, verdict);
+        self.state.facts.coupons.insert(key, verdict);
         Ok(verdict)
     }
 
@@ -215,12 +194,9 @@ impl<S: Source> Validator<'_, '_, S> {
                 .ok_or(Error::Invalid("overpayment"))?;
             return Ok(financial);
         }
-        let trace_start = self.traces.len();
+        self.keys.clear();
         let target = self.view.target(anchor)?.difficulty.to_num();
         let (difficulty, evidence) = self.share_difficulty_at(parent, anchor.height, target)?;
-        if let Parent::Receipt(id) = parent {
-            self.traces.push(Trace::history(*id, evidence));
-        }
         let mut record = PayoutRecord {
             anchor: anchor.clone(),
             parent: parent.clone(),
@@ -241,10 +217,10 @@ impl<S: Source> Validator<'_, '_, S> {
         )?;
         record.paid = subsidy - record.finder;
         let mut financial = Financial { record, coupons };
-        let trace = Trace::join(self.traces[trace_start..].iter().cloned());
-        self.facts.payout = Some(Arc::new(PayoutState {
+        self.state.facts.payout = Some(Arc::new(PayoutState {
             financial: financial.clone(),
-            trace,
+            keys: std::mem::take(&mut self.keys),
+            retarget: evidence,
             checked_at: self.view.now,
         }));
         financial.record.finder = reward - financial.record.paid;
@@ -275,86 +251,22 @@ impl<S: Source> Validator<'_, '_, S> {
         Ok(settlement)
     }
 
-    fn cached_plan(&mut self, parent: &Parent, anchor: &Anchor) -> Result<Option<Arc<PayoutState>>> {
-        self.view.anchor(anchor)?;
-        let state = self.facts.payout.clone().filter(|state| {
+    fn cached_plan(
+        &mut self,
+        parent: &Parent,
+        anchor: &Anchor,
+    ) -> Result<Option<Arc<PayoutState>>> {
+        let state = self.state.facts.payout.clone().filter(|state| {
             self.reuse_plans
                 && state.financial.record.parent == *parent
                 && state.financial.record.anchor == *anchor
         });
         if let Some(state) = &state {
-            self.require(&state.trace)?;
+            self.view.anchor(anchor)?;
+            self.require_history(parent, state.retarget)?;
+            self.require_keys(&state.keys)?;
         }
         Ok(state)
-    }
-
-    fn payout_inputs(
-        &mut self,
-        parent: &Parent,
-        anchor: &Anchor,
-        work_limit: u128,
-    ) -> Result<PayoutInputs> {
-        let mark = self.traces.len();
-        let mut inputs = match self.payout_inputs.take().filter(|inputs| {
-            inputs.parent == *parent
-                && inputs.anchor == *anchor
-                && inputs.work_limit == work_limit
-                && inputs.profile == self.view.profile
-                && inputs.checked_at <= self.view.now
-        }) {
-            Some(inputs) => inputs,
-            None => {
-                let entries = self.payout_contributions(
-                    parent,
-                    anchor.height,
-                    self.view.profile.receipt_window().saturating_sub(1),
-                    work_limit,
-                )?;
-                PayoutInputs {
-                    parent: parent.clone(),
-                    anchor: anchor.clone(),
-                    work_limit,
-                    profile: self.view.profile.clone(),
-                    checked_at: self.view.now,
-                    ancestry: Vec::new(),
-                    inventories: Vec::with_capacity(entries.len()),
-                    entries,
-                }
-            }
-        };
-        let inventory_mark = self.traces.len();
-        let result = inputs.entries[inputs.inventories.len()..]
-            .iter()
-            .try_for_each(|(work, _, _)| {
-                self.budget.check()?;
-                let inventory = self.inventory(work)?;
-                let birth = work.job().anchor.height;
-                let expires = birth
-                    .checked_add(self.view.profile.lifetime())
-                    .ok_or(Error::Invalid("expiry overflow"))?;
-                if !(birth <= anchor.height && anchor.height < expires) {
-                    return Err(Error::Invalid("receipt payout expiry"));
-                }
-                inputs.inventories.push(inventory);
-                Ok(())
-            });
-        self.traces.truncate(inventory_mark);
-        if let Err(error) = result {
-            if matches!(
-                error,
-                Error::Unavailable(_) | Error::EvaluationTime | Error::NativeUnavailable(_)
-            ) {
-                inputs.ancestry.extend(self.traces.drain(mark..));
-                self.payout_inputs = Some(inputs);
-            }
-            return Err(error);
-        }
-        // The session keeps the required keys and validated facts while
-        // awaiting bytes. Restore this payout's trace for its own certificate.
-        self.traces.append(&mut inputs.ancestry);
-        self.traces
-            .extend(inputs.inventories.iter().map(|facts| facts.trace.clone()));
-        Ok(inputs)
     }
 
     /// Emit payable coupons in account and denomination order. Return the
@@ -368,17 +280,25 @@ impl<S: Source> Validator<'_, '_, S> {
         mut pay: impl FnMut(Point, u64, Output, TxKernel),
     ) -> Result<u64> {
         let current = u128::from(difficulty.min(target));
-        let inputs = self.payout_inputs(
+        let contributions = self.payout_contributions(
             parent,
-            anchor,
+            anchor.height,
+            self.view.profile.receipt_window().saturating_sub(1),
             self.view.profile.payout_work_limit(target) - current,
         )?;
         let units = self.view.profile.unit_budget();
         let mut accounts: BTreeMap<Point, AccountAllocation> = BTreeMap::new();
         let mut primary_owner = None;
-        for ((w, class, credited), inventory) in inputs.entries.into_iter().zip(inputs.inventories)
-        {
-            self.budget.check()?;
+        for (w, class, credited) in contributions {
+            self.state.budget().check()?;
+            let inventory = self.inventory(&w)?;
+            let birth = w.job().anchor.height;
+            let expires = birth
+                .checked_add(self.view.profile.lifetime())
+                .ok_or(Error::Invalid("expiry overflow"))?;
+            if !(birth <= anchor.height && anchor.height < expires) {
+                return Err(Error::Invalid("receipt payout expiry"));
+            }
             if let Some(report) = &mut report {
                 report.receipts.push(ReceiptRow {
                     work_id: w.id,
@@ -418,7 +338,7 @@ impl<S: Source> Validator<'_, '_, S> {
                 if allocation.units & (1 << row) == 0 {
                     continue;
                 }
-                let slots = allocation.inventory.inventory.row_slots(row).collect();
+                let slots = allocation.inventory.row_slots(row).collect();
                 rows.push(((owner, row), slots));
             }
         }
@@ -426,7 +346,8 @@ impl<S: Source> Validator<'_, '_, S> {
             let commitments = coupons
                 .iter()
                 .map(|slot| {
-                    self.facts
+                    self.state
+                        .facts
                         .coupon_pages
                         .get(&slot.page)
                         .and_then(|points| points.get(slot.index))
@@ -434,11 +355,11 @@ impl<S: Source> Validator<'_, '_, S> {
                         .ok_or(Error::Invalid("missing verified coupon point"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            self.historical_unspent_many(anchor, &commitments)?;
-            commitments
+            self.historical_unspent_points(commitments.iter().copied().map(|key| (anchor, key)))?;
+            Ok(commitments
                 .iter()
-                .map(|commitment| self.historical_unspent(anchor, *commitment))
-                .collect()
+                .map(|key| self.state.facts.historical[&(anchor.height, anchor.hash, key.0)])
+                .collect())
         })?;
         let mut selected = selected
             .into_iter()
@@ -461,45 +382,44 @@ impl<S: Source> Validator<'_, '_, S> {
                 ..
             } = allocation;
             let birth = &receipt.job().anchor;
-            let epoch = &inventory.inventory.epoch;
+            let epoch = &inventory.epoch;
             let mut outcomes = Vec::new();
             for row in 0..self.view.profile.coupon_rows() {
                 if allocated & (1 << row) == 0 {
                     continue;
                 }
                 let value = self.view.profile.face(row)?;
-                let (selected, verdict) =
-                    if let Some((leaf, slot, material)) = selected.remove(&(owner, row)) {
-                        self.budget.check()?;
-                        let (output, kernel) = (&material.output, &material.kernel);
-                        let verdict =
-                            if self.historical_unspent(birth, output.commitment())? {
-                                CouponVerdict::PresentAtBirth
-                            } else {
-                                let intrinsic =
-                                    self.coupon_check(slot, &material, owner, epoch, value)?;
-                                if intrinsic != CouponVerdict::Payable {
-                                    intrinsic
-                                } else if cs.contains(&output.commitment().0) {
-                                    CouponVerdict::DuplicateCommitment
-                                } else if es.contains(&kernel.excess.0) {
-                                    CouponVerdict::DuplicateExcess
-                                } else {
-                                    CouponVerdict::Payable
-                                }
-                            };
-                        if verdict == CouponVerdict::Payable {
-                            cs.insert(output.commitment().0);
-                            es.insert(kernel.excess.0);
-                            remaining = remaining
-                                .checked_sub(value)
-                                .ok_or(Error::Invalid("overpayment"))?;
-                            pay(owner, value, *output, *kernel);
-                        }
-                        (Some((leaf, material.coupon_id)), verdict)
+                let (selected, verdict) = if let Some((leaf, slot, material)) =
+                    selected.remove(&(owner, row))
+                {
+                    self.state.budget().check()?;
+                    let (output, kernel) = (&material.output, &material.kernel);
+                    let verdict = if self.historical_unspent(birth, output.commitment())? {
+                        CouponVerdict::PresentAtBirth
                     } else {
-                        (None, CouponVerdict::Exhausted)
+                        let intrinsic = self.coupon_check(slot, &material, owner, epoch, value)?;
+                        if intrinsic != CouponVerdict::Payable {
+                            intrinsic
+                        } else if cs.contains(&output.commitment().0) {
+                            CouponVerdict::DuplicateCommitment
+                        } else if es.contains(&kernel.excess.0) {
+                            CouponVerdict::DuplicateExcess
+                        } else {
+                            CouponVerdict::Payable
+                        }
                     };
+                    if verdict == CouponVerdict::Payable {
+                        cs.insert(output.commitment().0);
+                        es.insert(kernel.excess.0);
+                        remaining = remaining
+                            .checked_sub(value)
+                            .ok_or(Error::Invalid("overpayment"))?;
+                        pay(owner, value, *output, *kernel);
+                    }
+                    (Some((leaf, material.coupon_id)), verdict)
+                } else {
+                    (None, CouponVerdict::Exhausted)
+                };
                 if report.is_some() {
                     outcomes.push(Outcome {
                         row,

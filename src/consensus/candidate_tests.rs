@@ -1,5 +1,6 @@
 use super::*;
 use crate::{mining::Template, node::Node, storage::Object, wallet::Signer};
+use grin_core::core::hash::Hash;
 
 #[test]
 fn reconstructed_winner_rejects_a_transaction_offset_mismatch() {
@@ -28,17 +29,18 @@ fn reconstructed_winner_rejects_a_transaction_offset_mismatch() {
         template.material.push(object);
     });
     let (tip, objects) = mine_winning_template(&mut template);
-    let staged = node
-        .prepare_staging(objects, crate::node::StageOrigin::Local)
-        .unwrap()
-        .unwrap()
-        .run()
-        .unwrap();
+    let staged = node.prepare_staging(objects, crate::node::StageOrigin::Local).unwrap().unwrap().run().unwrap();
     node.finish_stage(staged).unwrap();
 
     let view = node.view().unwrap();
-    let mut validator =
-        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+    let mut state = EvalState::default();
+    let mut validator = Validator::bounded(
+        &node.store,
+        &view,
+        node.limits.clone(),
+        node.cancel.clone(),
+        &mut state,
+    );
     assert!(matches!(
         validator.full_check(tip),
         Err(Error::CandidateRejected("transaction offset"))
@@ -99,17 +101,18 @@ fn losing_share_rejects_inflated_finder_fees_without_matching_hidden_kernels() {
     );
 
     let (tip, objects) = mine_losing_template(&mut template);
-    let staged = node
-        .prepare_staging(objects, crate::node::StageOrigin::Local)
-        .unwrap()
-        .unwrap()
-        .run()
-        .unwrap();
+    let staged = node.prepare_staging(objects, crate::node::StageOrigin::Local).unwrap().unwrap().run().unwrap();
     node.finish_stage(staged).unwrap();
 
     let view = node.view().unwrap();
-    let mut validator =
-        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+    let mut state = EvalState::default();
+    let mut validator = Validator::bounded(
+        &node.store,
+        &view,
+        node.limits.clone(),
+        node.cancel.clone(),
+        &mut state,
+    );
     assert!(matches!(
         validator.full_check(tip),
         Err(Error::CandidateRejected("finder reward"))
@@ -164,12 +167,7 @@ fn stage_losing_share_with_hidden_kernel(
         &[hidden],
     );
     let (tip, objects) = mine_losing_template(template);
-    let staged = node
-        .prepare_staging(objects, crate::node::StageOrigin::Local)
-        .unwrap()
-        .unwrap()
-        .run()
-        .unwrap();
+    let staged = node.prepare_staging(objects, crate::node::StageOrigin::Local).unwrap().unwrap().run().unwrap();
     node.finish_stage(staged).unwrap();
     tip
 }
@@ -215,12 +213,15 @@ fn losing_share_checks_nrd_against_its_native_parent() {
     let _nrd = NrdEnabled::new();
     let (mut node, signer, payments, _dir) = setup_with_difficulty(Some(10_240));
     let first_key = 96_600;
+    // NRD activates at header version 4, the third testing hard fork.
+    let activation = 3 * grin_core::consensus::TESTING_HARD_FORK_INTERVAL;
+    let spend_key = first_key + u32::try_from(activation - 1).unwrap();
     let mut parent = node.chain.head_header().unwrap();
-    for key in first_key..first_key + 8 {
+    for key in first_key..spend_key {
         parent = mine_kernel_test_block(&node, &parent, key, &[]);
     }
     let tx = transfer_with_shared_excess(first_key, nrd_features(2));
-    mine_kernel_test_block(&node, &parent, first_key + 8, &[tx]);
+    mine_kernel_test_block(&node, &parent, spend_key, &[tx]);
 
     for relative_height in [1, 2] {
         let mut template =
@@ -235,8 +236,14 @@ fn losing_share_checks_nrd_against_its_native_parent() {
         .unwrap();
         let tip = stage_losing_share_with_hidden_kernel(&mut node, &signer, &mut template, hidden);
         let view = node.view().unwrap();
-        let mut validator =
-            Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+        let mut state = EvalState::default();
+        let mut validator = Validator::bounded(
+            &node.store,
+            &view,
+            node.limits.clone(),
+            node.cancel.clone(),
+            &mut state,
+        );
         if relative_height == 1 {
             assert!(matches!(validator.full_check(tip), Ok(None)));
         } else {
@@ -301,16 +308,17 @@ fn mined_template_preserves_grin_kernels_with_shared_excess() {
     assert_ne!(kernels[0], kernels[1]);
     let mut template = prepare_template(&mut node, &signer, &payments, tx).unwrap();
     let (tip, objects) = mine_winning_template(&mut template);
-    let staged = node
-        .prepare_staging(objects, crate::node::StageOrigin::Local)
-        .unwrap()
-        .unwrap()
-        .run()
-        .unwrap();
+    let staged = node.prepare_staging(objects, crate::node::StageOrigin::Local).unwrap().unwrap().run().unwrap();
     node.finish_stage(staged).unwrap();
     let view = node.view().unwrap();
-    let mut validator =
-        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+    let mut state = EvalState::default();
+    let mut validator = Validator::bounded(
+        &node.store,
+        &view,
+        node.limits.clone(),
+        node.cancel.clone(),
+        &mut state,
+    );
     let reconstructed = validator.full_check(tip).unwrap().expect("native winner");
     assert!(kernels
         .iter()
@@ -322,12 +330,8 @@ fn mined_template_preserves_grin_kernels_with_shared_excess() {
 }
 
 #[test]
-fn binding_rejects_noncanonical_evidence_and_low_finder_kernels() {
-    use crate::node::tests::{mine_template, native_reward_key, prepare_template, setup};
-    use grin_core::{
-        core::KernelFeatures,
-        libtx::{reward, ProofBuilder},
-    };
+fn binding_rejects_noncanonical_evidence() {
+    use crate::node::tests::{mine_template, prepare_template, setup};
 
     let (mut node, signer, payments, _dir) = setup();
     let mut template =
@@ -342,7 +346,7 @@ fn binding_rejects_noncanonical_evidence_and_low_finder_kernels() {
     )
     .unwrap();
     let view = node.view().unwrap();
-    let mut work = Work::verify(&encode(&core).unwrap(), &view).unwrap();
+    Work::verify(&encode(&core).unwrap(), &view).unwrap();
     let verify = |core: &Core| Work::verify(&encode(core).unwrap(), &view);
     let mut changed = core.clone();
     changed.binding_path.0.push([0; 32]);
@@ -355,32 +359,5 @@ fn binding_rejects_noncanonical_evidence_and_low_finder_kernels() {
     assert!(matches!(
         verify(&changed),
         Err(Error::CandidateRejected("binding proof root"))
-    ));
-    let (keys, _) = native_reward_key(96_900);
-    let value = node.profile.subsidy();
-    let (path, kernel) =
-        crate::native::candidate_tests::low_floor_kernel(&keys, value, KernelFeatures::Coinbase);
-    let (output, _) = reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
-    kernel.verify().unwrap();
-    let reward = Object::content(&Reward {
-        output: Blob(native::native_bytes(&output).unwrap()),
-        kernel: Blob(native::native_bytes(&kernel).unwrap()),
-    })
-    .unwrap();
-    work.job.finder_reward = reward.key.id;
-    drop(view);
-    let staged = node
-        .prepare_staging(vec![reward], crate::node::StageOrigin::Local)
-        .unwrap()
-        .unwrap()
-        .run()
-        .unwrap();
-    node.finish_stage(staged).unwrap();
-    let view = node.view().unwrap();
-    let mut validator =
-        Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
-    assert!(matches!(
-        validator.load_finder(&work),
-        Err(Error::CandidateRejected("finder kernel floor"))
     ));
 }

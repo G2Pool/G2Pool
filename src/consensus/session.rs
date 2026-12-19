@@ -14,262 +14,213 @@ pub enum EvaluationProgress {
 }
 
 pub struct Session {
+    state: EvalState,
+    ranking: Ranking,
+    progress: u64,
+}
+
+struct Ranking {
     tip: Id,
     anchor: Anchor,
     pool_id: Id,
     cursor: Option<Id>,
     ranked: bool,
     ledger: Ledger,
-    reuse_index: Option<usize>,
     incremental: bool,
     full: BTreeSet<Id>,
     primary: BTreeSet<Id>,
-    pending: std::collections::VecDeque<Id>,
-    facts: Facts,
-    required: BTreeSet<Key>,
-    budget: Option<Budget>,
-    acquired: BTreeSet<Key>,
-    required_traces: HashSet<TraceId>,
-    history: BTreeMap<Id, (usize, usize)>,
-    payout_inputs: Option<payout::PayoutInputs>,
-    progress: u64,
+    pending: VecDeque<Id>,
     native_winner: Option<NativeWinner>,
-    missing_uncle_frame: Option<Id>,
 }
+
 impl Session {
     pub fn new(tip: Id, anchor: Anchor, pool_id: Id) -> Self {
         Self {
-            tip,
-            ledger: Ledger::default(),
-            anchor,
-            pool_id,
-            cursor: Some(tip),
-            ranked: false,
-            reuse_index: None,
-            incremental: false,
-            full: BTreeSet::new(),
-            primary: BTreeSet::new(),
-            pending: std::collections::VecDeque::new(),
-            facts: Facts::default(),
-            required: BTreeSet::new(),
-            budget: None,
-            acquired: BTreeSet::new(),
-            required_traces: HashSet::new(),
-            history: BTreeMap::new(),
-            payout_inputs: None,
+            state: EvalState::default(),
+            ranking: Ranking {
+                tip,
+                anchor,
+                pool_id,
+                cursor: Some(tip),
+                ranked: false,
+                ledger: Ledger::default(),
+                incremental: false,
+                full: BTreeSet::new(),
+                primary: BTreeSet::new(),
+                pending: VecDeque::new(),
+                native_winner: None,
+            },
             progress: 0,
-            native_winner: None,
-            missing_uncle_frame: None,
         }
     }
     pub(crate) fn seed(&mut self, facts: &Facts) {
-        self.acquired.extend(facts.pins());
-        self.facts = facts.clone();
-        self.facts.catalogue_scan = None;
-        self.payout_inputs = None;
-        if !self.ranked {
-            self.incremental = facts.topology.is_some();
+        self.state.acquired.extend(facts.pins());
+        self.state.facts = facts.clone();
+        if !self.ranking.ranked {
+            self.ranking.incremental = facts.topology.is_some();
         }
     }
+
     pub(crate) fn rebase(&mut self, view: &View<'_>) -> Result<()> {
-        if self.anchor == view.head {
+        let rank = &mut self.ranking;
+        if rank.anchor == view.head {
             return Ok(());
         }
-        if view.extends(&self.anchor)? {
-            // An interrupted historical payout is still anchored to the
-            // same block. Its reuse check includes the anchor and timestamp.
-            if self.ranked {
+        if view.extends(&rank.anchor)? {
+            if rank.ranked {
                 let window = view.profile.receipt_window();
-                let ledger = Arc::make_mut(self.facts.topology.as_mut().expect("ranked topology"));
+                let ledger =
+                    Arc::make_mut(self.state.facts.topology.as_mut().expect("ranked topology"));
                 ledger.trim_for_score(
                     window,
                     view.profile.work_low(view.head.height),
                     view.profile.score_receipt_limit(),
                 );
-                self.full = ledger.full(window, view.profile.finance_low(view.head.height));
-                self.pending.retain(|id| self.full.contains(id));
+                rank.full = ledger.full(window, view.profile.finance_low(view.head.height));
+                rank.pending.retain(|id| rank.full.contains(id));
             }
         } else {
-            self.payout_inputs = None;
-            self.budget = None;
-            let loaded = std::mem::take(&mut self.facts.loaded);
-            let leaves = std::mem::take(&mut self.facts.leaves);
-            let payload_bytes = self.facts.payload_bytes;
-            self.facts = Facts {
-                loaded,
-                leaves,
-                payload_bytes,
-                ..Facts::default()
+            self.state = EvalState {
+                acquired: std::mem::take(&mut self.state.acquired),
+                ..EvalState::default()
             };
-            self.cursor = Some(self.tip);
-            self.ranked = false;
-            self.ledger = Ledger::default();
-            self.reuse_index = None;
-            self.incremental = false;
-            self.full.clear();
-            self.primary.clear();
-            self.pending.clear();
-            self.required.clear();
-            self.required_traces.clear();
-            self.history.clear();
+            rank.cursor = Some(rank.tip);
+            rank.ranked = false;
+            rank.ledger = Ledger::default();
+            rank.incremental = false;
+            rank.full.clear();
+            rank.primary.clear();
+            rank.pending.clear();
         }
-        self.anchor = view.head.clone();
+        rank.anchor = view.head.clone();
         Ok(())
     }
+
     pub(crate) fn facts(&self) -> Facts {
-        self.facts.clone()
+        self.state.facts.clone()
     }
     pub(crate) fn tip_anchor(&self) -> Option<&Anchor> {
-        self.facts.work(self.tip).map(|work| &work.job().anchor)
+        self.state
+            .facts
+            .work(self.ranking.tip)
+            .map(|work| &work.job().anchor)
     }
     pub(crate) fn acquiring_lineage(&self) -> bool {
-        !self.ranked && self.tip_anchor().is_some() && self.missing_uncle_frame.is_none()
+        !self.ranking.ranked
+            && self.tip_anchor().is_some()
+            && self.state.missing_uncle_frame.is_none()
     }
-    pub(crate) fn lineage_prerequisites<'a>(
-        &'a self,
+    pub(crate) fn prefetch_keys(
+        &self,
+        source: &impl Source,
         profile: &native::Profile,
-        batch: &'a native::VerifiedCores,
-    ) -> impl Iterator<Item = Key> + 'a {
-        let low = profile.finance_low(self.anchor.height);
-        batch
-            .ids()
-            .filter_map(|id| self.facts.work(id))
-            .filter(move |work| work.job().anchor.height >= low)
-            .flat_map(|work| work.job().ordinary_dependencies())
-    }
-    pub(crate) fn related_dependencies(
-        &self,
         missing: Key,
-        jobs: usize,
-    ) -> impl Iterator<Item = Key> + '_ {
-        let uncles = self
-            .missing_uncle_frame
-            .and_then(|frame| self.facts.work(frame))
-            .map(|work| &work.job().uncles.0)
-            .filter(|ids| missing.kind == Kind::Core && ids.contains(&missing.id));
-        let pages = self
-            .facts
-            .catalogue_scan
-            .as_ref()
-            .and_then(|scan| scan.pages.get(scan.next..))
-            .filter(|pages| missing.kind == Kind::CouponPage && pages.first() == Some(&missing.id));
-        uncles
-            .into_iter()
-            .flatten()
-            .map(|&id| Key::new(Kind::Core, id))
-            .chain(
-                pages
-                    .into_iter()
-                    .flatten()
-                    .map(|&id| Key::new(Kind::CouponPage, id)),
-            )
-            .chain(self.body_dependencies(missing, jobs).into_iter().flatten())
-    }
-    pub(crate) fn catalogue_lookahead<'a>(
-        &'a self,
-        source: &'a impl Source,
         limit: usize,
-    ) -> impl Iterator<Item = Key> + 'a {
-        let payout = self
-            .payout_inputs
-            .iter()
-            .flat_map(|inputs| inputs.unchecked_entries())
-            .map(|(work, _, _)| work.job());
-        let bodies = self
-            .body_checks()
-            .filter_map(|id| self.facts.work(id).map(Work::job));
-        let mut inventories = BTreeSet::new();
-        // The active payout can need catalogues outside the body replay
-        // window. Count distinct, unchecked inventories against the limit.
-        payout
-            .chain(bodies)
-            .filter(move |job| {
-                !self.facts.catalogues.contains_key(&job.inventory)
-                    && inventories.insert(job.inventory)
-            })
-            .take(limit)
-            .flat_map(move |job| {
-                let key = Key::new(Kind::Inventory, job.inventory);
-                match source
-                    .read(key)
-                    .and_then(|bytes| decode::<Inventory>(&bytes))
-                {
-                    Ok(inv)
-                        if inv.owner == job.account && inv.epoch.height <= job.anchor.height =>
-                    {
-                        inv.page_keys().collect()
-                    }
-                    Err(Error::Unavailable(_)) => vec![key],
-                    _ => Vec::new(),
+        prefetch_lineage: bool,
+    ) -> Vec<Key> {
+        let rank = &self.ranking;
+        let facts = &self.state.facts;
+        let active = rank
+            .pending
+            .front()
+            .copied()
+            .or(rank.cursor.filter(|_| !rank.ranked))
+            .unwrap_or(rank.tip);
+        let first = match missing.kind {
+            Kind::Core => {
+                if let Some(frame) = self.state.missing_uncle_frame.and_then(|id| facts.work(id)) {
+                    return frame
+                        .job()
+                        .uncles
+                        .0
+                        .iter()
+                        .filter(|&&id| id != missing.id)
+                        .take(limit)
+                        .map(|&id| Key::new(Kind::Core, id))
+                        .collect();
                 }
-            })
-    }
-    pub(crate) fn reward_append_lookahead(&self, missing: Key) -> impl Iterator<Item = Key> + '_ {
-        let proofs = self
-            .body_checks()
-            .filter_map(|id| self.facts.work(id))
-            .map(|work| Key::new(Kind::RewardAppend, work.job().reward_append));
-        (missing.kind == Kind::RewardAppend && proofs.clone().next() == Some(missing))
-            .then_some(proofs)
-            .into_iter()
-            .flatten()
-    }
-    fn body_dependencies(
-        &self,
-        missing: Key,
-        jobs: usize,
-    ) -> Option<impl Iterator<Item = Key> + '_> {
-        let keys = |id| Some(self.facts.work(id)?.job().ordinary_dependencies());
-        let checks = self.body_checks();
-        let active = keys(checks.clone().next()?)?;
-        let batch_jobs = match (active.contains(&missing), missing.kind) {
-            // A reward can recur across many jobs. The request builder caps
-            // the distinct absent keys after skipping stored and repeated ones.
-            (true, Kind::Finder) => self.pending.len() + 1,
-            (true, _) => jobs,
-            // The active candidate still needs its finder reward after the
-            // catalogue scan. A later body request can look farther ahead.
-            (false, Kind::Inventory | Kind::CouponPage) => jobs.min(1),
-            _ => return None,
+                if !prefetch_lineage {
+                    return Vec::new();
+                }
+                facts.work(rank.tip)
+            }
+            Kind::Inventory | Kind::CouponPage => facts.work(active),
+            Kind::Finder | Kind::RewardAppend => None,
+            Kind::Transaction => return Vec::new(),
         };
-        let checks = checks.take(batch_jobs).filter_map(keys);
-        let append = matches!(missing.kind, Kind::Finder | Kind::RewardAppend);
-        Some(
-            checks
-                .clone()
-                .flat_map(|[inventory, finder, _]| [inventory, finder])
-                .chain(
-                    append
-                        .then(|| checks.map(|[_, _, proof]| proof))
-                        .into_iter()
-                        .flatten(),
-                ),
-        )
+        let height = if missing.kind == Kind::Core || rank.ranked && rank.pending.is_empty() {
+            rank.anchor.height
+        } else {
+            first.map_or(rank.anchor.height, |work| work.job().anchor.height)
+        };
+        let low = profile.finance_low(height);
+        let lineage = std::iter::successors(first, |work| match work.job().parent {
+            Parent::Receipt(id) => facts.work(id),
+            Parent::Root => None,
+        })
+        .take_while(|work| work.job().anchor.height >= low)
+        .flat_map(|work| {
+            std::iter::once(work).chain(work.job().uncles.0.iter().filter_map(|&id| facts.work(id)))
+        })
+        .take(profile.receipt_window())
+        .filter(|work| work.job().anchor.height >= low);
+        let checks = std::iter::once(active)
+            .chain(rank.pending.iter().copied())
+            .filter_map(|id| facts.work(id));
+
+        let mut keys = Vec::new();
+        let mut seen = HashSet::from([missing]);
+        let mut inventories = HashSet::new();
+        for work in lineage.chain(checks) {
+            if keys.len() == limit {
+                break;
+            }
+            let job = work.job();
+            let [inventory, finder, proof] = job.ordinary_dependencies();
+            let additional = match missing.kind {
+                Kind::Core | Kind::Finder => vec![inventory, finder, proof],
+                Kind::RewardAppend => vec![proof],
+                Kind::Inventory | Kind::CouponPage => {
+                    if facts.catalogues.contains_key(&job.inventory)
+                        || !inventories.insert(job.inventory)
+                    {
+                        continue;
+                    }
+                    match source
+                        .read(inventory)
+                        .and_then(|bytes| decode::<Inventory>(&bytes))
+                    {
+                        Ok(inv)
+                            if inv.owner == job.account
+                                && inv.epoch.height <= job.anchor.height =>
+                        {
+                            inv.page_keys().collect()
+                        }
+                        Err(Error::Unavailable(_)) => vec![inventory],
+                        _ => continue,
+                    }
+                }
+                Kind::Transaction => return keys,
+            };
+            let remaining = limit - keys.len();
+            keys.extend(
+                additional
+                    .into_iter()
+                    .filter(|&key| seen.insert(key))
+                    .take(remaining),
+            );
+        }
+        keys
     }
-    fn body_checks(&self) -> impl Iterator<Item = Id> + Clone + '_ {
-        self.cursor
-            .filter(|&id| !self.ranked && Self::urgent_native(&self.facts, id, &self.anchor))
-            .into_iter()
-            .chain(self.pending.iter().copied())
-    }
-    fn urgent_native(facts: &Facts, id: Id, anchor: &Anchor) -> bool {
-        !facts.completed.contains_key(&id)
-            && facts
-                .work(id)
-                .is_some_and(|work| &work.job().anchor == anchor && work.meets_native_target())
-    }
+
     pub(crate) fn acquired(&mut self) -> BTreeSet<Key> {
-        std::mem::take(&mut self.acquired)
+        std::mem::take(&mut self.state.acquired)
     }
     pub(crate) fn progress(&self) -> u64 {
         self.progress
     }
     pub(crate) fn take_native_winner(&mut self) -> Option<NativeWinner> {
-        self.native_winner.take()
-    }
-    #[cfg(test)]
-    pub(crate) fn clear_native_winner(&mut self) {
-        self.take_native_winner();
+        self.ranking.native_winner.take()
     }
     pub fn poll<S: Source>(
         &mut self,
@@ -279,80 +230,48 @@ impl Session {
         cancel: Arc<AtomicBool>,
         quantum: usize,
     ) -> Result<EvaluationProgress> {
-        if self.native_winner.is_some() {
+        if self.ranking.native_winner.is_some() {
             return Ok(EvaluationProgress::Pending);
         }
-        if view.profile.pool_id != self.pool_id {
+        if view.profile.pool_id != self.ranking.pool_id {
             return Err(Error::View);
         }
         self.rebase(view)?;
-        let budget = self
+        self.state
             .budget
-            .take()
-            .unwrap_or_else(|| Budget::new(limits, cancel));
+            .get_or_insert_with(|| Budget::new(limits, cancel))
+            .resume();
+        self.state.missing_uncle_frame = None;
         let mut validator = Validator {
             source,
             view,
-            budget,
-            required: std::mem::take(&mut self.required),
-            facts: std::mem::take(&mut self.facts),
-            reuse_plans: self.incremental,
-            traces: vec![],
-            acquired: BTreeSet::new(),
-            required_traces: std::mem::take(&mut self.required_traces),
-            history: std::mem::take(&mut self.history),
-            checked_inventory_anchors: BTreeSet::new(),
-            payout_inputs: self.payout_inputs.take(),
-            missing_uncle_frame: None,
+            state: &mut self.state,
+            reuse_plans: self.ranking.incremental,
+            present: HashSet::new(),
+            history: HashMap::new(),
+            keys: BTreeSet::new(),
         };
-        validator.budget.resume();
-        let position = |session: &Self| {
-            (
-                session.cursor,
-                session.ranked,
-                session.reuse_index,
-                session.pending.len(),
-            )
-        };
-        // A turn can spend time re-reading evicted data without advancing
-        // the acquisition.
-        let coverage = |validator: &Validator<'_, '_, S>| {
+        let position = |rank: &Ranking| (rank.cursor, rank.ranked, rank.pending.len());
+        let coverage = |state: &EvalState| {
             [
-                validator.required.len(),
-                validator.facts.work.len(),
-                validator.facts.catalogues.len(),
-                validator.facts.coupon_pages.len(),
-                validator
-                    .facts
-                    .catalogue_scan
-                    .as_ref()
-                    .map_or(0, |scan| scan.next),
-                validator.facts.historical.len(),
-                validator
-                    .payout_inputs
-                    .as_ref()
-                    .map_or(0, payout::PayoutInputs::checked_inventories),
+                state.required.len(),
+                state.facts.work.len(),
+                state.facts.catalogues.len(),
+                state.facts.coupon_pages.len(),
+                state.facts.historical.len(),
             ]
         };
-        let before = position(self);
-        let checked = coverage(&validator);
-        let outcome = self.advance(&mut validator, quantum.max(1));
-        if position(self) != before
-            || coverage(&validator)
+        let before = position(&self.ranking);
+        let checked = coverage(validator.state);
+        let outcome = self.ranking.advance(&mut validator, quantum.max(1));
+        if position(&self.ranking) != before
+            || coverage(validator.state)
                 .into_iter()
                 .zip(checked)
                 .any(|(after, before)| after > before)
         {
             self.progress = self.progress.saturating_add(1);
         }
-        self.budget = Some(validator.budget);
-        self.required = validator.required;
-        self.facts = validator.facts;
-        self.acquired.extend(validator.acquired);
-        self.required_traces = validator.required_traces;
-        self.history = validator.history;
-        self.payout_inputs = validator.payout_inputs;
-        self.missing_uncle_frame = validator.missing_uncle_frame;
         match outcome {
             Ok(Some(result)) => Ok(EvaluationProgress::Ready(Box::new(result))),
             Ok(None) => Ok(EvaluationProgress::Pending),
@@ -360,6 +279,24 @@ impl Session {
             Err(Error::EvaluationTime) => Ok(EvaluationProgress::Pending),
             Err(error) => Err(error),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn advance<S: Source>(
+        &mut self,
+        validator: &mut Validator<'_, '_, S>,
+        quantum: usize,
+    ) -> Result<Option<Evaluation>> {
+        self.ranking.advance(validator, quantum)
+    }
+}
+
+impl Ranking {
+    fn urgent_native(facts: &Facts, id: Id, anchor: &Anchor) -> bool {
+        !facts.completed.contains_key(&id)
+            && facts
+                .work(id)
+                .is_some_and(|work| &work.job().anchor == anchor && work.meets_native_target())
     }
     fn finish_ranking(&mut self, facts: &mut Facts, profile: &native::Profile) {
         let window = profile.receipt_window();
@@ -374,7 +311,9 @@ impl Session {
             .recent(window, profile.finance_low(self.anchor.height))
             .map(|entry| entry.id)
             .collect();
-        self.full = jobs.iter().copied().collect();
+        self.full = self
+            .ledger
+            .full(window, profile.finance_low(self.anchor.height));
         self.primary = self
             .ledger
             .recent(window, 0)
@@ -395,8 +334,9 @@ impl Session {
         self.pending = jobs.into();
     }
     fn check_candidate<S: Source>(&mut self, v: &mut Validator<'_, '_, S>, id: Id) -> Result<()> {
+        v.keys.clear();
         if let Some(block) = v.full_check(id)? {
-            let work = v.facts.work(id).expect("checked native winner");
+            let work = v.state.facts.work(id).expect("checked native winner");
             let mut objects = Vec::with_capacity(4);
             for key in [
                 Key::new(Kind::Core, id),
@@ -404,14 +344,7 @@ impl Session {
                 Key::new(Kind::Finder, work.job().finder_reward),
                 Key::new(Kind::RewardAppend, work.job().reward_append),
             ] {
-                objects.push(crate::storage::Object::new(
-                    key,
-                    v.facts
-                        .loaded
-                        .get(&key)
-                        .cloned()
-                        .ok_or(Error::Unavailable(key))?,
-                )?);
+                objects.push(crate::storage::Object::new(key, v.read(key)?)?);
             }
             let pins: BTreeSet<_> = v.retention_keys().collect();
             self.native_winner = Some(NativeWinner {
@@ -420,12 +353,14 @@ impl Session {
                 pins,
             });
         }
-        let trace = Trace::join(v.traces.iter().cloned());
-        v.facts.completed.insert(id, trace);
+        v.state
+            .facts
+            .completed
+            .insert(id, Arc::new(std::mem::take(&mut v.keys)));
         v.compact_after_check(id);
         Ok(())
     }
-    pub(super) fn advance<S: Source>(
+    fn advance<S: Source>(
         &mut self,
         v: &mut Validator<'_, '_, S>,
         quantum: usize,
@@ -440,11 +375,11 @@ impl Session {
         let score_low = v.view.profile.work_low(self.anchor.height);
         let score_limit = v.view.profile.score_receipt_limit();
         for _ in 0..quantum {
-            v.traces.clear();
-            v.budget.check()?;
+            v.keys.clear();
+            v.state.budget().check()?;
             if !self.ranked {
                 let Some(id) = self.cursor else {
-                    self.finish_ranking(&mut v.facts, &v.view.profile);
+                    self.finish_ranking(&mut v.state.facts, &v.view.profile);
                     continue;
                 };
                 let core = v.work(id)?;
@@ -460,12 +395,12 @@ impl Session {
                 let receipts = self.ledger.receipt_count();
                 if receipts >= window && (height < score_low || receipts >= score_limit) {
                     self.ledger.boundary = Some(id);
-                    self.finish_ranking(&mut v.facts, &v.view.profile);
+                    self.finish_ranking(&mut v.state.facts, &v.view.profile);
                     continue;
                 }
                 // Submit a current Grin winner as soon as the live spine
                 // reaches it and its own candidate checks pass.
-                if receipts < window && Self::urgent_native(&v.facts, id, &self.anchor) {
+                if receipts < window && Self::urgent_native(&v.state.facts, id, &self.anchor) {
                     self.check_candidate(v, id)?;
                     if self.native_winner.is_some() {
                         return Ok(None);
@@ -473,38 +408,22 @@ impl Session {
                     // Build the frame on the next step with only its rank evidence.
                     continue;
                 }
-                // Until ranking completes, the seed topology is the source
-                // of reusable frames as well as cached uncle placement.
-                if let Some(reuse) = &mut v.facts.topology {
-                    if self.reuse_index.is_none() && reuse.contains(&id) {
-                        let reuse = Arc::make_mut(reuse);
-                        reuse.rewind_to(id);
-                        reuse.trim_for_score(
-                            window.saturating_sub(receipts),
-                            score_low,
-                            score_limit.saturating_sub(receipts),
-                        );
-                        // Requiring an older target also authenticates its
-                        // ancestor window. Visit certificates oldest first
-                        // so newer windows reuse that completed coverage.
-                        self.reuse_index = Some(reuse.frames.len());
-                    }
-                    if let Some(index) = self.reuse_index {
-                        if let Some(previous) = index.checked_sub(1) {
-                            let trace = reuse.frames[previous].trace.clone();
-                            v.require(&trace)?;
-                            self.reuse_index = Some(previous);
-                            continue;
+                if let Some(reuse) = v.state.facts.branch().cloned() {
+                    if let Some((suffix, boundary)) = reuse.suffix_for_score(
+                        id,
+                        window.saturating_sub(receipts),
+                        score_low,
+                        score_limit.saturating_sub(receipts),
+                    ) {
+                        // Older certificates establish ancestry coverage for newer ones.
+                        for frame in suffix.clone().rev() {
+                            v.require_keys(&frame.keys)?;
+                            v.keys.clear();
                         }
-                        let mut joined =
-                            Arc::unwrap_or_clone(v.facts.topology.take().expect("reuse ledger"));
-                        for frame in self.ledger.frames.iter().rev() {
-                            joined.prepend(frame.clone())?;
+                        for frame in suffix {
+                            self.ledger.append(frame.clone())?;
                         }
-                        self.cursor = joined.boundary;
-                        self.ledger = joined;
-                        self.ledger.boundary = None;
-                        self.reuse_index = None;
+                        self.cursor = boundary;
                         continue;
                     }
                 }
@@ -515,8 +434,8 @@ impl Session {
                 continue;
             }
             if let Some(id) = self.pending.front().copied() {
-                if let Some(trace) = v.facts.completed.get(&id).cloned() {
-                    match v.require(&trace) {
+                if let Some(keys) = v.state.facts.completed.get(&id).cloned() {
+                    match v.require_keys(&keys) {
                         // A winner from a reused certificate may now be on
                         // the canonical chain, which supplies its body.
                         Err(Error::Unavailable(key)) if key.kind == Kind::Transaction => {
@@ -538,9 +457,9 @@ impl Session {
             }
             v.plan(&Parent::Receipt(self.tip), &self.anchor, 0)?;
             v.view.check()?;
-            v.budget.check()?;
-            v.facts.retain(&v.required, &self.full);
-            v.budget.check()?;
+            v.state.budget().check()?;
+            v.state.facts.retain(&v.state.required, &self.full);
+            v.state.budget().check()?;
             return Ok(Some(Evaluation {
                 tip: self.tip,
                 anchor: self.anchor.clone(),

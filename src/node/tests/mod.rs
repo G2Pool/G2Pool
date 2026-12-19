@@ -482,8 +482,9 @@ pub(crate) fn acquire(source: &Node, target: &mut Node, tip: Id) -> Evaluation {
 impl Node {
     pub(crate) fn evaluate_cached(&self, tip: Id) -> Result<(Evaluation, Facts)> {
         let view = self.view()?;
+        let mut state = crate::consensus::EvalState::default();
         let mut validator =
-            Validator::bounded(&self.store, &view, self.limits.clone(), self.cancel.clone());
+            Validator::bounded(&self.store, &view, self.limits.clone(), self.cancel.clone(), &mut state);
         if let Some((anchor, facts)) = &self.warm {
             if *anchor == view.head {
                 validator.seed(facts);

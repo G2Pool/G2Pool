@@ -1,6 +1,6 @@
 use super::{appended_counts, hash_bytes, nrd_lookbacks, profile::NATIVE_CODEC, NrdLookback};
 use crate::{codec::*, Error, Result};
-use grin_chain::types::OutputRoots;
+use grin_chain::types::{OutputRoots, TxHashSetRoots};
 use grin_core::{
     core::{
         hash::{Hash, Hashed, ZERO_HASH},
@@ -10,7 +10,6 @@ use grin_core::{
     },
     ser::{self, DeserializationMode, PMMRIndexHashable, ProtocolVersion},
 };
-use std::collections::BTreeSet;
 
 pub(crate) struct ParentPeaks {
     pub(super) outputs: Vec<Hash>,
@@ -19,9 +18,69 @@ pub(crate) struct ParentPeaks {
     pub(super) kernel_size: u64,
 }
 
-pub(crate) struct VerifiedAppend {
+pub(crate) struct VerifiedAppend<'a> {
     pub(crate) hidden_fees: u64,
     pub(crate) nrd_lookbacks: Vec<NrdLookback>,
+    reward_slots: &'a [u16],
+    output_leaves: Vec<[Id; 2]>,
+    kernel_leaves: Vec<(Hash, TxKernel)>,
+}
+
+impl VerifiedAppend<'_> {
+    pub(crate) fn check_body(
+        &self,
+        parent: &BlockHeader,
+        block: &Block,
+        expected_outputs: &[Output],
+    ) -> Result<()> {
+        let outputs = block.outputs();
+        let kernels = block.kernels();
+        if appended_counts(&block.header, parent)? != (outputs.len() as u64, kernels.len() as u64)
+            || outputs.len() != self.output_leaves.len()
+            || kernels.len() != self.kernel_leaves.len()
+            || outputs.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(rejected());
+        }
+
+        let mut rewards: Vec<_> = expected_outputs.iter().collect();
+        rewards.sort_unstable();
+        if rewards.len() != self.reward_slots.len()
+            || self
+                .reward_slots
+                .iter()
+                .zip(rewards)
+                .any(|(&slot, reward)| {
+                    let output = &outputs[usize::from(slot)];
+                    // Grin's output comparison omits the rangeproof.
+                    output != reward || output.proof.as_ref() != reward.proof.as_ref()
+                })
+        {
+            return Err(rejected());
+        }
+
+        let parent_leaves = n_leaves(parent.output_mmr_size);
+        if outputs
+            .iter()
+            .zip(&self.output_leaves)
+            .enumerate()
+            .any(|(slot, (output, leaf))| {
+                let pos = insertion_to_pmmr_index(parent_leaves + slot as u64);
+                output_hashes(pos, output) != *leaf
+            })
+            || kernels
+                .iter()
+                .zip(&self.kernel_leaves)
+                .any(|(kernel, (_, expected))| {
+                    kernel.features != expected.features
+                        || kernel.excess != expected.excess
+                        || kernel.excess_sig != expected.excess_sig
+                })
+        {
+            return Err(rejected());
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn bag_peaks(size: u64, peaks: &[Hash]) -> Hash {
@@ -316,47 +375,6 @@ impl RewardAppend {
         })
     }
 
-    pub(crate) fn from_block(
-        parent: &BlockHeader,
-        block: &Block,
-        expected: &[(Output, TxKernel)],
-        binding: &[TxKernel; 2],
-        bitmap_root: Hash,
-    ) -> Result<Self> {
-        if appended_counts(&block.header, parent)?
-            != (block.outputs().len() as u64, block.kernels().len() as u64)
-            || expected.len() > MAX_REWARD_SLOTS
-            || block.kernels().first() != Some(&binding[0])
-        {
-            return Err(rejected());
-        }
-        let expected_outputs: Vec<_> = expected.iter().map(|(output, _)| *output).collect();
-        let mut present: BTreeSet<_> = expected
-            .iter()
-            .map(|(_, kernel)| kernel.hash())
-            .chain(binding.iter().map(Hashed::hash))
-            .collect();
-        if present.len() != expected.len() + binding.len() {
-            return Err(rejected());
-        }
-        let hidden_kernels: Vec<_> = block
-            .kernels()
-            .iter()
-            .copied()
-            .filter(|kernel| !present.remove(&kernel.hash()))
-            .collect();
-        if !present.is_empty() {
-            return Err(rejected());
-        }
-        Self::from_parts(
-            parent,
-            block.outputs(),
-            &expected_outputs,
-            &hidden_kernels,
-            bitmap_root,
-        )
-    }
-
     pub(crate) fn verify(
         &self,
         parent: &BlockHeader,
@@ -364,7 +382,7 @@ impl RewardAppend {
         child: &BlockHeader,
         expected_outputs: &[Output],
         expected_kernels: &[TxKernel],
-    ) -> Result<VerifiedAppend> {
+    ) -> Result<VerifiedAppend<'_>> {
         let (outputs, kernels) = appended_counts(child, parent)?;
         let hidden_count = Self::kernel_count(&self.hidden_kernels.0).map_err(|_| rejected())?;
         if expected_kernels.len() != expected_outputs.len() + BINDING_KERNEL_COUNT as usize
@@ -405,7 +423,30 @@ impl RewardAppend {
             expected_outputs,
         )?;
 
-        let output = OutputRoots {
+        let roots = self.compute_roots(parent, peaks, &output_leaves, &kernel_leaves);
+        if roots.output_root(child) != child.output_root
+            || roots.rproof_root != child.range_proof_root
+            || roots.kernel_root != child.kernel_root
+        {
+            return Err(rejected());
+        }
+        Ok(VerifiedAppend {
+            hidden_fees,
+            nrd_lookbacks,
+            reward_slots: &self.output_slots.0,
+            output_leaves,
+            kernel_leaves,
+        })
+    }
+
+    fn compute_roots(
+        &self,
+        parent: &BlockHeader,
+        peaks: &ParentPeaks,
+        output_leaves: &[[Id; 2]],
+        kernel_leaves: &[(Hash, TxKernel)],
+    ) -> TxHashSetRoots {
+        let output_roots = OutputRoots {
             pmmr_root: append_root(
                 parent.output_mmr_size,
                 &peaks.outputs,
@@ -413,29 +454,24 @@ impl RewardAppend {
             ),
             bitmap_root: Hash::from_vec(&self.bitmap_root),
         };
-        let rangeproof = append_root(
+        let rproof_root = append_root(
             parent.output_mmr_size,
             &peaks.rangeproofs,
             output_leaves.iter().map(|pair| Hash::from_vec(&pair[1])),
         );
         let parent_kernel_leaves = n_leaves(parent.kernel_mmr_size);
-        let kernel = append_root(
+        let kernel_root = append_root(
             parent.kernel_mmr_size,
             &peaks.kernels,
             kernel_leaves.iter().enumerate().map(|(slot, (_, kernel))| {
                 kernel.hash_with_index(insertion_to_pmmr_index(parent_kernel_leaves + slot as u64))
             }),
         );
-        if output.root(child) != child.output_root
-            || rangeproof != child.range_proof_root
-            || kernel != child.kernel_root
-        {
-            return Err(rejected());
+        TxHashSetRoots {
+            output_roots,
+            rproof_root,
+            kernel_root,
         }
-        Ok(VerifiedAppend {
-            hidden_fees,
-            nrd_lookbacks,
-        })
     }
 
     #[cfg(test)]
@@ -462,28 +498,10 @@ impl RewardAppend {
             expected_outputs,
         )
         .unwrap();
-        let output = OutputRoots {
-            pmmr_root: append_root(
-                parent.output_mmr_size,
-                &peaks.outputs,
-                output_leaves.iter().map(|pair| Hash::from_vec(&pair[0])),
-            ),
-            bitmap_root: Hash::from_vec(&self.bitmap_root),
-        };
-        child.output_root = output.root(child);
-        child.range_proof_root = append_root(
-            parent.output_mmr_size,
-            &peaks.rangeproofs,
-            output_leaves.iter().map(|pair| Hash::from_vec(&pair[1])),
-        );
-        let parent_kernel_leaves = n_leaves(parent.kernel_mmr_size);
-        child.kernel_root = append_root(
-            parent.kernel_mmr_size,
-            &peaks.kernels,
-            kernel_leaves.iter().enumerate().map(|(slot, (_, kernel))| {
-                kernel.hash_with_index(insertion_to_pmmr_index(parent_kernel_leaves + slot as u64))
-            }),
-        );
+        let roots = self.compute_roots(parent, peaks, &output_leaves, &kernel_leaves);
+        child.output_root = roots.output_root(child);
+        child.range_proof_root = roots.rproof_root;
+        child.kernel_root = roots.kernel_root;
     }
 }
 

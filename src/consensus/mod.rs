@@ -5,10 +5,10 @@ mod payout;
 pub use payout::{AccountRow, CouponVerdict, Outcome, PayoutRecord};
 mod session;
 mod topology;
-mod trace;
 pub(crate) use session::NativeWinner;
 pub use session::{EvaluationProgress, Session};
-use trace::{Trace, TraceId, TraceKind};
+pub(crate) use topology::authenticated_history;
+use topology::RetargetEvidence;
 
 use crate::{
     codec::*,
@@ -18,9 +18,8 @@ use crate::{
     Error, Result,
 };
 use grin_core::core::{Output, TxKernel};
-use imbl::OrdMap;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{atomic::AtomicBool, Arc},
 };
 
@@ -42,7 +41,8 @@ impl Settlement {
 }
 struct PayoutState {
     financial: Financial,
-    trace: Arc<Trace>,
+    keys: BTreeSet<Key>,
+    retarget: RetargetEvidence,
     checked_at: i64,
 }
 #[derive(Debug)]
@@ -56,10 +56,10 @@ struct AccountAllocation {
     work: u128,
     units: u16,
     receipt: Arc<Work>,
-    inventory: Arc<CheckedInventory>,
+    inventory: Arc<Inventory>,
 }
 impl AccountAllocation {
-    fn new(receipt: Arc<Work>, inventory: Arc<CheckedInventory>) -> Self {
+    fn new(receipt: Arc<Work>, inventory: Arc<Inventory>) -> Self {
         Self {
             work: 0,
             units: 0,
@@ -67,7 +67,7 @@ impl AccountAllocation {
             inventory,
         }
     }
-    fn renew(&mut self, receipt: &Arc<Work>, inventory: &Arc<CheckedInventory>) {
+    fn renew(&mut self, receipt: &Arc<Work>, inventory: &Arc<Inventory>) {
         let version = |job: &Job| (job.anchor.height, job.inventory_revision);
         // The first receipt in traversal order wins equal inventory versions.
         if version(receipt.job()) > version(self.receipt.job()) {
@@ -84,54 +84,26 @@ struct CouponMaterial {
     output: Output,
     kernel: TxKernel,
 }
-struct CheckedInventory {
-    inventory: Inventory,
-    trace: Arc<Trace>,
-}
 #[derive(Clone)]
-struct CatalogueScan {
-    inventory: Id,
-    pages: Arc<[Id]>,
-    next: usize,
-    commitments: BTreeSet<Point>,
-    excesses: BTreeSet<Point>,
+struct AuthenticatedWork {
+    work: Arc<Work>,
+    digest: Id,
 }
 
 #[derive(Default, Clone)]
 pub(crate) struct Facts {
     topology: Option<Arc<Ledger>>,
     payout: Option<Arc<PayoutState>>,
-    loaded: OrdMap<Key, Arc<[u8]>>,
-    leaves: OrdMap<Key, Arc<Trace>>,
-    coupons: OrdMap<(CouponSlot, Point, u64, Id, u64), CouponVerdict>,
-    material: OrdMap<CouponSlot, Arc<CouponMaterial>>,
-    finder_rewards: OrdMap<(Id, u64), ()>,
-    parent_peaks: OrdMap<(u64, Id), Arc<candidate::AppendParent>>,
-    work: OrdMap<Id, Arc<Work>>,
-    historical: OrdMap<(u64, Id, Point), bool>,
-    output_history: native::OutputHistory,
-    targets: OrdMap<Id, Arc<Trace>>,
-    completed: OrdMap<Id, Arc<Trace>>,
-    catalogues: OrdMap<Id, Arc<CheckedInventory>>,
-    coupon_pages: OrdMap<Id, Arc<[(Point, Point)]>>,
-    catalogue_scan: Option<CatalogueScan>,
-    payload_bytes: usize,
-}
-
-fn retain_ord_map<K, V, F>(map: &mut OrdMap<K, V>, mut keep: F)
-where
-    K: Clone + Ord,
-    V: Clone,
-    F: FnMut(&K, &V) -> bool,
-{
-    let removed: Vec<K> = map
-        .iter()
-        .filter(|(key, value)| !keep(key, value))
-        .map(|(key, _)| key.clone())
-        .collect();
-    for key in removed {
-        map.remove(&key);
-    }
+    coupons: BTreeMap<(CouponSlot, Point, u64, Id, u64), CouponVerdict>,
+    material: BTreeMap<CouponSlot, Arc<CouponMaterial>>,
+    finder_rewards: HashSet<(Id, u64)>,
+    parent_peaks: HashMap<(u64, Id), Arc<candidate::AppendParent>>,
+    work: HashMap<Id, AuthenticatedWork>,
+    historical: HashMap<(u64, Id, Point), bool>,
+    targets: HashMap<Id, RetargetEvidence>,
+    completed: HashMap<Id, Arc<BTreeSet<Key>>>,
+    catalogues: HashMap<Id, Arc<Inventory>>,
+    coupon_pages: HashMap<Id, Arc<[(Point, Point)]>>,
 }
 
 impl Facts {
@@ -156,15 +128,11 @@ impl Facts {
         let finance = profile.finance_low(height)..=height;
         let mut reusable: Option<&Job> = None;
         let mut payable_pages = std::collections::BTreeSet::new();
-        for job in self.work.values().map(|work| work.job()) {
+        for job in self.work.values().map(|core| core.work.job()) {
             if job.account != owner {
                 continue;
             }
-            let Some(inventory) = self
-                .catalogues
-                .get(&job.inventory)
-                .map(|catalogue| &catalogue.inventory)
-            else {
+            let Some(inventory) = self.catalogues.get(&job.inventory) else {
                 continue;
             };
             if inventory.owner != owner
@@ -196,10 +164,10 @@ impl Facts {
         }
     }
     pub(crate) fn work(&self, id: Id) -> Option<&Work> {
-        self.work.get(&id).map(Arc::as_ref)
+        self.work.get(&id).map(|core| core.work.as_ref())
     }
-    pub(crate) fn branch(&self) -> Option<&Ledger> {
-        self.topology.as_deref()
+    pub(crate) fn branch(&self) -> Option<&Arc<Ledger>> {
+        self.topology.as_ref()
     }
 
     pub(crate) fn has_active_tip(&self, low: u64) -> bool {
@@ -210,84 +178,90 @@ impl Facts {
                 .is_some_and(|frame| frame.height() >= low)
         })
     }
-    fn object_digest(&self, key: Key) -> Option<Id> {
-        match self.leaves.get(&key)?.kind() {
-            TraceKind::Object(_, digest) => Some(*digest),
-            _ => unreachable!("object trace leaf"),
-        }
-    }
     pub(crate) fn pins(&self) -> BTreeSet<Key> {
-        self.loaded.keys().copied().collect()
-    }
-    fn drop_payloads(&mut self, kind: Kind, keep: Option<Key>) {
-        let keys: Vec<_> = self
-            .loaded
-            .range(Key::new(kind, [0; 32])..=Key::new(kind, [u8::MAX; 32]))
-            .filter(|(key, _)| Some(**key) != keep)
-            .map(|(key, _)| *key)
-            .collect();
-        for key in keys {
-            self.payload_bytes -= self.loaded.remove(&key).expect("loaded payload").len();
-        }
+        self.work
+            .keys()
+            .map(|&id| Key::new(Kind::Core, id))
+            .chain(
+                self.catalogues
+                    .keys()
+                    .map(|&id| Key::new(Kind::Inventory, id)),
+            )
+            .chain(
+                self.coupon_pages
+                    .keys()
+                    .map(|&id| Key::new(Kind::CouponPage, id)),
+            )
+            .chain(
+                self.completed
+                    .values()
+                    .flat_map(|keys| keys.iter().copied()),
+            )
+            .chain(
+                self.payout
+                    .iter()
+                    .flat_map(|payout| payout.keys.iter().copied()),
+            )
+            .collect()
     }
     pub(crate) fn retain(&mut self, required: &BTreeSet<Key>, full: &BTreeSet<Id>) {
-        retain_ord_map(&mut self.finder_rewards, |&(id, _), _| {
-            required.contains(&Key::new(Kind::Finder, id))
-        });
-        retain_ord_map(&mut self.loaded, |key, _| required.contains(key));
-        self.payload_bytes = self.loaded.values().map(|bytes| bytes.len()).sum();
-        retain_ord_map(&mut self.leaves, |key, _| required.contains(key));
-        retain_ord_map(&mut self.work, |id, _| {
-            required.contains(&Key::new(Kind::Core, *id))
-        });
-        retain_ord_map(&mut self.targets, |id, _| {
-            required.contains(&Key::new(Kind::Core, *id))
-        });
-        retain_ord_map(&mut self.completed, |id, _| full.contains(id));
-        retain_ord_map(&mut self.catalogues, |id, _| {
-            required.contains(&Key::new(Kind::Inventory, *id))
-        });
+        self.finder_rewards
+            .retain(|&(id, _)| required.contains(&Key::new(Kind::Finder, id)));
+        self.work
+            .retain(|id, _| required.contains(&Key::new(Kind::Core, *id)));
+        self.targets
+            .retain(|id, _| required.contains(&Key::new(Kind::Core, *id)));
+        self.completed.retain(|id, _| full.contains(id));
+        self.catalogues
+            .retain(|id, _| required.contains(&Key::new(Kind::Inventory, *id)));
         if !self.coupon_pages.is_empty() {
             let pages: HashSet<_> = self
                 .catalogues
                 .values()
-                .flat_map(|catalogue| catalogue.inventory.pages)
+                .flat_map(|catalogue| catalogue.pages)
                 .collect();
-            retain_ord_map(&mut self.coupon_pages, |id, _| pages.contains(id));
+            self.coupon_pages.retain(|id, _| pages.contains(id));
         }
-        self.catalogue_scan = None;
-        retain_ord_map(&mut self.material, |slot, _| {
-            required.contains(&Key::new(Kind::CouponPage, slot.page))
-        });
-        retain_ord_map(&mut self.coupons, |(slot, ..), _| {
-            required.contains(&Key::new(Kind::CouponPage, slot.page))
-        });
+        self.material
+            .retain(|slot, _| required.contains(&Key::new(Kind::CouponPage, slot.page)));
+        self.coupons
+            .retain(|(slot, ..), _| required.contains(&Key::new(Kind::CouponPage, slot.page)));
         let anchors: BTreeSet<_> = self
             .work
             .values()
-            .map(|work| (work.job().anchor.height, work.job().anchor.hash))
+            .map(|core| (core.work.job().anchor.height, core.work.job().anchor.hash))
             .collect();
-        retain_ord_map(&mut self.historical, |(height, hash, _), _| {
-            anchors.contains(&(*height, *hash))
-        });
-        retain_ord_map(&mut self.parent_peaks, |anchor, _| anchors.contains(anchor));
+        self.historical
+            .retain(|(height, hash, _), _| anchors.contains(&(*height, *hash)));
+        self.parent_peaks
+            .retain(|anchor, _| anchors.contains(anchor));
+    }
+}
+
+#[derive(Default)]
+pub struct EvalState {
+    facts: Facts,
+    required: BTreeSet<Key>,
+    budget: Option<Budget>,
+    acquired: BTreeSet<Key>,
+    missing_uncle_frame: Option<Id>,
+}
+impl EvalState {
+    fn budget(&self) -> &Budget {
+        self.budget.as_ref().expect("evaluation budget")
     }
 }
 
 pub struct Validator<'a, 'v, S: Source> {
     source: &'a S,
     view: &'a View<'v>,
-    budget: Budget,
-    required: BTreeSet<Key>,
-    facts: Facts,
+    state: &'a mut EvalState,
     reuse_plans: bool,
-    traces: Vec<Arc<Trace>>,
-    acquired: BTreeSet<Key>,
-    required_traces: HashSet<TraceId>,
-    history: BTreeMap<Id, (usize, usize)>,
-    checked_inventory_anchors: BTreeSet<(u64, Id)>,
-    payout_inputs: Option<payout::PayoutInputs>,
-    missing_uncle_frame: Option<Id>,
+    // Presence and retarget coverage are valid for this source snapshot.
+    present: HashSet<Key>,
+    history: HashMap<Id, (usize, usize)>,
+    // Keys used by the current check. Retarget ancestry is replayed from evidence.
+    keys: BTreeSet<Key>,
 }
 impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
     pub fn bounded(
@@ -295,88 +269,108 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
         view: &'a View<'v>,
         limits: Limits,
         cancel: Arc<AtomicBool>,
+        state: &'a mut EvalState,
     ) -> Self {
+        state.budget = Some(Budget::new(limits, cancel));
         Self {
             source,
             view,
-            budget: Budget::new(limits, cancel),
-            required: BTreeSet::new(),
-            facts: Facts::default(),
+            state,
             reuse_plans: false,
-            traces: vec![],
-            acquired: BTreeSet::new(),
-            required_traces: HashSet::new(),
-            history: BTreeMap::new(),
-            checked_inventory_anchors: BTreeSet::new(),
-            payout_inputs: None,
-            missing_uncle_frame: None,
+            present: HashSet::new(),
+            history: HashMap::new(),
+            keys: BTreeSet::new(),
         }
     }
     pub(crate) fn seed(&mut self, facts: &Facts) {
-        self.facts = facts.clone();
-        self.payout_inputs = None;
+        self.state.facts = facts.clone();
         self.reuse_plans = true;
     }
     pub(crate) fn dependencies(self) -> Result<BTreeSet<Key>> {
         self.view.check()?;
-        self.budget.check()?;
+        self.state.budget().check()?;
         Ok(self.retention_keys().collect())
     }
     fn retention_keys(&self) -> impl Iterator<Item = Key> + '_ {
         // Stored inventories protect their pages. Keep page dependencies in
         // the validator for replay and budget accounting.
-        self.required
+        self.state
+            .required
             .iter()
             .copied()
             .filter(|key| key.kind != Kind::CouponPage)
     }
     fn read(&mut self, key: Key) -> Result<Arc<[u8]>> {
-        let bytes = self.load(key)?;
-        self.traces.push(self.facts.leaves[&key].clone());
-        Ok(bytes)
-    }
-    fn load(&mut self, key: Key) -> Result<Arc<[u8]>> {
-        self.budget.check()?;
-        if let Some(bytes) = self.facts.loaded.get(&key).cloned() {
-            self.required.insert(key);
-            return Ok(bytes);
-        }
-        let (bytes, digest) = match self.facts.object_digest(key) {
-            Some(digest) => (self.source.read_certified(key, digest)?, digest),
-            None => self.source.read_with_digest(key)?,
+        self.state.budget().check()?;
+        let bytes = if key.kind == Kind::Core {
+            let (bytes, digest) = self.source.read_with_digest(key)?;
+            if self
+                .state
+                .facts
+                .work
+                .get(&key.id)
+                .is_some_and(|core| core.digest != digest)
+            {
+                return Err(Error::Invalid("stored object digest"));
+            }
+            bytes
+        } else {
+            self.source.read(key)?
         };
-        self.budget.check()?;
-        self.required.insert(key);
-        self.facts
-            .leaves
-            .entry(key)
-            .or_insert_with(|| Trace::leaf(key, digest));
-        self.facts.payload_bytes = self.facts.payload_bytes.saturating_add(bytes.len());
-        self.acquired.insert(key);
-        self.facts.loaded.insert(key, bytes.clone());
+        self.record_present(key)?;
+        self.keys.insert(key);
         Ok(bytes)
     }
-    /// Completed certificates own dependencies, not their decoded scratch.
-    /// Never compact an interrupted check: its native results and scan cursor
-    /// are the resume point for the next quantum.
-    fn compact_after_check(&mut self, id: Id) {
-        self.facts.drop_payloads(Kind::Transaction, None);
-        self.facts.drop_payloads(Kind::Finder, None);
-        self.facts.drop_payloads(Kind::RewardAppend, None);
-        if self.facts.payload_bytes > 16 * 1024 * 1024 {
-            self.facts.drop_payloads(Kind::CouponPage, None);
+
+    fn record_present(&mut self, key: Key) -> Result<()> {
+        self.state.budget().check()?;
+        self.present.insert(key);
+        self.state.required.insert(key);
+        self.state.acquired.insert(key);
+        Ok(())
+    }
+
+    fn require_present(&mut self, key: Key, expected_digest: Option<Id>) -> Result<()> {
+        self.state.budget().check()?;
+        if self.present.contains(&key) {
+            self.state.required.insert(key);
+        } else {
+            self.source.check_present(key, expected_digest)?;
+            self.record_present(key)?;
         }
+        Ok(())
+    }
+
+    fn require_key(&mut self, key: Key) -> Result<()> {
+        if key.kind == Kind::Core {
+            self.work(key.id)?;
+        } else {
+            self.require_present(key, None)?;
+            self.keys.insert(key);
+        }
+        Ok(())
+    }
+
+    fn require_keys(&mut self, keys: &BTreeSet<Key>) -> Result<()> {
+        for &key in keys {
+            self.require_key(key)?;
+        }
+        Ok(())
+    }
+
+    /// Bound decoded scratch while keeping reusable validation certificates.
+    fn compact_after_check(&mut self, id: Id) {
         // Keep the small intrinsic verdicts. Rechecking rangeproofs for every
         // historical payout would turn a memory repair into repeated crypto.
-        if self.facts.material.len() > 256 {
-            self.facts.material.clear();
+        if self.state.facts.material.len() > 256 {
+            self.state.facts.material.clear();
         }
-        if self.facts.historical.len() > 32_768 {
-            let anchor = self.facts.work[&id].job().anchor.clone();
-            retain_ord_map(
-                &mut self.facts.historical,
-                |(height, hash, _), _| *height == anchor.height && *hash == anchor.hash,
-            );
+        if self.state.facts.historical.len() > 32_768 {
+            let anchor = self.state.facts.work[&id].work.job().anchor.clone();
+            self.state
+                .facts
+                .historical
+                .retain(|(height, hash, _), _| *height == anchor.height && *hash == anchor.hash);
         }
     }
     fn object<T: StoredObject>(&mut self, id: Id) -> Result<T> {
@@ -388,10 +382,10 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
         parent: &Parent,
         height: u64,
         target: u64,
-    ) -> Result<(u64, native::RetargetEvidence)> {
+    ) -> Result<(u64, RetargetEvidence)> {
         let view = self.view;
         let (history, starting_target, evidence) =
-            native::authenticated_history(view, parent, height, |id, frame| match frame {
+            authenticated_history(&view.profile, parent, height, |id, frame| match frame {
                 Some(frame) => self.load_uncle(frame, id, Self::authenticated),
                 None => self.authenticated(id),
             })?;
@@ -406,11 +400,7 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
         )?;
         Ok((difficulty, evidence))
     }
-    fn require_history(
-        &mut self,
-        parent: &Parent,
-        evidence: native::RetargetEvidence,
-    ) -> Result<()> {
+    fn require_history(&mut self, parent: &Parent, evidence: RetargetEvidence) -> Result<()> {
         let mut primary = evidence.primaries;
         let mut uncles = evidence.uncle_frames;
         let mut cursor = parent.clone();
@@ -443,12 +433,12 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
         Ok(())
     }
     fn coupon(&mut self, slot: CouponSlot) -> Result<Arc<CouponMaterial>> {
-        if let Some(material) = self.facts.material.get(&slot).cloned() {
-            let trace = self.facts.leaves[&Key::new(Kind::CouponPage, slot.page)].clone();
-            self.require(&trace)?;
+        let key = Key::new(Kind::CouponPage, slot.page);
+        if let Some(material) = self.state.facts.material.get(&slot).cloned() {
+            self.require_key(key)?;
             return Ok(material);
         }
-        let bytes = self.read(Key::new(Kind::CouponPage, slot.page))?;
+        let bytes = self.read(key)?;
         let page = CouponPage::encoded_coupons(&bytes).map_err(native::candidate_data_error)?;
         let coupon = page
             .get(slot.index)
@@ -463,18 +453,14 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
             output,
             kernel,
         });
-        self.facts.material.insert(slot, material.clone());
+        self.state.facts.material.insert(slot, material.clone());
         Ok(material)
     }
     pub(crate) fn authenticated(&mut self, id: Id) -> Result<Arc<Work>> {
         let key = Key::new(Kind::Core, id);
-        if let Some(core) = self.facts.work.get(&id).cloned() {
-            if self.required.contains(&key) {
-                self.budget.check()?;
-            } else {
-                self.load(key)?;
-            }
-            if core.job().timestamp
+        if let Some(core) = self.state.facts.work.get(&id).cloned() {
+            self.require_present(key, Some(core.digest))?;
+            if core.work.job().timestamp
                 > self
                     .view
                     .now
@@ -482,43 +468,26 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
             {
                 return Err(Error::Future);
             }
-            return Ok(core);
+            return Ok(core.work);
         }
-        let bytes = self.load(key)?;
-        self.budget.check()?;
-        let core = self.view.authenticate_core(id, &bytes)?;
-        self.facts.work.insert(id, core.clone());
-        Ok(core)
+        self.state.budget().check()?;
+        let (bytes, digest) = self.source.read_with_digest(key)?;
+        self.record_present(key)?;
+        let work = Arc::new(Work::verify_keyed(&bytes, id, self.view)?);
+        self.state.facts.work.insert(
+            id,
+            AuthenticatedWork {
+                work: work.clone(),
+                digest,
+            },
+        );
+        Ok(work)
     }
+
     fn work(&mut self, id: Id) -> Result<Arc<Work>> {
-        let (core, trace) = self.certify_work(id)?;
-        self.traces.push(trace);
-        Ok(core)
-    }
-    fn load_uncle(
-        &mut self,
-        frame: &Work,
-        id: Id,
-        load: impl FnOnce(&mut Self, Id) -> Result<Arc<Work>>,
-    ) -> Result<Arc<Work>> {
-        let result = load(self, id);
-        // Certifying an uncle can stop on older ancestry instead.
-        if matches!(result, Err(Error::Unavailable(key)) if key == Key::new(Kind::Core, id)) {
-            self.missing_uncle_frame = Some(frame.id());
-        }
-        result
-    }
-    fn certify_work(&mut self, id: Id) -> Result<(Arc<Work>, Arc<Trace>)> {
         let core = self.authenticated(id)?;
-        let trace = if let Some(trace) = self.facts.targets.get(&id).cloned() {
-            if self.required_traces.contains(&trace.id()) {
-                return Ok((core, trace));
-            }
-            let TraceKind::Target(_, evidence) = *trace.kind() else {
-                unreachable!("assigned target certificate");
-            };
+        if let Some(evidence) = self.state.facts.targets.get(&id).copied() {
             self.require_history(&core.job().parent, evidence)?;
-            trace
         } else {
             let (assigned, evidence) = self.share_difficulty_at(
                 &core.job().parent,
@@ -528,67 +497,33 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
             if core.job().difficulty != assigned {
                 return Err(Error::CandidateRejected("assigned target"));
             }
-            let trace = Trace::target(id, evidence);
-            self.facts.targets.insert(id, trace.clone());
-            trace
-        };
-        self.required_traces.insert(trace.id());
-        Ok((core, trace))
+            self.state.facts.targets.insert(id, evidence);
+        }
+        self.keys.insert(Key::new(Kind::Core, id));
+        Ok(core)
     }
-    fn require(&mut self, trace: &Arc<Trace>) -> Result<()> {
-        self.budget.check()?;
-        if self.required_traces.contains(&trace.id()) {
-            self.traces.push(trace.clone());
-            return Ok(());
+
+    fn load_uncle(
+        &mut self,
+        frame: &Work,
+        id: Id,
+        load: impl FnOnce(&mut Self, Id) -> Result<Arc<Work>>,
+    ) -> Result<Arc<Work>> {
+        let result = load(self, id);
+        // Certifying an uncle can stop on older ancestry instead.
+        if matches!(result, Err(Error::Unavailable(key)) if key == Key::new(Kind::Core, id)) {
+            self.state.missing_uncle_frame = Some(frame.id());
         }
-        let mut stack = vec![(trace, false)];
-        while let Some((node, expanded)) = stack.pop() {
-            self.budget.check()?;
-            let id = node.id();
-            if self.required_traces.contains(&id) {
-                continue;
-            }
-            match node.kind() {
-                TraceKind::All(children) if !expanded => {
-                    stack.push((node, true));
-                    stack.extend(children.iter().map(|child| (child, false)));
-                    continue;
-                }
-                TraceKind::All(_) => {}
-                TraceKind::Target(id, _) => {
-                    self.certify_work(*id)?;
-                }
-                TraceKind::History(id, evidence) => {
-                    self.require_history(&Parent::Receipt(*id), *evidence)?;
-                }
-                TraceKind::Object(key, _) if key.kind == Kind::Core => {
-                    self.authenticated(key.id)?;
-                }
-                TraceKind::Object(key, digest) => {
-                    if !self.required.contains(key) {
-                        if !self.facts.loaded.contains_key(key) {
-                            self.source.check_certified(*key, *digest)?;
-                            self.acquired.insert(*key);
-                        }
-                        self.budget.check()?;
-                        self.required.insert(*key);
-                    }
-                }
-            }
-            self.required_traces.insert(id);
-        }
-        self.traces.push(trace.clone());
-        Ok(())
+        result
     }
     pub(crate) fn check_budget(&self) -> Result<()> {
-        self.budget.check()
+        self.state.budget().check()
     }
     fn reset_dependencies(&mut self) {
-        self.required.clear();
-        self.required_traces.clear();
+        self.state.required.clear();
+        self.present.clear();
         self.history.clear();
-        self.traces.clear();
-        self.payout_inputs = None;
+        self.keys.clear();
     }
     /// Prepare a single included receipt. The including branch supplies its
     /// primary spine. The uncle still needs its assigned target, placement
@@ -605,9 +540,9 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
         self.full_check(id)?;
         self.compact_after_check(id);
         self.view.check()?;
-        self.budget.check()?;
+        self.state.budget().check()?;
         let required = self.retention_keys().collect();
-        self.required.clear();
+        self.state.required.clear();
         Ok(Some(required))
     }
 }

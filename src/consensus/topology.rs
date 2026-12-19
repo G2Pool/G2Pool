@@ -1,6 +1,154 @@
 use super::*;
 use grin_util::secp;
 
+#[derive(Clone, Copy)]
+pub(crate) struct RetargetEvidence {
+    pub primaries: usize,
+    pub uncle_frames: usize,
+}
+
+pub(crate) type AuthenticatedHistory = (Vec<(u64, u128)>, Option<u64>, RetargetEvidence);
+
+pub(crate) fn authenticated_history<F>(
+    profile: &native::Profile,
+    parent: &Parent,
+    anchor_height: u64,
+    mut load: F,
+) -> Result<AuthenticatedHistory>
+where
+    F: FnMut(Id, Option<&Work>) -> Result<Arc<Work>>,
+{
+    let mut cursor = match parent {
+        Parent::Root => None,
+        Parent::Receipt(id) => Some(*id),
+    };
+    let depth = usize::from(profile.uncle_depth());
+    let mut remaining = profile.retarget_receipts();
+    let mut sampled = 0;
+    let mut uncle_support = 0;
+    let mut spine: Vec<Arc<Work>> = Vec::new();
+    let mut credited = HashSet::new();
+    let mut newer_height = anchor_height;
+    let mut restart = None;
+    // Also read the primary just outside the samples for an idle-gap witness.
+    while spine.len() <= sampled || spine.len() < uncle_support {
+        let Some(id) = cursor else { break };
+        if !credited.insert(id) {
+            return Err(Error::CandidateRejected("retarget ancestry cycle"));
+        }
+        let work = load(id, None)?;
+        let height = work.job.anchor.height;
+        let gap = newer_height
+            .checked_sub(height)
+            .ok_or(Error::CandidateRejected("retarget anchor regression"))?;
+        let index = spine.len();
+        if index == sampled {
+            if gap >= native::IDLE_RETARGET_BLOCKS {
+                let seed = if index == 0 {
+                    let halvings = (gap / native::IDLE_RETARGET_BLOCKS).min(u64::from(u64::BITS));
+                    work.job
+                        .difficulty
+                        .checked_shr(halvings as u32)
+                        .unwrap_or(0)
+                } else {
+                    spine[index - 1].job.difficulty
+                };
+                restart = Some((newer_height, seed));
+            } else if remaining > 0 {
+                let uncles = work.job.uncles.0.len();
+                remaining = remaining.saturating_sub(1 + uncles);
+                sampled += 1;
+                if uncles != 0 {
+                    // Keep the oldest eligible sibling and its parent.
+                    uncle_support = index + depth + 2;
+                }
+            }
+        }
+        newer_height = height;
+        cursor = match work.job.parent {
+            Parent::Root => None,
+            Parent::Receipt(id) => Some(id),
+        };
+        spine.push(work);
+    }
+    let oldest_height = restart.map_or(0, |(height, _)| height);
+
+    let mut cumulative = vec![0u128; sampled + 1];
+    let mut samples = Vec::with_capacity(sampled);
+    for (index, work) in spine[..sampled].iter().enumerate().rev() {
+        let job = work.job();
+        let ancestors = &spine[index + 1..(index + 1 + depth).min(spine.len())];
+        let primary = samples.len();
+        let mut primary_work = cumulative[index + 1]
+            .checked_add(u128::from(job.difficulty))
+            .ok_or(Error::CandidateRejected("retarget work overflow"))?;
+        samples.push((
+            u64::try_from(job.timestamp).map_err(|_| Error::CandidateRejected("timestamp"))?,
+            primary_work,
+        ));
+        for uncle in job.uncles.0.iter().copied() {
+            if !credited.insert(uncle) {
+                return Err(Error::CandidateRejected("retarget duplicate uncle"));
+            }
+            let uw = load(uncle, Some(work))?;
+            let uj = uw.job();
+            let Some(sibling) = ancestors
+                .iter()
+                .position(|ancestor| ancestor.job.matches_uncle(uj, job.anchor.height))
+            else {
+                return Err(Error::CandidateRejected("retarget uncle relation"));
+            };
+            // These cores have authenticated PoW but do not have their
+            // assigned targets certified here. Check the uncle's edge.
+            let parent_index = index + 2 + sibling;
+            if matches!(uj.parent, Parent::Receipt(_))
+                && !spine
+                    .get(parent_index)
+                    .is_some_and(|p| p.job.anchor.height <= uj.anchor.height)
+            {
+                return Err(Error::CandidateRejected("retarget uncle parent"));
+            }
+            if ancestors
+                .iter()
+                .any(|ancestor| ancestor.job.uncles.0.contains(&uncle))
+            {
+                return Err(Error::CandidateRejected("retarget uncle relation"));
+            }
+            if uj.anchor.height < oldest_height {
+                continue;
+            }
+            // The sibling is at index + 1 + sibling. Its parent is one
+            // position older and may lie outside the sampled window.
+            let uncle_parent = cumulative.get(parent_index).copied().unwrap_or(0);
+            let uncle_cumulative = uncle_parent
+                .checked_add(u128::from(uj.difficulty))
+                .ok_or(Error::CandidateRejected("retarget work overflow"))?;
+            samples.push((
+                u64::try_from(uj.timestamp).map_err(|_| Error::CandidateRejected("timestamp"))?,
+                uncle_cumulative,
+            ));
+            primary_work = primary_work
+                .checked_add(u128::from(uj.difficulty))
+                .ok_or(Error::CandidateRejected("retarget work overflow"))?;
+        }
+        cumulative[index] = primary_work;
+        samples[primary].1 = primary_work;
+    }
+    let starting_target = restart.map(|(_, seed)| seed).or_else(|| {
+        // A full retarget window has enough work to drop the root prior.
+        if remaining > 0 {
+            spine.last().map(|root| root.job.difficulty)
+        } else {
+            None
+        }
+    });
+    let evidence = RetargetEvidence {
+        primaries: spine.len(),
+        uncle_frames: sampled,
+    };
+    Ok((samples, starting_target, evidence))
+}
+
 impl<S: Source> Validator<'_, '_, S> {
     pub(super) fn parent(&mut self, core: &Work) -> Result<Option<Arc<Work>>> {
         match &core.job.parent {
@@ -19,24 +167,22 @@ impl<S: Source> Validator<'_, '_, S> {
             return Ok(vec![]);
         }
         if let Some(frame) = self
+            .state
             .facts
             .branch()
             .and_then(|branch| branch.frame(&core.id))
-            .filter(|frame| {
-                frame.checked_at <= self.view.now
-                    && frame.uncle_depth == self.view.profile.uncle_depth()
-            })
             .cloned()
         {
-            self.require(&frame.trace)?;
+            self.require_keys(&frame.keys)?;
             return frame
                 .uncles
                 .iter()
                 .map(|uncle| {
-                    self.facts
+                    self.state
+                        .facts
                         .work
                         .get(&uncle.id)
-                        .cloned()
+                        .map(|core| core.work.clone())
                         .ok_or(Error::Invalid("missing verified uncle"))
                 })
                 .collect();
@@ -137,19 +283,11 @@ impl<S: Source> Validator<'_, '_, S> {
         c: secp::pedersen::Commitment,
     ) -> Result<bool> {
         let key = (anchor.height, anchor.hash, c.0);
-        if let Some(value) = self.facts.historical.get(&key) {
+        if let Some(value) = self.state.facts.historical.get(&key) {
             return Ok(*value);
         }
         self.historical_unspent_points([(anchor, c)])?;
-        Ok(self.facts.historical[&key])
-    }
-
-    pub(super) fn historical_unspent_many(
-        &mut self,
-        anchor: &Anchor,
-        commitments: &[secp::pedersen::Commitment],
-    ) -> Result<()> {
-        self.historical_unspent_points(commitments.iter().copied().map(|key| (anchor, key)))
+        Ok(self.state.facts.historical[&key])
     }
 
     pub(super) fn historical_unspent_points<'p>(
@@ -160,6 +298,7 @@ impl<S: Source> Validator<'_, '_, S> {
             .into_iter()
             .filter(|(anchor, key)| {
                 !self
+                    .state
                     .facts
                     .historical
                     .contains_key(&(anchor.height, anchor.hash, key.0))
@@ -170,94 +309,65 @@ impl<S: Source> Validator<'_, '_, S> {
         if missing.is_empty() {
             return Ok(());
         }
-        self.budget.check()?;
+        self.state.budget().check()?;
         // Rewind native history once for the whole group of missing points.
         let first = missing[0].0;
         let values = if first == missing.last().unwrap().0 {
             let keys: Vec<_> = missing.iter().map(|(_, key)| *key).collect();
-            self.view
-                .unspent_groups(&[(first, &keys)], &mut self.facts.output_history)?
+            self.view.unspent_groups(&[(first, &keys)])?
         } else {
             let groups: Vec<_> = missing
                 .iter()
                 .map(|(anchor, key)| (*anchor, std::slice::from_ref(key)))
                 .collect();
-            self.view.unspent_groups(&groups, &mut self.facts.output_history)?
+            self.view.unspent_groups(&groups)?
         };
         if values.len() != missing.len() {
             return Err(Error::Invalid("historical output result shape"));
         }
         for ((anchor, key), value) in missing.iter().zip(values) {
-            self.facts
+            self.state
+                .facts
                 .historical
                 .insert((anchor.height, anchor.hash, key.0), value);
         }
-        self.budget.check()
+        self.state.budget().check()
     }
-    fn check_inventory_anchor(&mut self, anchor: &Anchor) -> Result<()> {
-        let key = (anchor.height, anchor.hash);
-        if !self.checked_inventory_anchors.contains(&key) {
-            self.view.anchor(anchor)?;
-            self.checked_inventory_anchors.insert(key);
-        }
-        Ok(())
-    }
-
-    pub(super) fn inventory(&mut self, work: &Work) -> Result<Arc<CheckedInventory>> {
+    pub(super) fn inventory(&mut self, work: &Work) -> Result<Arc<Inventory>> {
         let job = work.job();
         let inventory = job.inventory;
-        self.check_inventory_anchor(&job.anchor)?;
-        if let Some(known) = self.facts.catalogues.get(&inventory).cloned() {
-            self.inventory_context(job, &known.inventory)?;
-            self.require(&known.trace)?;
+        self.view.anchor(&job.anchor)?;
+        if let Some(known) = self.state.facts.catalogues.get(&inventory).cloned() {
+            self.inventory_context(job, &known)?;
+            self.require_key(Key::new(Kind::Inventory, inventory))?;
             return Ok(known);
         }
         let inv: Inventory = self.object(inventory)?;
         self.inventory_context(job, &inv)?;
         let rows = usize::from(self.view.profile.coupon_rows());
-        if self
-            .facts
-            .catalogue_scan
-            .as_ref()
-            .is_none_or(|scan| scan.inventory != inventory)
-        {
-            self.facts.catalogue_scan = Some(CatalogueScan {
-                inventory,
-                pages: inv.pages.into(),
-                next: 0,
-                commitments: BTreeSet::new(),
-                excesses: BTreeSet::new(),
-            });
-        }
-        loop {
-            self.budget.check()?;
-            let next = self.facts.catalogue_scan.as_ref().unwrap().next;
-            if next == inv.pages.len() {
-                break;
-            }
-            let key = Key::new(Kind::CouponPage, inv.pages[next]);
+        let mut commitments = HashSet::new();
+        let mut excesses = HashSet::new();
+        for page in inv.pages {
+            self.state.budget().check()?;
+            let key = Key::new(Kind::CouponPage, page);
             let points = self.coupon_page_points(key)?;
             // Promotion still needs the exact payload of every page,
             // including pages whose points came from a warm cache.
-            self.acquired.insert(key);
+            self.state.acquired.insert(key);
             if points.len() != rows {
                 return Err(Error::CandidateRejected("inventory page width"));
             }
-            let scan = self.facts.catalogue_scan.as_mut().unwrap();
             for &(commitment, excess) in points.iter() {
-                if !scan.commitments.insert(commitment) || !scan.excesses.insert(excess) {
+                if !commitments.insert(commitment) || !excesses.insert(excess) {
                     return Err(Error::CandidateRejected("inventory C/E uniqueness"));
                 }
             }
-            scan.next += 1;
         }
-        self.facts.catalogue_scan = None;
-        let trace = self.facts.leaves[&Key::new(Kind::Inventory, inventory)].clone();
-        let checked = Arc::new(CheckedInventory {
-            inventory: inv,
-            trace,
-        });
-        self.facts.catalogues.insert(inventory, checked.clone());
+        let checked = Arc::new(inv);
+        self.state
+            .facts
+            .catalogues
+            .insert(inventory, checked.clone());
         Ok(checked)
     }
 
@@ -270,15 +380,16 @@ impl<S: Source> Validator<'_, '_, S> {
         {
             return Err(Error::CandidateRejected("inventory context"));
         }
-        self.check_inventory_anchor(&inventory.epoch)
+        self.view.anchor(&inventory.epoch)?;
+        Ok(())
     }
 
     fn coupon_page_points(&mut self, key: Key) -> Result<Arc<[(Point, Point)]>> {
-        if let Some(points) = self.facts.coupon_pages.get(&key.id) {
+        if let Some(points) = self.state.facts.coupon_pages.get(&key.id) {
             return Ok(points.clone());
         }
         let bytes = self.source.read(key)?;
-        self.budget.check()?;
+        self.state.budget().check()?;
         let points = CouponPage::encoded_coupons(&bytes)?
             .into_iter()
             .map(|coupon| {
@@ -287,7 +398,7 @@ impl<S: Source> Validator<'_, '_, S> {
                 Ok((output.commitment().0, kernel.excess.0))
             })
             .collect::<Result<Arc<[_]>>>()?;
-        self.facts.coupon_pages.insert(key.id, points.clone());
+        self.state.facts.coupon_pages.insert(key.id, points.clone());
         Ok(points)
     }
 }

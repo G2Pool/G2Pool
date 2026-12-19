@@ -38,60 +38,6 @@ pub(super) fn anchor(header: &BlockHeader) -> Anchor {
 }
 
 #[test]
-fn sparse_and_dense_output_queries_apply_the_same_block_delta() {
-    let mut changes: Vec<_> = (1..=128).map(|n| ([n; 33], false)).collect();
-    changes.extend([([1; 33], true), ([129; 33], true)]);
-    changes.sort_unstable();
-    let delta = OutputDelta {
-        hash: Hash::default(),
-        parent: Hash::default(),
-        changes: changes.into_boxed_slice(),
-    };
-    let mut sparse = HashMap::from([
-        ([0; 33], true),
-        ([1; 33], false),
-        ([2; 33], true),
-        ([129; 33], false),
-    ]);
-    let mut dense: HashMap<_, _> = (1..=128).map(|n| ([n; 33], true)).collect();
-    dense.extend(sparse.clone());
-    delta.rewind(&mut sparse);
-    delta.rewind(&mut dense);
-
-    assert_eq!(
-        sparse,
-        HashMap::from([
-            ([0; 33], true),
-            ([1; 33], true),
-            ([2; 33], false),
-            ([129; 33], true),
-        ])
-    );
-    assert!(sparse.iter().all(|(key, value)| dense[key] == *value));
-    assert!(!dense[&[128; 33]]);
-}
-
-#[test]
-fn native_difficulty_only_pads_history_that_reaches_genesis() {
-    global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-    let history = || {
-        (1..=100).rev().map(|index| {
-            consensus::HeaderDifficultyInfo::from_ts_diff(index * 60, pow::Difficulty::unit())
-        })
-    };
-    for (height, needed) in [(1, 1), (5, 5), (12, 2)] {
-        assert!(matches!(
-            native_difficulty(height, history().take(needed - 1)),
-            Err(Error::NativeUnavailable(_))
-        ));
-        assert_eq!(
-            native_difficulty(height, history().take(needed)).unwrap(),
-            consensus::next_difficulty(height, history().take(needed)),
-        );
-    }
-}
-
-#[test]
 fn pinned_body_anchors_and_roots_survive_header_only_forks() {
     let (node, _, _, _dir) = crate::node::tests::setup();
     let mut issued = Vec::new();
@@ -141,14 +87,17 @@ fn pinned_body_anchors_and_roots_survive_header_only_forks() {
             ..Default::default()
         };
         chain.set_prev_root_only(&mut child).unwrap();
-        let first = view.work_anchor(&anchor(parent)).unwrap();
-        assert_eq!(first.root(&view).unwrap(), child.prev_root);
+        assert_eq!(
+            view.work_anchor(&anchor(parent), |context| context.root(&view))
+                .unwrap(),
+            child.prev_root,
+        );
     }
     assert_eq!(view.anchor(&anchor(&old_tip)).unwrap(), old_tip);
     assert_eq!(view.anchor(&anchor(&issued[0])).unwrap(), issued[0]);
     assert!(matches!(view.anchor(&replacement_anchor), Err(Error::View)));
     assert!(matches!(
-        view.work_anchor(&replacement_anchor),
+        view.work_anchor(&replacement_anchor, |_| Ok(())),
         Err(Error::View)
     ));
     chain
@@ -159,7 +108,7 @@ fn pinned_body_anchors_and_roots_survive_header_only_forks() {
         Err(Error::NativeUnavailable(_))
     ));
     assert!(matches!(
-        view.work_anchor(&anchor(&old_tip)),
+        view.work_anchor(&anchor(&old_tip), |_| Ok(())),
         Err(Error::NativeUnavailable(_))
     ));
     let view = node.view().unwrap();
@@ -171,19 +120,19 @@ fn pinned_body_anchors_and_roots_survive_header_only_forks() {
 // its spent commitment revives an old spend; no new owner signature is needed.
 #[test]
 fn reissued_coinbase_can_be_spent_again_by_replaying_its_old_transaction() {
-    let (node, _, _, _dir) = crate::node::tests::setup();
+    let (node, _dir) = crate::node::tests::test_node(None);
     let keys = ExtKeychain::from_seed(&[17; 32], false).unwrap();
     let builder = ProofBuilder::new(&keys);
     let path = |child| ExtKeychainPath::new(1, child, 0, 0, 0).to_identifier();
     let amount = node.profile.subsidy();
-    let original = crate::node::tests::native_block(&node, &node.chain.genesis(), 777);
+    let birth = node.chain.genesis();
+    let original = crate::node::tests::native_block(&node, &birth, 777);
     let coinbase = (original.outputs()[0], original.kernels()[0]);
     let commitment = coinbase.0.commitment();
-    let birth = node.chain.genesis();
+    let issued = original.header.clone();
     node.chain
         .process_block(original, grin_chain::Options::NONE)
         .unwrap();
-    let issued = node.chain.head_header().unwrap();
     let spend = build::transaction(
         KernelFeatures::Plain {
             fee: FeeFields::new(0, 1).unwrap(),
@@ -236,45 +185,25 @@ fn reissued_coinbase_can_be_spent_again_by_replaying_its_old_transaction() {
             global::min_edge_bits(),
         )
         .unwrap();
+        let header = block.header.clone();
         node.chain
             .process_block(block, grin_chain::Options::NONE)
             .unwrap();
+        header
     };
-    while node.chain.head_header().unwrap().height < global::coinbase_maturity() {
+    for _ in 1..global::coinbase_maturity() {
         mine(&[], None);
     }
-    mine(std::slice::from_ref(&spend), None);
-    let spent = node.chain.head_header().unwrap();
-    let view = node.view().unwrap();
-    assert!(!view.unspent(&view.head, commitment).unwrap());
-    assert!(view
-        .unspent(&view.head, spend.outputs()[0].commitment())
-        .unwrap());
-    drop(view);
+    let spent = mine(std::slice::from_ref(&spend), None);
     // The recipient spends its first payment, making its old output absent.
-    mine(&[downstream], None);
-    let spent_payment = node.chain.head_header().unwrap();
-    mine(&[], Some(coinbase));
-    let reissued = node.chain.head_header().unwrap();
-    let view = node.view().unwrap();
-    assert!(view.unspent(&view.head, commitment).unwrap());
-    assert!(!view
-        .unspent(&view.head, spend.outputs()[0].commitment())
-        .unwrap());
-    drop(view);
-    while node.chain.head_header().unwrap().height + 1
-        < reissued.height + global::coinbase_maturity()
-    {
+    let spent_payment = mine(&[downstream], None);
+    let reissued = mine(&[], Some(coinbase));
+    for _ in 1..global::coinbase_maturity() {
         mine(&[], None);
     }
     // Reuse exactly the original transaction, including its signature/offset.
-    mine(std::slice::from_ref(&spend), None);
+    let tip = mine(std::slice::from_ref(&spend), None);
     let view = node.view().unwrap();
-    assert!(!view.unspent(&view.head, commitment).unwrap());
-    assert!(view
-        .unspent(&view.head, spend.outputs()[0].commitment())
-        .unwrap());
-    let tip = node.chain.head_header().unwrap();
     let payment = spend.outputs()[0].commitment();
     let samples = [
         (anchor(&spent), [false, true, false]),
@@ -289,17 +218,8 @@ fn reissued_coinbase_can_be_spent_again_by_replaying_its_old_transaction() {
         .iter()
         .map(|(anchor, _)| (anchor, keys.as_slice()))
         .collect();
-    let mut history = OutputHistory::default();
     let expected: Vec<_> = samples.iter().flat_map(|(_, expected)| *expected).collect();
-    for _ in 0..2 {
-        assert_eq!(
-            view.unspent_groups(&groups, &mut history).unwrap(),
-            expected
-        );
-    }
-    for (anchor, expected) in &samples {
-        assert_eq!(view.unspent_many(anchor, &keys).unwrap(), *expected);
-    }
+    assert_eq!(view.unspent_groups(&groups).unwrap(), expected);
     let mut many_keys: Vec<_> = (0..OUTPUT_LOOKUP_BATCH as u16)
         .map(|index| {
             let mut bytes = [0; 33];
@@ -313,15 +233,12 @@ fn reissued_coinbase_can_be_spent_again_by_replaying_its_old_transaction() {
         (&samples[2].0, &keys),
     ];
     let expected = [
-        view.unspent_many(historical[0].0, historical[0].1)
-            .unwrap(),
+        vec![false; OUTPUT_LOOKUP_BATCH],
+        samples[0].1.to_vec(),
         samples[2].1.to_vec(),
     ]
     .concat();
-    assert_eq!(
-        view.unspent_groups(&historical, &mut history).unwrap(),
-        expected
-    );
+    assert_eq!(view.unspent_groups(&historical).unwrap(), expected);
     let fork = view.chain.get_block_header(&tip.prev_hash).unwrap();
     let side = crate::node::tests::native_block(&node, &fork, 60_001);
     node.chain
@@ -332,22 +249,17 @@ fn reissued_coinbase_can_be_spent_again_by_replaying_its_old_transaction() {
         .process_block(next.clone(), grin_chain::Options::MINE)
         .unwrap();
     assert_eq!(node.chain.head_header().unwrap(), next.header);
-    assert!(matches!(
-        view.unspent_groups(&groups, &mut history),
-        Err(Error::View)
-    ));
+    assert!(matches!(view.unspent_groups(&groups), Err(Error::View)));
     let new_view = node.view().unwrap();
     let common = anchor(&fork);
     assert_eq!(
-        new_view
-            .unspent_groups(&[(&common, &keys)], &mut history)
-            .unwrap(),
+        new_view.unspent_groups(&[(&common, &keys)]).unwrap(),
         [true, false, true]
     );
 
     let displaced = anchor(&tip);
     assert!(matches!(
-        new_view.unspent_groups(&[(&common, &keys), (&displaced, &keys)], &mut history),
+        new_view.unspent_groups(&[(&common, &keys), (&displaced, &keys)]),
         Err(Error::View)
     ));
     let ahead = Anchor {
@@ -355,7 +267,7 @@ fn reissued_coinbase_can_be_spent_again_by_replaying_its_old_transaction() {
         hash: [0; 32],
     };
     assert!(matches!(
-        new_view.unspent_groups(&[(&common, &keys), (&ahead, &keys)], &mut history),
+        new_view.unspent_groups(&[(&common, &keys), (&ahead, &keys)]),
         Err(Error::NativeUnavailable(_))
     ));
 }

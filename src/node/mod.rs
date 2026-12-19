@@ -67,8 +67,7 @@ pub struct Node {
     retained_scores: BTreeMap<Id, ForkScore>,
     tasks: BTreeMap<Id, Task>,
     warm: Option<(Anchor, Facts)>,
-    staged_cores: Option<Arc<crate::native::VerifiedCores>>,
-    pub(crate) candidate_checks: Arc<crate::native::CandidateChecks>,
+    pub(crate) output_deltas: Arc<Mutex<crate::native::OutputDeltas>>,
     validation_anchor: Option<Anchor>,
     reorg_epoch: u64,
     pending_heads: VecDeque<(Id, Id)>,
@@ -216,8 +215,7 @@ impl Node {
             retained_scores: BTreeMap::new(),
             tasks: BTreeMap::new(),
             warm: None,
-            staged_cores: None,
-            candidate_checks: Arc::default(),
+            output_deltas: Arc::default(),
             validation_anchor: None,
             reorg_epoch: 0,
             pending_heads: VecDeque::new(),
@@ -333,7 +331,7 @@ impl Node {
     }
     pub fn view(&self) -> Result<View<'_>> {
         View::pin(&self.chain, self.profile.clone(), crate::unix_now_i64())
-            .map(|view| view.with_candidate_checks(self.candidate_checks.clone()))
+            .map(|view| view.with_output_deltas(self.output_deltas.clone()))
     }
     pub fn revision(&self) -> Result<Revision> {
         self.store.revision()?.ok_or(Error::View)

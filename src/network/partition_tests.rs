@@ -85,8 +85,9 @@ fn a_cold_node_follows_a_moving_branch_from_an_independent_root() {
     let payout = donor
         .verified_facts(&anchor)
         .unwrap()
-        .zero_fee_payout()
+        .zero_fee_plan()
         .unwrap()
+        .record
         .clone();
     let published = donor.published.clone();
     let heads_wake = donor.heads_wake.clone();
@@ -123,7 +124,11 @@ fn a_cold_node_follows_a_moving_branch_from_an_independent_root() {
     let mut target = lock(&target).unwrap();
     assert_eq!(target.parent().unwrap(), Parent::Receipt(tip));
     assert_eq!(
-        target.verified_facts(&anchor).unwrap().zero_fee_payout(),
+        target
+            .verified_facts(&anchor)
+            .unwrap()
+            .zero_fee_plan()
+            .map(|plan| &plan.record),
         Some(&payout)
     );
     let next = tests::prepare_template(
@@ -222,8 +227,9 @@ fn cold_join_losing_shares_without_transaction_objects() {
         let payout = donor
             .verified_facts(&anchor)
             .unwrap()
-            .zero_fee_payout()
+            .zero_fee_plan()
             .unwrap()
+            .record
             .clone();
         let required = donor.store.semantic_head_keys(tip).unwrap();
         assert_eq!(
@@ -245,7 +251,11 @@ fn cold_join_losing_shares_without_transaction_objects() {
         let target = lock(&target).unwrap();
         assert_eq!(target.parent().unwrap(), Parent::Receipt(tip));
         assert_eq!(
-            target.verified_facts(&anchor).unwrap().zero_fee_payout(),
+            target
+                .verified_facts(&anchor)
+                .unwrap()
+                .zero_fee_plan()
+                .map(|plan| &plan.record),
             Some(&expected_payout)
         );
         assert_eq!(target.store.semantic_head_keys(tip).unwrap(), expected_keys);
@@ -340,6 +350,7 @@ fn cold_join_losing_shares_without_transaction_objects() {
                 &view,
                 Limits::default(),
                 Default::default(),
+                &mut crate::consensus::EvalState::default(),
             )
             .evaluate(tip)
             .unwrap();

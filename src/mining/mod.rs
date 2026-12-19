@@ -246,7 +246,7 @@ fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
         published,
         cancel,
         native_sync,
-        candidate_checks,
+        output_deltas,
         inventory_revision,
         store,
         parent,
@@ -293,7 +293,7 @@ fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
             node.published.clone(),
             node.cancel.clone(),
             node.native_sync.clone(),
-            node.candidate_checks.clone(),
+            node.output_deltas.clone(),
             catalogue.revision,
             node.store.snapshot()?,
             parent,
@@ -319,7 +319,7 @@ fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
     check_selection()?;
     store.check_deadline()?;
     let view = native::View::pin(&chain, profile.clone(), crate::unix_now_i64())?
-        .with_candidate_checks(candidate_checks.clone());
+        .with_output_deltas(output_deltas.clone());
     if view.head != revision.anchor {
         return Err(Error::View);
     }
@@ -342,7 +342,9 @@ fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
             BTreeSet::new(),
         )
     } else {
-        let mut validator = Validator::bounded(&store, &view, limits.clone(), cancel.clone());
+        let mut state = crate::consensus::EvalState::default();
+        let mut validator =
+            Validator::bounded(&store, &view, limits.clone(), cancel.clone(), &mut state);
         if let Some(facts) = &facts {
             validator.seed(facts);
         }
@@ -463,7 +465,7 @@ fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
         let mut block_outputs = transaction.outputs().to_vec();
         block_outputs.extend_from_slice(&expected_outputs);
         block_outputs.sort_unstable();
-        let bitmap_root = match view.preview_bitmap_root(
+        let (prev_root, output_roots, rproof_root, output_mmr_size) = match view.preview_outputs(
             &native_parent,
             &transaction.body.inputs,
             &block_outputs,
@@ -480,7 +482,7 @@ fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
             &block_outputs,
             &expected_outputs,
             transaction.kernels(),
-            bitmap_root,
+            output_roots.bitmap_root,
         )?;
         let append = Object::content(&reward_append)?;
         let job = Job {
@@ -535,6 +537,9 @@ fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
                 timestamp: chrono::DateTime::from_timestamp(timestamp, 0)
                     .ok_or(Error::Invalid("timestamp"))?,
                 prev_hash: native_parent.hash(),
+                prev_root,
+                output_mmr_size,
+                range_proof_root: rproof_root,
                 total_kernel_offset: offset,
                 pow: ProofOfWork {
                     total_difficulty: native_parent.total_difficulty() + target.difficulty,
@@ -555,13 +560,8 @@ fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
             )?,
         };
         check_selection()?;
-        let binding_path = match finish_block(
-            &view,
-            &native_parent,
-            &mut block,
-            reward_append.bitmap_root,
-            &e1,
-        ) {
+        let binding_path = match finish_block(&view, &native_parent, &mut block, output_roots, &e1)
+        {
             Err(Error::CandidateRejected(_)) if !empty => {
                 selection = None;
                 continue;
@@ -601,20 +601,23 @@ fn finish_block(
     view: &native::View<'_>,
     native_parent: &BlockHeader,
     block: &mut Block,
-    bitmap_root: Id,
+    output_roots: grin_chain::types::OutputRoots,
     binding_kernel: &TxKernel,
 ) -> Result<Vec<Id>> {
-    if native::hash_bytes(view.finish_template(block)?) != bitmap_root {
-        return Err(Error::Invalid("template bitmap preview mismatch"));
-    }
+    block.header.output_root = output_roots.root(&block.header);
     if block.kernels().first() != Some(binding_kernel) {
         return Err(Error::Invalid("template binding kernel position"));
     }
     let parent_peaks = view.parent_peaks(native_parent)?;
     let (kernel_root, kernel_size, binding_path) =
         native::kernel_first_leaf_proof(&parent_peaks, block.kernels())?;
-    if (kernel_root, kernel_size) != (block.header.kernel_root, block.header.kernel_mmr_size) {
-        return Err(Error::Invalid("template kernel proof mismatch"));
+    block.header.kernel_root = kernel_root;
+    block.header.kernel_mmr_size = kernel_size;
+    view.validate_candidate_body(block, native_parent)?;
+    let lookbacks = native::nrd_lookbacks(block.kernels(), block.header.version)
+        .ok_or(Error::CandidateRejected("native context"))?;
+    if view.has_nrd_conflict(Some(native_parent), &lookbacks, None)? {
+        return Err(Error::CandidateRejected("native context"));
     }
     Ok(binding_path)
 }
@@ -727,7 +730,9 @@ fn uncles(
         return Ok(vec![]);
     }
     let mut uncles = Vec::new();
-    let mut validator = Validator::bounded(store, view, limits.clone(), cancel.clone());
+    let mut state = crate::consensus::EvalState::default();
+    let mut validator =
+        Validator::bounded(store, view, limits.clone(), cancel.clone(), &mut state);
     if let Some(facts) = facts {
         validator.seed(facts);
     }

@@ -5,6 +5,7 @@ mod profile;
 mod replay_tests;
 mod reward_append;
 pub use profile::Profile;
+pub(crate) use profile::IDLE_RETARGET_BLOCKS;
 pub(crate) use reward_append::{kernel_first_leaf_proof, ParentPeaks};
 
 use crate::{codec::*, limits::Budget, Error, Result};
@@ -13,7 +14,7 @@ use grin_chain::{
     pipe,
     store::{nrd_recent_kernel_index, Batch},
     txhashset::{self, PMMRHandle},
-    types::{CommitPos, TxHashSetRoots},
+    types::{CommitPos, OutputRoots, TxHashSetRoots},
     Chain,
 };
 use grin_core::core::committed::Committed;
@@ -35,7 +36,7 @@ use grin_util::secp::{self, pedersen::Commitment};
 use std::{
     collections::{hash_map::Entry, BTreeMap, HashMap, HashSet},
     io::{self, Cursor},
-    sync::{Arc, LazyLock, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 pub(crate) const OUTPUT_LOOKUP_BATCH: usize = 256;
@@ -43,7 +44,7 @@ pub(crate) const OUTPUT_LOOKUP_BATCH: usize = 256;
 // Only relative heights requiring an ancestor lookup are collected.
 type NrdLookback = (Commitment, u64);
 
-fn nrd_lookbacks<'a>(
+pub(crate) fn nrd_lookbacks<'a>(
     kernels: impl IntoIterator<Item = &'a TxKernel>,
     version: HeaderVersion,
 ) -> Option<Vec<NrdLookback>> {
@@ -125,11 +126,6 @@ pub fn public_key(bytes: Point) -> Result<secp::key::PublicKey> {
     }
     Ok(key)
 }
-pub fn commitment(bytes: Point) -> Result<secp::pedersen::Commitment> {
-    let c = secp::pedersen::Commitment(bytes);
-    commitment_key(c).map_err(|_| Error::Invalid("commitment encoding"))?;
-    Ok(c)
-}
 pub(crate) fn commitment_key(c: secp::pedersen::Commitment) -> Result<secp::key::PublicKey> {
     c.to_pubkey(&PUBLIC_SECP)
         .map_err(|_| Error::Invalid("commitment public key"))
@@ -183,74 +179,7 @@ struct CandidateState {
     sizes: (u64, u64, u64),
 }
 
-// Rotate by a receipt window so the newest window survives every rotation.
-#[derive(Default)]
-pub(crate) struct CandidateChecks(Mutex<CandidateVerdicts>);
-
-#[derive(Default)]
-struct CandidateVerdicts {
-    generations: [HashSet<Id>; 2],
-}
-
-pub(crate) fn cacheable_body(body: &TransactionBody) -> bool {
-    // Wire encoding can normalize legacy input features and order. The
-    // batch proof verifier also uses the first proof's length.
-    matches!(body.inputs, grin_core::core::Inputs::CommitOnly(_))
-        && body
-            .outputs()
-            .iter()
-            .all(|output| output.proof.plen == secp::constants::SINGLE_BULLET_PROOF_SIZE)
-}
-
-impl CandidateChecks {
-    fn digest(block: &Block) -> Result<Option<Id>> {
-        if !cacheable_body(&block.body) {
-            return Ok(None);
-        }
-        // The verdict binds the parent, all committed roots and
-        // the complete body. Work checks the nonce and cycle independently.
-        let mut digest = blake2::blake2b::Blake2b::new(32);
-        digest.update(b"G2POOL_CHECKED_NATIVE_CANDIDATE\0");
-        digest.update(&[
-            global::get_chain_type() as u8,
-            u8::from(global::is_nrd_enabled()),
-        ]);
-        let mut writer = ser::BinWriter::new(&mut digest, ProtocolVersion(profile::NATIVE_CODEC));
-        block
-            .header
-            .write_pre_pow(&mut writer)
-            .and_then(|_| block.header.pow.write_pre_pow(&mut writer))
-            .and_then(|_| block.body.write(&mut writer))
-            .map_err(|_| Error::Invalid("native encoding"))?;
-        Ok(Some(digest.finalize().as_bytes().try_into().unwrap()))
-    }
-
-    fn contains(&self, key: Id) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .generations
-            .iter()
-            .any(|generation| generation.contains(&key))
-    }
-
-    fn insert(&self, key: Id) {
-        let mut checks = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        let [current, previous] = &mut checks.generations;
-        if current.contains(&key) || previous.contains(&key) {
-            return;
-        }
-        if current.len() == profile::MAX_PAYOUT_RECEIPTS {
-            std::mem::swap(current, previous);
-            current.clear();
-        }
-        current.insert(key);
-    }
-}
-
 const OUTPUT_HISTORY_CHANGES: usize = 240_000;
-const OUTPUT_HISTORY_BLOCKS: usize = 16_384;
-const CURRENT_OUTPUT_POINTS: usize = 8_192;
 
 struct OutputDelta {
     hash: Hash,
@@ -261,42 +190,21 @@ struct OutputDelta {
 
 impl OutputDelta {
     fn rewind(&self, presence: &mut HashMap<Point, bool>) {
-        let probes = (usize::BITS - self.changes.len().leading_zeros()) as usize;
-        if presence.len().saturating_mul(probes) < self.changes.len() {
-            for (commitment, unspent) in presence {
-                let end = self.changes.partition_point(|(key, _)| key <= commitment);
-                if let Some((_, previous)) = self.changes[..end]
-                    .last()
-                    .filter(|(key, _)| key == commitment)
-                {
-                    *unspent = *previous;
-                }
-            }
-        } else {
-            for (commitment, previous) in &*self.changes {
-                if let Some(unspent) = presence.get_mut(commitment) {
-                    *unspent = *previous;
-                }
+        for (commitment, previous) in &*self.changes {
+            if let Some(unspent) = presence.get_mut(commitment) {
+                *unspent = *previous;
             }
         }
     }
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct OutputHistory {
-    blocks: imbl::OrdMap<u64, Arc<OutputDelta>>,
-    current_head: Option<Anchor>,
-    current: imbl::OrdMap<Point, bool>,
+#[derive(Default)]
+pub(crate) struct OutputDeltas {
+    blocks: BTreeMap<u64, Arc<OutputDelta>>,
+    changes: usize,
 }
 
-impl OutputHistory {
-    fn pin_current(&mut self, head: &Anchor) {
-        if self.current_head.as_ref() != Some(head) {
-            self.current.clear();
-            self.current_head = Some(head.clone());
-        }
-    }
-
+impl OutputDeltas {
     fn delta(&mut self, chain: &Chain, height: u64, hash: Hash) -> Result<Arc<OutputDelta>> {
         use grin_core::core::Inputs;
 
@@ -322,8 +230,9 @@ impl OutputHistory {
                 changes.extend(inputs.iter().map(|input| (input.commitment().0, true)));
             }
         }
-        // Undo creations before restoring spends for the same commitment.
-        changes.sort_unstable();
+        // Preserve the spend (true) when undoing both changes to a commitment.
+        changes.sort_unstable_by_key(|change| std::cmp::Reverse(*change));
+        changes.dedup_by_key(|(commitment, _)| *commitment);
         let delta = Arc::new(OutputDelta {
             hash,
             parent: block.header.prev_hash,
@@ -332,19 +241,23 @@ impl OutputHistory {
         // Prefer recent deltas. A deeper walk can stream older blocks
         // without evicting the suffix that the next query will repeat.
         if delta.changes.len() <= OUTPUT_HISTORY_CHANGES {
-            self.blocks.remove(&height);
-            let mut changes: usize = self.blocks.values().map(|block| block.changes.len()).sum();
-            while changes + delta.changes.len() > OUTPUT_HISTORY_CHANGES
-                || self.blocks.len() >= OUTPUT_HISTORY_BLOCKS
+            if let Some(previous) = self.blocks.remove(&height) {
+                self.changes -= previous.changes.len();
+            }
+            while self.changes + delta.changes.len() > OUTPUT_HISTORY_CHANGES
+                || self.blocks.len() >= consensus::WEEK_HEIGHT as usize
             {
-                let &(oldest, ref previous) =
-                    self.blocks.get_min().expect("nonempty output history");
+                let (&oldest, _) = self
+                    .blocks
+                    .first_key_value()
+                    .expect("nonempty output history");
                 if oldest > height {
                     return Ok(delta);
                 }
-                changes -= previous.changes.len();
-                self.blocks.remove(&oldest);
+                let (_, previous) = self.blocks.pop_first().expect("nonempty output history");
+                self.changes -= previous.changes.len();
             }
+            self.changes += delta.changes.len();
             self.blocks.insert(height, delta.clone());
         }
         Ok(delta)
@@ -352,19 +265,19 @@ impl OutputHistory {
 }
 
 struct WorkAnchor {
-    view_head: Anchor,
     anchor: Anchor,
     header: BlockHeader,
     target: consensus::HeaderDifficultyInfo,
-    root: OnceLock<Hash>,
+    root: Option<Hash>,
 }
 impl WorkAnchor {
-    fn root(&self, view: &View<'_>) -> Result<Hash> {
-        if let Some(root) = self.root.get() {
-            return Ok(*root);
+    fn root(&mut self, view: &View<'_>) -> Result<Hash> {
+        if let Some(root) = self.root {
+            return Ok(root);
         }
         let root = view.header_root(&self.header)?;
-        Ok(*self.root.get_or_init(|| root))
+        self.root = Some(root);
+        Ok(root)
     }
 }
 
@@ -373,9 +286,8 @@ pub struct View<'a> {
     pub profile: Profile,
     pub head: Anchor,
     pub now: i64,
-    work_anchor: Mutex<Option<Arc<WorkAnchor>>>,
-    staged_cores: Option<Arc<VerifiedCores>>,
-    candidate_checks: Option<Arc<CandidateChecks>>,
+    work_anchor: Mutex<Option<WorkAnchor>>,
+    output_deltas: Arc<Mutex<OutputDeltas>>,
 }
 impl<'a> View<'a> {
     pub fn pin(chain: &'a Chain, profile: Profile, now: i64) -> Result<Self> {
@@ -392,30 +304,12 @@ impl<'a> View<'a> {
             },
             now,
             work_anchor: Mutex::new(None),
-            staged_cores: None,
-            candidate_checks: None,
+            output_deltas: Arc::default(),
         })
     }
-    pub(crate) fn with_staged_cores(mut self, cores: Option<Arc<VerifiedCores>>) -> Self {
-        self.staged_cores = cores;
+    pub(crate) fn with_output_deltas(mut self, deltas: Arc<Mutex<OutputDeltas>>) -> Self {
+        self.output_deltas = deltas;
         self
-    }
-    pub(crate) fn with_candidate_checks(mut self, checks: Arc<CandidateChecks>) -> Self {
-        self.candidate_checks = Some(checks);
-        self
-    }
-    pub(crate) fn authenticate_core(&self, id: Id, bytes: &[u8]) -> Result<Arc<Work>> {
-        if let Some((_, work)) = self
-            .staged_cores
-            .as_ref()
-            .filter(|batch| batch.matches(self))
-            .and_then(|batch| batch.cores.get(&id))
-            .filter(|(staged, _)| staged.as_ref() == bytes)
-        {
-            self.check()?;
-            return Ok(work.clone());
-        }
-        Ok(Arc::new(Work::verify_keyed(bytes, id, self)?))
     }
     pub fn check(&self) -> Result<()> {
         let h = self.chain.head().map_err(unavailable)?;
@@ -524,29 +418,31 @@ impl<'a> View<'a> {
             result => result,
         }
     }
-    fn work_anchor(&self, anchor: &Anchor) -> Result<Arc<WorkAnchor>> {
+    fn work_anchor<T>(
+        &self,
+        anchor: &Anchor,
+        use_anchor: impl FnOnce(&mut WorkAnchor) -> Result<T>,
+    ) -> Result<T> {
         // Lineage batches commonly verify several cores on the same native
         // anchor. One entry avoids repeated Grin reads with fixed memory.
         let mut cached = self
             .work_anchor
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(context) = &*cached {
-            if context.anchor == *anchor && context.view_head == self.head {
+        if let Some(context) = &mut *cached {
+            if context.anchor == *anchor {
                 self.check_anchor_view()?;
-                return Ok(context.clone());
+                return use_anchor(context);
             }
         }
         let header = self.anchor(anchor)?;
-        let context = Arc::new(WorkAnchor {
-            view_head: self.head.clone(),
+        let context = cached.insert(WorkAnchor {
             anchor: anchor.clone(),
             target: self.target_after(&header)?,
             header,
-            root: OnceLock::new(),
+            root: None,
         });
-        *cached = Some(context.clone());
-        Ok(context)
+        use_anchor(context)
     }
     fn header_root(&self, parent: &BlockHeader) -> Result<Hash> {
         let headers = self.chain.header_pmmr();
@@ -611,7 +507,7 @@ impl<'a> View<'a> {
         Ok(())
     }
     pub fn target(&self, a: &Anchor) -> Result<consensus::HeaderDifficultyInfo> {
-        Ok(self.work_anchor(a)?.target.clone())
+        self.work_anchor(a, |context| Ok(context.target.clone()))
     }
     fn target_after(&self, parent: &BlockHeader) -> Result<consensus::HeaderDifficultyInfo> {
         let height = parent
@@ -628,13 +524,12 @@ impl<'a> View<'a> {
         a: &Anchor,
         commitments: &[secp::pedersen::Commitment],
     ) -> Result<Vec<bool>> {
-        self.unspent_groups(&[(a, commitments)], &mut OutputHistory::default())
+        self.unspent_groups(&[(a, commitments)])
     }
     /// Return membership in request order, walking the pinned body chain once.
     pub(crate) fn unspent_groups(
         &self,
         groups: &[(&Anchor, &[secp::pedersen::Commitment])],
-        history: &mut OutputHistory,
     ) -> Result<Vec<bool>> {
         use std::cmp::Reverse;
 
@@ -643,7 +538,7 @@ impl<'a> View<'a> {
         }
         if let [(anchor, commitments)] = groups {
             if **anchor == self.head {
-                return self.current_unspent(commitments, history);
+                return self.current_unspent(commitments);
             }
         }
         self.check()?;
@@ -668,7 +563,7 @@ impl<'a> View<'a> {
         let mut presence: HashMap<_, _> = commitments
             .iter()
             .map(|key| key.0)
-            .zip(self.current_unspent(&commitments, history)?)
+            .zip(self.current_unspent(&commitments)?)
             .collect();
         let mut height = self.head.height;
         let mut hash = Hash::from_vec(&self.head.hash);
@@ -679,7 +574,11 @@ impl<'a> View<'a> {
                 if (self.head.height - height).is_multiple_of(64) {
                     self.check()?;
                 }
-                let delta = history.delta(self.chain, height, hash)?;
+                let delta = self
+                    .output_deltas
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .delta(self.chain, height, hash)?;
                 delta.rewind(&mut presence);
                 hash = delta.parent;
                 height -= 1;
@@ -945,24 +844,22 @@ impl<'a> View<'a> {
         if self.has_nrd_conflict(None, &lookbacks, None)? {
             return Ok(false);
         }
-        let inputs = tx.inputs();
-        if inputs.is_empty() {
-            return Ok(true);
-        }
         let headers = self.chain.header_pmmr();
         let tree = self.chain.txhashset();
         let spent = {
             let headers = headers.read();
             let tree = tree.read();
             self.checked_body_state(&tree)?;
-            txhashset::utxo_view(&headers, &tree, |view, batch| {
-                view.validate_inputs(&inputs, batch)
-            })
+            txhashset::utxo_view(&headers, &tree, |view, batch| view.validate_tx(tx, batch))
         };
         self.check()?;
         let spent = match spent {
             Ok(outputs) => outputs,
-            Err(grin_chain::Error::AlreadySpent(_) | grin_chain::Error::OutputNotFound) => {
+            Err(
+                grin_chain::Error::AlreadySpent(_)
+                | grin_chain::Error::OutputNotFound
+                | grin_chain::Error::DuplicateCommitment(_),
+            ) => {
                 return Ok(false);
             }
             Err(error) => return Err(unavailable(error)),
@@ -983,11 +880,7 @@ impl<'a> View<'a> {
         Ok(newest_coinbase <= self.body_header(cutoff)?.output_mmr_size)
     }
 
-    fn current_unspent(
-        &self,
-        commitments: &[secp::pedersen::Commitment],
-        history: &mut OutputHistory,
-    ) -> Result<Vec<bool>> {
+    fn current_unspent(&self, commitments: &[secp::pedersen::Commitment]) -> Result<Vec<bool>> {
         let headers = self.chain.header_pmmr();
         let tree = self.chain.txhashset();
         let store = self.chain.store();
@@ -997,14 +890,9 @@ impl<'a> View<'a> {
             let _headers = headers.read();
             let tree = tree.read();
             let head = self.checked_body_state(&tree)?;
-            history.pin_current(&self.head);
             let outputs = tree.output_pmmr_at(&head);
             let proofs = tree.rangeproof_pmmr_at(&head);
             for commitment in batch {
-                if let Some(&unspent) = history.current.get(&commitment.0) {
-                    result.push(unspent);
-                    continue;
-                }
                 let entry = store
                     .get_output_pos_height(commitment)
                     .map_err(unavailable)?;
@@ -1021,107 +909,40 @@ impl<'a> View<'a> {
                         ));
                     }
                 }
-                let unspent = entry.is_some();
-                // Keep the existing entries useful to subsequent queries
-                // even when a batch spans more points than we can retain.
-                if history.current.len() < CURRENT_OUTPUT_POINTS {
-                    history.current.insert(commitment.0, unspent);
-                }
-                result.push(unspent);
+                result.push(entry.is_some());
             }
         }
         self.check()?;
         Ok(result)
     }
-    /// Grin has already validated the body if the same candidate was mined
-    /// on the pinned body chain, possibly under a different proof of work.
-    fn matches_canonical_candidate(&self, header: &BlockHeader, digest: Id) -> Result<bool> {
-        if header.height == 0 || header.height > self.head.height {
-            return Ok(false);
-        }
-        let canonical = self.body_header(header.height)?;
-        let hash = canonical.hash();
-        if canonical.kernel_root != header.kernel_root
-            || !self.chain.block_exists(hash).map_err(unavailable)?
-        {
-            return Ok(false);
-        }
-        let accepted = self.chain.get_block(&hash).map_err(unavailable)?;
-        // Grin's Output equality ignores its rangeproof. Compare the
-        // canonical encoding of every input, output, kernel and header.
-        let matches = CandidateChecks::digest(&accepted)? == Some(digest);
-        self.check()?;
-        Ok(matches)
-    }
-
     pub fn candidate(&self, block: &Block) -> Result<()> {
-        let digest = CandidateChecks::digest(block)?;
-        let check = self.candidate_checks.as_deref().zip(digest);
-        if check.is_some_and(|(checks, digest)| checks.contains(digest)) {
-            self.candidate_parent(block)?;
-            self.check()?;
-            return Ok(());
-        }
+        let parent = self.candidate_parent(block)?;
+        self.validate_candidate_body(block, &parent)?;
+        let state = self.apply_to_state(block, &parent)?;
         let header = &block.header;
-        let canonical = match digest {
-            Some(digest) => self.matches_canonical_candidate(header, digest)?,
-            None => false,
-        };
-        if !canonical {
-            let parent = self.candidate_parent(block)?;
-            let state = self.apply_candidate(block, &parent)?;
-            state
-                .roots
-                .validate(header)
-                .map_err(|_| Error::CandidateRejected("native roots"))?;
-            if state.sizes
-                != (
-                    header.output_mmr_size,
-                    header.output_mmr_size,
-                    header.kernel_mmr_size,
-                )
-            {
-                return Err(Error::CandidateRejected("native sizes"));
-            }
-        }
-        if let Some((checks, digest)) = check {
-            checks.insert(digest);
+        state
+            .roots
+            .validate(header)
+            .map_err(|_| Error::CandidateRejected("native roots"))?;
+        if state.sizes
+            != (
+                header.output_mmr_size,
+                header.output_mmr_size,
+                header.kernel_mmr_size,
+            )
+        {
+            return Err(Error::CandidateRejected("native sizes"));
         }
         Ok(())
     }
 
-    pub(crate) fn finish_template(&self, block: &mut Block) -> Result<Hash> {
-        let parent = self.candidate_parent(block)?;
-        let CandidateState {
-            prev_root,
-            roots,
-            sizes: (outputs, rangeproofs, kernels),
-        } = self.apply_candidate(block, &parent)?;
-        if outputs != rangeproofs {
-            return Err(Error::Invalid("native output and rangeproof sizes differ"));
-        }
-        let header = &mut block.header;
-        header.output_mmr_size = outputs;
-        header.kernel_mmr_size = kernels;
-        header.prev_root = prev_root;
-        header.output_root = roots.output_root(header);
-        header.range_proof_root = roots.rproof_root;
-        header.kernel_root = roots.kernel_root;
-        if let Some(checks) = &self.candidate_checks {
-            if let Some(digest) = CandidateChecks::digest(block)? {
-                checks.insert(digest);
-            }
-        }
-        Ok(roots.output_roots.bitmap_root)
-    }
-
-    pub(crate) fn preview_bitmap_root(
+    pub(crate) fn preview_outputs(
         &self,
         parent: &BlockHeader,
         inputs: &Inputs,
         sorted_outputs: &[Output],
         height: u64,
-    ) -> Result<Hash> {
+    ) -> Result<(Hash, OutputRoots, Hash, u64)> {
         let preview = Block {
             header: BlockHeader {
                 height,
@@ -1132,11 +953,15 @@ impl<'a> View<'a> {
                 .map_err(|_| Error::Invalid("preview block order"))?,
         };
         let canonical = self.candidate_parent(&preview)?;
-        Ok(self
-            .apply_to_state(&preview, &canonical)?
-            .roots
-            .output_roots
-            .bitmap_root)
+        let CandidateState {
+            prev_root,
+            roots,
+            sizes: (outputs, rangeproofs, _),
+        } = self.apply_to_state(&preview, &canonical)?;
+        if outputs != rangeproofs {
+            return Err(Error::Invalid("native output and rangeproof sizes differ"));
+        }
+        Ok((prev_root, roots.output_roots, roots.rproof_root, outputs))
     }
 
     fn candidate_parent(&self, block: &Block) -> Result<BlockHeader> {
@@ -1153,7 +978,11 @@ impl<'a> View<'a> {
         Ok(parent)
     }
 
-    fn apply_candidate(&self, block: &Block, parent: &BlockHeader) -> Result<CandidateState> {
+    pub(crate) fn validate_candidate_body(
+        &self,
+        block: &Block,
+        parent: &BlockHeader,
+    ) -> Result<()> {
         block
             .validate(&parent.total_kernel_offset)
             .map_err(|_| Error::CandidateRejected("native body"))?;
@@ -1167,7 +996,7 @@ impl<'a> View<'a> {
         (sums, body)
             .verify_kernel_sums(block.header.overage(), block.header.total_kernel_offset())
             .map_err(|_| Error::Invalid("native kernel sums"))?;
-        self.apply_to_state(block, parent)
+        Ok(())
     }
 
     fn apply_to_state(&self, block: &Block, parent: &BlockHeader) -> Result<CandidateState> {
@@ -1199,7 +1028,7 @@ impl<'a> View<'a> {
                 view.verify_coinbase_maturity(&block.inputs(), block.header.height, batch)
                     .map_err(candidate_context_error)?;
                 // Grin checks output uniqueness and resolves inputs in
-                // apply_block. The body check above already enforced cut-through.
+                // apply_block. The completed block also undergoes cut-through checks.
                 ext.extension
                     .apply_block(block, ext.header_extension, batch)
                     .map_err(candidate_context_error)?;
@@ -1301,200 +1130,6 @@ pub(crate) fn check_work_proof_shape(header: &BlockHeader, profile: &Profile) ->
     Ok(())
 }
 
-#[derive(Debug)]
-pub(crate) struct VerifiedCores {
-    head: Anchor,
-    profile: Profile,
-    checked_at: i64,
-    cores: BTreeMap<Id, (Arc<[u8]>, Arc<Work>)>,
-}
-impl VerifiedCores {
-    pub(crate) fn new(view: &View<'_>) -> Self {
-        Self {
-            head: view.head.clone(),
-            profile: view.profile.clone(),
-            checked_at: view.now,
-            cores: BTreeMap::new(),
-        }
-    }
-    fn matches(&self, view: &View<'_>) -> bool {
-        self.profile == view.profile && self.head == view.head && view.now >= self.checked_at
-    }
-    pub(crate) fn ids(&self) -> impl Iterator<Item = Id> + '_ {
-        self.cores.keys().copied()
-    }
-    pub(crate) fn rebase(&mut self, view: &View<'_>) -> Result<()> {
-        if self.profile != view.profile || view.now < self.checked_at {
-            return Err(Error::View);
-        }
-        if self.head != view.head {
-            // Core checks depend on the canonical prefix through each job's
-            // anchor. An extension preserves that entire prefix.
-            if !view.extends(&self.head)? {
-                return Err(Error::View);
-            }
-        }
-        view.check()?;
-        self.head = view.head.clone();
-        Ok(())
-    }
-    pub(crate) fn check(&mut self, id: Id, bytes: Arc<[u8]>, view: &View<'_>) -> Result<()> {
-        if !self.matches(view) {
-            return Err(Error::View);
-        }
-        let work = Work::verify_keyed(&bytes, id, view)?;
-        self.cores.insert(id, (bytes, Arc::new(work)));
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct RetargetEvidence {
-    pub primaries: usize,
-    pub uncle_frames: usize,
-}
-
-pub(crate) type AuthenticatedHistory = (Vec<(u64, u128)>, Option<u64>, RetargetEvidence);
-
-pub(crate) fn authenticated_history<F>(
-    view: &View<'_>,
-    parent: &Parent,
-    anchor_height: u64,
-    mut load: F,
-) -> Result<AuthenticatedHistory>
-where
-    F: FnMut(Id, Option<&Work>) -> Result<Arc<Work>>,
-{
-    let mut cursor = match parent {
-        Parent::Root => None,
-        Parent::Receipt(id) => Some(*id),
-    };
-    let depth = usize::from(view.profile.uncle_depth());
-    let mut remaining = view.profile.retarget_receipts();
-    let mut sampled = 0;
-    let mut uncle_support = 0;
-    let mut spine: Vec<Arc<Work>> = Vec::new();
-    let mut credited = HashSet::new();
-    let mut newer_height = anchor_height;
-    let mut restart = None;
-    // Also read the primary just outside the samples for an idle-gap witness.
-    while spine.len() <= sampled || spine.len() < uncle_support {
-        let Some(id) = cursor else { break };
-        if !credited.insert(id) {
-            return Err(Error::CandidateRejected("retarget ancestry cycle"));
-        }
-        let work = load(id, None)?;
-        let height = work.job.anchor.height;
-        let gap = newer_height
-            .checked_sub(height)
-            .ok_or(Error::CandidateRejected("retarget anchor regression"))?;
-        let index = spine.len();
-        if index == sampled {
-            if gap >= profile::IDLE_RETARGET_BLOCKS {
-                let seed = if index == 0 {
-                    let halvings = (gap / profile::IDLE_RETARGET_BLOCKS).min(u64::from(u64::BITS));
-                    work.job
-                        .difficulty
-                        .checked_shr(halvings as u32)
-                        .unwrap_or(0)
-                } else {
-                    spine[index - 1].job.difficulty
-                };
-                restart = Some((newer_height, seed));
-            } else if remaining > 0 {
-                let uncles = work.job.uncles.0.len();
-                remaining = remaining.saturating_sub(1 + uncles);
-                sampled += 1;
-                if uncles != 0 {
-                    // Keep the oldest eligible sibling and its parent.
-                    uncle_support = index + depth + 2;
-                }
-            }
-        }
-        newer_height = height;
-        cursor = match work.job.parent {
-            Parent::Root => None,
-            Parent::Receipt(id) => Some(id),
-        };
-        spine.push(work);
-    }
-    let oldest_height = restart.map_or(0, |(height, _)| height);
-
-    let mut cumulative = vec![0u128; sampled + 1];
-    let mut samples = Vec::with_capacity(sampled);
-    for (index, work) in spine[..sampled].iter().enumerate().rev() {
-        let job = work.job();
-        let ancestors = &spine[index + 1..(index + 1 + depth).min(spine.len())];
-        let primary = samples.len();
-        let mut primary_work = cumulative[index + 1]
-            .checked_add(u128::from(job.difficulty))
-            .ok_or(Error::CandidateRejected("retarget work overflow"))?;
-        samples.push((
-            u64::try_from(job.timestamp).map_err(|_| Error::CandidateRejected("timestamp"))?,
-            primary_work,
-        ));
-        for uncle in job.uncles.0.iter().copied() {
-            if !credited.insert(uncle) {
-                return Err(Error::CandidateRejected("retarget duplicate uncle"));
-            }
-            let uw = load(uncle, Some(work))?;
-            let uj = uw.job();
-            let Some(sibling) = ancestors
-                .iter()
-                .position(|ancestor| ancestor.job.matches_uncle(uj, job.anchor.height))
-            else {
-                return Err(Error::CandidateRejected("retarget uncle relation"));
-            };
-            // These cores have authenticated PoW but do not have their
-            // assigned targets certified here. Check the uncle's edge.
-            let parent_index = index + 2 + sibling;
-            if matches!(uj.parent, Parent::Receipt(_))
-                && !spine
-                    .get(parent_index)
-                    .is_some_and(|p| p.job.anchor.height <= uj.anchor.height)
-            {
-                return Err(Error::CandidateRejected("retarget uncle parent"));
-            }
-            if ancestors
-                .iter()
-                .any(|ancestor| ancestor.job.uncles.0.contains(&uncle))
-            {
-                return Err(Error::CandidateRejected("retarget uncle relation"));
-            }
-            if uj.anchor.height < oldest_height {
-                continue;
-            }
-            // The sibling is at index + 1 + sibling. Its parent is one
-            // position older and may lie outside the sampled window.
-            let uncle_parent = cumulative.get(parent_index).copied().unwrap_or(0);
-            let uncle_cumulative = uncle_parent
-                .checked_add(u128::from(uj.difficulty))
-                .ok_or(Error::CandidateRejected("retarget work overflow"))?;
-            samples.push((
-                u64::try_from(uj.timestamp).map_err(|_| Error::CandidateRejected("timestamp"))?,
-                uncle_cumulative,
-            ));
-            primary_work = primary_work
-                .checked_add(u128::from(uj.difficulty))
-                .ok_or(Error::CandidateRejected("retarget work overflow"))?;
-        }
-        cumulative[index] = primary_work;
-        samples[primary].1 = primary_work;
-    }
-    let starting_target = restart.map(|(_, seed)| seed).or_else(|| {
-        // A full retarget window has enough work to drop the root prior.
-        if remaining > 0 {
-            spine.last().map(|root| root.job.difficulty)
-        } else {
-            None
-        }
-    });
-    let evidence = RetargetEvidence {
-        primaries: spine.len(),
-        uncle_frames: sampled,
-    };
-    Ok((samples, starting_target, evidence))
-}
 impl Work {
     pub fn id(&self) -> Id {
         self.id
@@ -1505,7 +1140,7 @@ impl Work {
     pub(crate) fn meets_native_target(&self) -> bool {
         self.header.pow.to_difficulty(self.header.height).to_num() >= self.native_target
     }
-    fn verify_keyed(bytes: &[u8], expected: Id, view: &View<'_>) -> Result<Self> {
+    pub(crate) fn verify_keyed(bytes: &[u8], expected: Id, view: &View<'_>) -> Result<Self> {
         // Check routing before decoding the inline candidate job.
         if Core::encoded_work_id(bytes).map_err(candidate_data_error)? != expected {
             return Err(Error::Invalid("core WorkID"));
@@ -1534,9 +1169,10 @@ impl Work {
         if !signature_valid(core.signature, job_id, &account) {
             return Err(Error::CandidateRejected("job signature"));
         }
-        let anchor = view.work_anchor(&job.anchor)?;
-        let parent = &anchor.header;
-        let target = &anchor.target;
+        let (parent, target) = view.work_anchor(&job.anchor, |context| {
+            Ok((context.header.clone(), context.target.clone()))
+        })?;
+        let parent = &parent;
         let native_target = target.difficulty.to_num();
         if header.prev_hash != parent.hash()
             || header.height
@@ -1587,7 +1223,7 @@ impl Work {
             &core.binding_path.0,
         )?;
         pow::verify_size(&header).map_err(|_| Error::CandidateRejected("native cycle"))?;
-        if header.prev_root != anchor.root(view)? {
+        if header.prev_root != view.work_anchor(&job.anchor, |context| context.root(view))? {
             return Err(Error::CandidateRejected("header PMMR root"));
         }
         let work = Self {
@@ -1617,8 +1253,8 @@ pub fn reward(c: &Coupon) -> Result<(Output, TxKernel)> {
 pub(crate) fn reward_bytes(output: &[u8], kernel: &[u8]) -> Result<(Output, TxKernel)> {
     let output: Output = parse(output)?;
     let kernel: TxKernel = parse(kernel)?;
-    commitment(output.commitment().0)?;
-    commitment(kernel.excess.0)?;
+    commitment_key(output.commitment())?;
+    commitment_key(kernel.excess)?;
     Ok((output, kernel))
 }
 
@@ -1804,34 +1440,19 @@ pub(crate) fn add_pool_rewards(
 ) -> Result<TransactionBody> {
     let added = 1 + coupons.len();
     let added_kernels = added + binding.len();
-    let outputs = body.outputs.len() + added;
-    let kernels = body.kernels.len() + added_kernels;
-    let rewards = std::iter::once(finder).chain(coupons);
-    let existing = body.outputs.len().max(body.kernels.len());
-    // Sparse additions need only a few binary searches. For dense payouts,
-    // hash each entry once for sorting and move the large outputs in place.
-    if added_kernels * ((existing + added_kernels).ilog2() as usize) < existing {
-        body = binding.into_iter().fold(body, TransactionBody::with_kernel);
-        body = rewards.fold(body, |body, (output, kernel)| {
-            body.with_output(output).with_kernel(kernel)
-        });
-    } else {
-        body.outputs.reserve(added);
-        body.kernels.reserve(added_kernels);
-        body.kernels.extend(binding);
-        for (output, kernel) in rewards {
-            body.outputs.push(output);
-            body.kernels.push(kernel);
-        }
-        body.outputs
-            .sort_by_cached_key(|output| output.identifier.hash());
-        body.outputs.dedup_by_key(|output| output.identifier.hash());
-        body.kernels.sort_by_cached_key(|kernel| kernel.hash());
-        body.kernels.dedup_by_key(|kernel| kernel.hash());
+    body.outputs.reserve(added);
+    body.kernels.reserve(added_kernels);
+    body.kernels.extend(binding);
+    for (output, kernel) in std::iter::once(finder).chain(coupons) {
+        body.outputs.push(output);
+        body.kernels.push(kernel);
     }
-    // Grin's insertion helpers collapse equal entries. The signed job
-    // commits to every entry, so assembly must fail if one disappeared.
-    if body.outputs.len() != outputs || body.kernels.len() != kernels {
+    body.outputs
+        .sort_by_cached_key(|output| output.identifier.hash());
+    body.kernels.sort_by_cached_key(|kernel| kernel.hash());
+    if body.outputs.windows(2).any(|pair| pair[0] == pair[1])
+        || body.kernels.windows(2).any(|pair| pair[0] == pair[1])
+    {
         return Err(Error::CandidateRejected("pool reward collision"));
     }
     Ok(body)

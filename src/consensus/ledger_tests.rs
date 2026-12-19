@@ -30,15 +30,13 @@ fn frame(id: u8, height: u64, parent: Option<u8>, uncle: Option<(u8, u64)>) -> A
         primary,
         uncles,
         parent: parent.map(|id| [id; 32]),
-        trace: Trace::join([]),
-        checked_at: 0,
-        uncle_depth: 8,
+        keys: BTreeSet::new(),
     })
 }
 
 #[test]
 fn rolling_pruning_matches_cold_recomputation() {
-    for window in 1..=12 {
+    for window in 1usize..=12 {
         let mut warm = Ledger::default();
         let mut chain = Vec::new();
         for n in 0..48u8 {
@@ -48,9 +46,19 @@ fn rolling_pruning_matches_cold_recomputation() {
                 n.checked_sub(1),
                 Some((n + 128, u64::from(n.saturating_sub(2)))),
             );
-            warm.prepend(next.clone()).unwrap();
+            let mut joined = Ledger::default();
+            joined.append(next.clone()).unwrap();
+            if let Some(parent) = next.parent {
+                let (suffix, boundary) = warm
+                    .suffix_for_score(parent, window.saturating_sub(joined.receipt_count()), 0, 0)
+                    .unwrap();
+                for frame in suffix {
+                    joined.append(frame.clone()).unwrap();
+                }
+                joined.boundary = boundary;
+            }
+            warm = joined;
             chain.insert(0, next);
-            warm.trim(window);
             let mut cold = Ledger::default();
             for frame in &chain {
                 if cold.receipt_count() >= window {
@@ -75,17 +83,18 @@ fn rolling_pruning_matches_cold_recomputation() {
 #[test]
 fn uncle_still_blocks_duplicates_until_its_frame_is_removed() {
     let mut ledger = Ledger::default();
-    ledger.append(frame(1, 5, None, Some((2, 1)))).unwrap();
-    assert_eq!(ledger.full(2, 0), BTreeSet::from([[1; 32], [2; 32]]));
-    let before = ledger.full(2, 0);
+    ledger.append(frame(3, 8, Some(1), None)).unwrap();
+    ledger.append(frame(1, 5, Some(0), Some((2, 1)))).unwrap();
+    let before = ledger.full(3, 0);
     assert!(matches!(
-        ledger.prepend(frame(3, 6, Some(1), Some((2, 1)))),
+        ledger.append(frame(0, 4, None, Some((2, 1)))),
         Err(Error::Invalid("duplicate contribution"))
     ));
-    assert_eq!(ledger.full(2, 0), before);
-    ledger.trim(0);
-    ledger.prepend(frame(3, 8, Some(1), Some((2, 1)))).unwrap();
-    assert_eq!(ledger.full(2, 0), BTreeSet::from([[3; 32], [2; 32]]));
+    assert_eq!(ledger.full(3, 0), before);
+    ledger.trim(1);
+    assert_eq!(ledger.boundary.take(), Some([1; 32]));
+    ledger.append(frame(1, 5, Some(0), Some((2, 1)))).unwrap();
+    assert_eq!(ledger.full(3, 0), before);
 }
 
 
@@ -115,16 +124,22 @@ fn common_primary_is_discovered_through_a_retained_boundary() {
     parent.append(frame(19, 10, Some(99), None)).unwrap();
     parent.append(frame(99, 10, None, None)).unwrap();
 
-    let mut child = parent.clone();
-    child.prepend(frame(21, 10, Some(20), None)).unwrap();
+    let mut child = Ledger::default();
+    child.append(frame(21, 10, Some(20), None)).unwrap();
+    for frame in &parent.frames {
+        child.append(frame.clone()).unwrap();
+    }
     assert_eq!(parent.anchored_work(10), 141);
     assert_eq!(child.anchored_work(10), 163);
     child.trim(3);
     assert_eq!(child.boundary, Some([99; 32]));
     assert_eq!(child.common_primary(&parent), Some((1, 0)));
-    parent.rewind_to([99; 32]);
-    assert_eq!(child.common_primary(&parent), Some((3, 0)));
-    assert_eq!(parent.common_primary(&child), Some((0, 3)));
+    let mut ancestor = Ledger::default();
+    ancestor
+        .append(parent.frames.back().unwrap().clone())
+        .unwrap();
+    assert_eq!(child.common_primary(&ancestor), Some((3, 0)));
+    assert_eq!(ancestor.common_primary(&child), Some((0, 3)));
 }
 
 #[test]
@@ -156,27 +171,30 @@ fn fixed_anchor_ranking_converges_across_all_arrival_orders() {
             // or PoW assertion is made about these synthetic receipts.
             facts.work.insert(
                 id,
-                Arc::new(Work {
-                    id,
-                    job: Job {
-                        pool_id: profile.pool_id,
-                        anchor: anchor.clone(),
-                        timestamp,
-                        parent: parent.map_or(Parent::Root, |n| Parent::Receipt([n; 32])),
-                        account: [0; 33],
-                        inventory: [0; 32],
-                        inventory_revision: 0,
-                        difficulty: 20,
-                        uncles: List(vec![]),
-                        transaction_only: [0; 32],
-                        finder_reward: [0; 32],
-                        reward_append: [0; 32],
-                    },
-                    header: grin_core::core::BlockHeader::default(),
-                    native_target: 20,
-                    binding_job: [0; 32],
-                    bind_nonce: 0,
-                }),
+                AuthenticatedWork {
+                    digest: id,
+                    work: Arc::new(Work {
+                        id,
+                        job: Job {
+                            pool_id: profile.pool_id,
+                            anchor: anchor.clone(),
+                            timestamp,
+                            parent: parent.map_or(Parent::Root, |n| Parent::Receipt([n; 32])),
+                            account: [0; 33],
+                            inventory: [0; 32],
+                            inventory_revision: 0,
+                            difficulty: 20,
+                            uncles: List(vec![]),
+                            transaction_only: [0; 32],
+                            finder_reward: [0; 32],
+                            reward_append: [0; 32],
+                        },
+                        header: grin_core::core::BlockHeader::default(),
+                        native_target: 20,
+                        binding_job: [0; 32],
+                        bind_nonce: 0,
+                    }),
+                },
             );
         }
         facts.topology = Some(Arc::new(ledger));

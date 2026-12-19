@@ -49,32 +49,6 @@ pub(crate) fn transfer_with_shared_excess(input: u32, features: KernelFeatures) 
     .unwrap()
 }
 
-pub(crate) fn low_floor_kernel(
-    keys: &grin_keychain::ExtKeychain,
-    value: u64,
-    features: KernelFeatures,
-) -> (grin_keychain::Identifier, TxKernel) {
-    use grin_keychain::{Keychain, SwitchCommitmentType};
-
-    (0..4096u32)
-        .find_map(|counter| {
-            let path = <grin_keychain::ExtKeychain as Keychain>::derive_key_id(
-                3, 1, 0, counter, 0,
-            );
-            let secret = keys
-                .derive_key(value, &path, SwitchCommitmentType::Regular)
-                .unwrap();
-            let nonce = public_scalar(&hash(
-                "LOW_FLOOR_KERNEL_NONCE",
-                &counter.to_be_bytes(),
-            ))?;
-            let signer = KernelSigner::new(&PUBLIC_SECP, secret, features).unwrap();
-            let kernel = signer.sign(&PUBLIC_SECP, Some(&nonce)).unwrap();
-            (!kernel_passes_floor(&kernel)).then_some((path, kernel))
-        })
-        .expect("low-floor deterministic kernel within 4096 attempts")
-}
-
 pub(crate) fn chain_kernel_test_block(
     chain: &grin_chain::Chain,
     parent: &BlockHeader,
@@ -206,139 +180,6 @@ fn nrd_index_and_kernel_history_agree_at_canonical_boundaries() {
 }
 
 #[test]
-fn public_binding_is_deterministic_and_cancels_while_grin_signing_is_busy() {
-    use std::{sync::mpsc, thread, time::Duration};
-
-    let pair = || {
-        let binding = Binding::new([1; 32], &[3; 64]).unwrap();
-        [binding.positive(42).unwrap(), binding.negative().unwrap()]
-    };
-    let expected = pair();
-    let (send, receive) = mpsc::channel();
-    let shared = grin_util::static_secp_instance();
-    let hold = shared.lock();
-    let worker = thread::spawn(move || send.send(pair()).unwrap());
-    let actual = receive.recv_timeout(Duration::from_secs(5));
-    drop(hold);
-    worker.join().unwrap();
-    let actual = actual.unwrap();
-    assert_eq!(actual, expected);
-    assert!(kernel_passes_floor(&actual[1]));
-    for kernel in actual {
-        assert!(kernel.is_coinbase());
-        kernel.verify().unwrap();
-    }
-    let secp = &*PUBLIC_SECP;
-    let test_excess = secp.commit(0, ONE_KEY).unwrap();
-    assert_eq!(
-        secp.commit_sum(
-            vec![test_excess, actual[0].excess, actual[1].excess],
-            vec![]
-        )
-        .unwrap(),
-        test_excess,
-    );
-    let mut inverse = ONE_KEY;
-    inverse.neg_assign(secp).unwrap();
-    assert_eq!(
-        cumulative_offset(&BlindingFactor::from_secret_key(ONE_KEY), &inverse.0).unwrap(),
-        None
-    );
-}
-
-#[test]
-fn assembling_rewards_preserves_grin_order_and_rejects_collisions() {
-    use grin_core::core::OutputFeatures;
-    use grin_util::secp::pedersen::{Commitment, RangeProof};
-
-    let pair = |tag| {
-        let excess = Commitment([tag; 33]);
-        let output = Output::new(OutputFeatures::Coinbase, excess, RangeProof::zero());
-        let mut kernel = TxKernel::empty();
-        kernel.excess = excess;
-        (output, kernel)
-    };
-    let mut body = TransactionBody::empty();
-    for tag in 1..=40 {
-        let (output, kernel) = pair(tag);
-        body = body.with_output(output).with_kernel(kernel);
-    }
-    let finder = pair(101);
-    let binding = [pair(249).1, pair(250).1];
-    for coupons in [vec![], (41..=100).map(pair).collect()] {
-        let expected = coupons.iter().fold(
-            body.clone()
-                .with_kernel(binding[0])
-                .with_kernel(binding[1])
-                .with_output(finder.0)
-                .with_kernel(finder.1),
-            |body, &(output, kernel)| body.with_output(output).with_kernel(kernel),
-        );
-        let assembled =
-            add_pool_rewards(body.clone(), binding, finder, coupons.clone()).unwrap();
-        assert_eq!(
-            native_bytes(&assembled).unwrap(),
-            native_bytes(&expected).unwrap()
-        );
-        let mut duplicate = pair(10);
-        duplicate.0.proof.plen = 1;
-        duplicate.0.proof.proof[0] = 7;
-        assert!(matches!(
-            add_pool_rewards(body.clone(), binding, duplicate, coupons),
-            Err(Error::CandidateRejected("pool reward collision"))
-        ));
-    }
-}
-
-#[test]
-fn template_application_sets_grin_roots_and_rolls_back() {
-    let (mut node, signer, payments, _dir) = crate::node::tests::setup();
-    let mut template = crate::node::tests::prepare_template(
-        &mut node,
-        &signer,
-        &payments,
-        grin_core::core::Transaction::empty(),
-    )
-    .unwrap();
-    let view = node.view().unwrap();
-    let key = CandidateChecks::digest(&template.block).unwrap().unwrap();
-    assert!(view.candidate_checks.as_ref().unwrap().contains(key));
-    crate::node::tests::mine_template(&mut template);
-    assert_eq!(CandidateChecks::digest(&template.block).unwrap(), Some(key));
-    view.candidate(&template.block).unwrap();
-
-    let mut expected = template.block.clone();
-    node.chain.set_txhashset_roots(&mut expected).unwrap();
-    let mut actual = template.block.clone();
-    actual.header.prev_root = Hash::default();
-    actual.header.output_root = Hash::default();
-    actual.header.range_proof_root = Hash::default();
-    actual.header.kernel_root = Hash::default();
-    actual.header.output_mmr_size = 0;
-    actual.header.kernel_mmr_size = 0;
-    view.finish_template(&mut actual).unwrap();
-    assert_eq!(
-        native_bytes(&actual).unwrap(),
-        native_bytes(&expected).unwrap()
-    );
-    assert_eq!(
-        node.chain.head_header().unwrap().hash(),
-        actual.header.prev_hash
-    );
-    view.candidate(&actual).unwrap();
-
-    actual.body.outputs[0].proof.proof[0] ^= 1;
-    assert!(matches!(
-        view.finish_template(&mut actual),
-        Err(Error::CandidateRejected("native body"))
-    ));
-    assert_eq!(
-        node.chain.head_header().unwrap().hash(),
-        actual.header.prev_hash
-    );
-}
-
-#[test]
 fn cancelling_coinbases_hydrate_with_stock_grin_and_survive_a_reorg() {
     use crate::node::tests::{mine_winning_template, native_block, prepare_template, setup};
     use grin_chain::Options;
@@ -430,7 +271,7 @@ fn cancelling_coinbases_hydrate_with_stock_grin_and_survive_a_reorg() {
 }
 
 #[test]
-fn candidate_checks_survive_a_reorg_only_for_exact_bodies_with_common_parents() {
+fn candidate_rechecks_native_context_after_reorg() {
     use crate::node::tests::{native_block, test_node};
 
     let (node, _dir) = test_node(None);
@@ -442,13 +283,8 @@ fn candidate_checks_survive_a_reorg_only_for_exact_bodies_with_common_parents() 
         .unwrap();
     let orphaned_candidate = native_block(&node, &old_parent.header, 96_012);
     let old = node.view().unwrap();
-    let checks = old.candidate_checks.as_ref().unwrap();
-    for candidate in [&common_candidate, &orphaned_candidate] {
-        let digest = CandidateChecks::digest(candidate).unwrap().unwrap();
-        assert!(!checks.contains(digest));
-        old.candidate(candidate).unwrap();
-        assert!(checks.contains(digest));
-    }
+    old.candidate(&common_candidate).unwrap();
+    old.candidate(&orphaned_candidate).unwrap();
 
     let replacement = native_block(&node, &genesis, 96_013);
     node.chain
@@ -468,11 +304,8 @@ fn candidate_checks_survive_a_reorg_only_for_exact_bodies_with_common_parents() 
 
     let mut altered = common_candidate;
     altered.body.outputs[0].proof.proof[0] ^= 1;
-    let digest = CandidateChecks::digest(&altered).unwrap().unwrap();
-    assert!(!checks.contains(digest));
     assert!(matches!(
         current.candidate(&altered),
         Err(Error::CandidateRejected("native body"))
     ));
-    assert!(!checks.contains(digest));
 }

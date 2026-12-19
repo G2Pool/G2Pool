@@ -93,16 +93,32 @@ impl Key {
         if bytes.len() > kind.ceiling() {
             return Err(Error::Invalid("object ceiling"));
         }
-        if kind.addressed_by_work() {
-            let core: Core = decode(bytes)?;
-            if core.work_id() != id {
-                return Err(Error::Invalid("object identity"));
+        match kind {
+            Kind::CouponPage => {
+                CouponPage::encoded_coupons(bytes)?;
             }
-        } else {
-            validate(kind.domain(), bytes)?;
-            if hash(kind.domain(), bytes) != id {
-                return Err(Error::Invalid("object identity"));
+            Kind::Inventory => {
+                decode::<Inventory>(bytes)?;
             }
+            Kind::Transaction => {
+                TxOnly::payload(bytes)?;
+            }
+            Kind::Finder => {
+                decode::<Reward>(bytes)?;
+            }
+            Kind::Core => {
+                let core: Core = decode(bytes)?;
+                if core.work_id() != id {
+                    return Err(Error::Invalid("object identity"));
+                }
+                return Ok(Self { kind, id });
+            }
+            Kind::RewardAppend => {
+                decode::<RewardAppend>(bytes)?;
+            }
+        }
+        if hash(kind.domain(), bytes) != id {
+            return Err(Error::Invalid("object identity"));
         }
         Ok(Self { kind, id })
     }
@@ -130,7 +146,7 @@ pub trait Source {
     /// Read canonical bytes for this routing key. Verify the content ID when
     /// the key is content-addressed and report local integrity failures here.
     fn read(&self, key: Key) -> Result<Arc<[u8]>>;
-    /// Return the checked bytes and their storage digest for a replay certificate.
+    /// Return the checked bytes and their storage digest for binding cached data.
     fn read_with_digest(&self, key: Key) -> Result<(Arc<[u8]>, Id)> {
         let bytes = self.read(key)?;
         let digest = crate::storage::physical_digest(&bytes);
@@ -149,17 +165,12 @@ pub trait Source {
         reserve(bytes.len())?;
         Ok((bytes, digest))
     }
-    /// Read the exact payload recorded by a successful storage read.
-    fn read_certified(&self, key: Key, digest: Id) -> Result<Arc<[u8]>> {
-        let (bytes, actual) = self.read_with_digest(key)?;
-        if actual != digest {
+    /// Check a stored payload's integrity and optionally match its storage digest.
+    fn check_present(&self, key: Key, expected_digest: Option<Id>) -> Result<()> {
+        let (_, digest) = self.read_with_digest(key)?;
+        if expected_digest.is_some_and(|expected| expected != digest) {
             return Err(Error::Invalid("stored object digest"));
         }
-        Ok(bytes)
-    }
-
-    /// Check the same identity without retaining a payload copy.
-    fn check_certified(&self, key: Key, digest: Id) -> Result<usize> {
-        Ok(self.read_certified(key, digest)?.len())
+        Ok(())
     }
 }

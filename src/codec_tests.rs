@@ -1,4 +1,5 @@
 use super::*;
+use crate::objects::{Key, Kind};
 
 #[test]
 fn signed_core_ceiling_covers_each_native_share_profile() {
@@ -58,8 +59,6 @@ fn signed_core_ceiling_covers_each_native_share_profile() {
 
 #[test]
 fn reward_append_codec_enforces_each_field_ceiling_and_content_id() {
-    use crate::objects::{Key, Kind};
-
     let proof = RewardAppend {
         bitmap_root: [1; 32],
         output_slots: List(vec![0]),
@@ -122,13 +121,12 @@ fn reward_append_accepts_the_byte_ceiling_and_rejects_weight_valid_oversize() {
         core::{FeeFields, TransactionBody, TxKernel},
     };
 
-    let kernel = crate::native::native_bytes(&TxKernel::with_features(
-        KernelFeatures::HeightLocked {
+    let kernel =
+        crate::native::native_bytes(&TxKernel::with_features(KernelFeatures::HeightLocked {
             fee: FeeFields::new(0, 1).unwrap(),
             lock_height: 1,
-        },
-    ))
-    .unwrap();
+        }))
+        .unwrap();
     let pairs = 1_665u16;
     let mut proof = RewardAppend {
         bitmap_root: [0; 32],
@@ -213,11 +211,14 @@ fn transaction_payload_enforces_encoding_and_size_boundary() {
     let mut bytes = encode(&transaction).unwrap();
     assert_eq!(bytes.len(), MAX_NATIVE_TX_BYTES);
     assert_eq!(decode::<TxOnly>(&bytes).unwrap(), transaction);
-    assert!(validate(TxOnly::DOMAIN, &bytes).is_ok());
+    assert!(Key::checked(Kind::Transaction, hash(TxOnly::DOMAIN, &bytes), &bytes).is_ok());
     bytes.push(0);
     assert!(decode::<TxOnly>(&bytes).is_err());
-    assert!(validate(TxOnly::DOMAIN, &bytes).is_err());
-    assert!(encode(&TxOnly { native: Blob(bytes) }).is_err());
+    assert!(Key::checked(Kind::Transaction, hash(TxOnly::DOMAIN, &bytes), &bytes).is_err());
+    assert!(encode(&TxOnly {
+        native: Blob(bytes)
+    })
+    .is_err());
 
     let fee = FeeFields::new(0, 1).unwrap();
     let tx = Transaction::empty();
@@ -265,10 +266,10 @@ fn borrowed_coupon_pages_preserve_leaf_ids_and_encoding_checks() {
     }
     assert!(CouponPage::encoded_coupons(&bytes[..bytes.len() - 1]).is_err());
     bytes.push(0);
-    assert!(validate(CouponPage::DOMAIN, &bytes).is_err());
+    assert!(Key::checked(Kind::CouponPage, hash(CouponPage::DOMAIN, &bytes), &bytes).is_err());
     bytes.pop();
     bytes[2..6].copy_from_slice(&((MAX_REWARD_OUTPUT + 1) as u32).to_be_bytes());
-    assert!(validate(CouponPage::DOMAIN, &bytes).is_err());
+    assert!(Key::checked(Kind::CouponPage, hash(CouponPage::DOMAIN, &bytes), &bytes).is_err());
 }
 
 #[test]
@@ -308,43 +309,4 @@ fn native_coupon_page_ceiling_matches_grin_reward_encodings() {
     let bytes = encode(&page).unwrap();
     assert_eq!(bytes.len(), CouponPage::MAX);
     assert_eq!(decode::<CouponPage>(&bytes).unwrap(), page);
-}
-
-#[test]
-fn root_uncle_siblings_share_a_native_anchor() {
-    let job = |parent: Parent, anchor: Anchor| Job {
-        pool_id: [1; 32],
-        anchor,
-        timestamp: 0,
-        parent,
-        account: [0; 33],
-        inventory: [0; 32],
-        inventory_revision: 0,
-        difficulty: 1,
-        uncles: List(vec![]),
-        transaction_only: [0; 32],
-        finder_reward: [0; 32],
-        reward_append: [0; 32],
-    };
-    let anchor = Anchor {
-        height: 5,
-        hash: [1; 32],
-    };
-    let mut primary = job(Parent::Root, anchor);
-    let mut uncle = primary.clone();
-    let including_height = primary.anchor.height + 1;
-
-    assert!(primary.matches_uncle(&uncle, including_height));
-    uncle.anchor.hash[0] ^= 1;
-    assert!(!primary.matches_uncle(&uncle, including_height));
-    uncle.anchor.hash = primary.anchor.hash;
-    uncle.anchor.height += 1;
-    assert!(!primary.matches_uncle(&uncle, including_height));
-
-    uncle.anchor.hash[0] ^= 1;
-    uncle.parent = Parent::Receipt([1; 32]);
-    assert!(!primary.matches_uncle(&uncle, including_height));
-    primary.parent = uncle.parent.clone();
-    assert!(primary.matches_uncle(&uncle, including_height));
-    assert!(!primary.matches_uncle(&uncle, including_height - 1));
 }

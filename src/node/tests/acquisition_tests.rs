@@ -50,19 +50,6 @@ fn authenticated_acquisition_completes_offline_after_last_dependency_arrives() {
             .unwrap();
         target.finish_stage(staged).unwrap();
     }
-    {
-        let bytes = target.store.read(Key::new(Kind::Core, tip)).unwrap();
-        let view = target
-            .view()
-            .unwrap()
-            .with_staged_cores(target.staged_cores.clone());
-        let mut altered: Core = decode(&bytes).unwrap();
-        altered.signature = [0; 64];
-        assert!(matches!(
-            view.authenticate_core(tip, &encode(&altered).unwrap()),
-            Err(Error::CandidateRejected("job signature"))
-        ));
-    }
     assert!(target.prepare_acquisition_continuation().unwrap().is_none());
 
     let PeerTurn::Validate(turn) = target.prepare_peer_turn(tip).unwrap() else {

@@ -93,8 +93,7 @@ pub(crate) struct Turn {
     profile: Profile,
     limits: Limits,
     cancel: Arc<AtomicBool>,
-    staged_cores: Option<Arc<crate::native::VerifiedCores>>,
-    candidate_checks: Arc<crate::native::CandidateChecks>,
+    output_deltas: Arc<Mutex<crate::native::OutputDeltas>>,
     checked_at: i64,
     progressed: bool,
 }
@@ -121,8 +120,7 @@ impl Turn {
         let progress = session.progress();
         let outcome = source.check_deadline().and_then(|()| {
             let view = View::pin(&self.chain, self.profile.clone(), crate::unix_now_i64())?
-                .with_staged_cores(self.staged_cores.take())
-                .with_candidate_checks(self.candidate_checks.clone());
+                .with_output_deltas(self.output_deltas.clone());
             if view.head != self.validation_anchor {
                 return Err(Error::View);
             }
@@ -523,8 +521,7 @@ impl Node {
             profile: self.profile.clone(),
             limits: self.limits.clone(),
             cancel: self.cancel.clone(),
-            staged_cores: self.staged_cores.clone(),
-            candidate_checks: self.candidate_checks.clone(),
+            output_deltas: self.output_deltas.clone(),
             checked_at: i64::MIN,
             progressed: false,
         }))
@@ -955,25 +952,15 @@ impl Node {
                 .filter(|session| session.tip_anchor().is_some())
             {
                 let reader = self.store.snapshot()?;
-                let related = session
-                    .reward_append_lookahead(missing)
-                    .chain(session.related_dependencies(missing, KEYS_PER_PROVIDER));
-                let lookahead = matches!(missing.kind, Kind::Inventory | Kind::CouponPage);
-                let related = related.chain(
-                    lookahead
-                        .then(|| session.catalogue_lookahead(&reader, KEYS_PER_PROVIDER))
-                        .into_iter()
-                        .flatten(),
+                let prefetch_lineage =
+                    lineage.is_some_and(|task| self.best.is_none() && !task.critical);
+                let related = session.prefetch_keys(
+                    &reader,
+                    &self.profile,
+                    missing,
+                    KEYS_PER_PROVIDER,
+                    prefetch_lineage,
                 );
-                let prior_batch = lineage
-                    .filter(|task| self.best.is_none() && !task.critical)
-                    .zip(self.staged_cores.as_deref());
-                let related = related.chain(prior_batch.into_iter().flat_map(|(task, batch)| {
-                    task.session
-                        .as_ref()
-                        .into_iter()
-                        .flat_map(|session| session.lineage_prerequisites(&self.profile, batch))
-                }));
                 for key in related {
                     if !seen.insert(key) {
                         continue;

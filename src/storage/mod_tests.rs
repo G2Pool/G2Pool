@@ -77,10 +77,11 @@ fn snapshots_and_unreferenced_grace_are_independent() {
     store.stage_checked(std::slice::from_ref(&extra)).unwrap();
     assert_eq!(snapshot.read(inventory.key).unwrap(), inventory.bytes);
     assert!(matches!(
-        snapshot.read(extra.key),
+        snapshot.check_present(extra.key, None),
         Err(Error::Unavailable(_))
     ));
-    assert_eq!(store.read(extra.key).unwrap(), extra.bytes);
+    let digest = physical_digest(&extra.bytes);
+    store.check_present(extra.key, Some(digest)).unwrap();
     let roots = BTreeSet::from([inventory.key]);
     assert_eq!(store.collect(&roots, 100).unwrap(), 0);
     assert_eq!(store.collect(&roots, 999).unwrap(), 0);
@@ -97,7 +98,7 @@ fn snapshots_and_unreferenced_grace_are_independent() {
     assert!(snapshot.read(page.key).is_ok());
     snapshot.expire();
     assert!(matches!(
-        snapshot.read(page.key),
+        snapshot.check_present(page.key, None),
         Err(Error::EvaluationTime)
     ));
     drop(snapshot);

@@ -1,5 +1,5 @@
 use super::*;
-use grin_core::core::{hash::Hash, Block, BlockHeader, Transaction};
+use grin_core::core::{Block, BlockHeader, Transaction};
 
 pub(super) struct AppendParent {
     header: BlockHeader,
@@ -9,14 +9,14 @@ pub(super) struct AppendParent {
 impl<S: Source> Validator<'_, '_, S> {
     fn append_parent(&mut self, anchor: &Anchor) -> Result<Arc<AppendParent>> {
         let key = (anchor.height, anchor.hash);
-        if let Some(cached) = self.facts.parent_peaks.get(&key) {
+        if let Some(cached) = self.state.facts.parent_peaks.get(&key) {
             return Ok(cached.clone());
         }
-        self.budget.check()?;
+        self.state.budget().check()?;
         let header = self.view.anchor(anchor)?;
         let peaks = self.view.parent_peaks(&header)?;
         let parent = Arc::new(AppendParent { header, peaks });
-        self.facts.parent_peaks.insert(key, parent.clone());
+        self.state.facts.parent_peaks.insert(key, parent.clone());
         Ok(parent)
     }
 
@@ -40,8 +40,8 @@ impl<S: Source> Validator<'_, '_, S> {
         (finder, kernel): &(Output, TxKernel),
     ) -> Result<()> {
         let key = (reward_id, finder_value);
-        if !self.facts.finder_rewards.contains_key(&key) {
-            self.budget.check()?;
+        if !self.state.facts.finder_rewards.contains(&key) {
+            self.state.budget().check()?;
             if !native::coupon_amount_valid(finder, kernel, finder_value)
                 .map_err(native::candidate_data_error)?
                 || !native::output_proof_valid(finder)
@@ -52,7 +52,7 @@ impl<S: Source> Validator<'_, '_, S> {
             {
                 return Err(Error::CandidateRejected("finder reward"));
             }
-            self.facts.finder_rewards.insert(key, ());
+            self.state.facts.finder_rewards.insert(key);
         }
         Ok(())
     }
@@ -70,15 +70,15 @@ impl<S: Source> Validator<'_, '_, S> {
             .and_then(|binding| Ok([binding.positive(work.bind_nonce)?, binding.negative()?]))
             .map_err(native::candidate_data_error)?;
         let proof: RewardAppend = self.object(work.job.reward_append)?;
-        let expected: Vec<_> = std::iter::once(finder)
-            .chain(settlement.coupons.iter().copied())
+        let outputs: Vec<_> = std::iter::once(finder.0)
+            .chain(settlement.coupons.iter().map(|(output, _)| *output))
             .collect();
-        let outputs: Vec<_> = expected.iter().map(|(output, _)| *output).collect();
         let kernels: Vec<_> = binding
             .into_iter()
-            .chain(expected.iter().map(|(_, kernel)| *kernel))
+            .chain(std::iter::once(finder.1))
+            .chain(settlement.coupons.iter().map(|(_, kernel)| *kernel))
             .collect();
-        self.budget.check()?;
+        self.state.budget().check()?;
         let append = proof.verify(
             &parent.header,
             &parent.peaks,
@@ -90,13 +90,13 @@ impl<S: Source> Validator<'_, '_, S> {
             .finder_with_fees(append.hidden_fees)
             .map_err(native::candidate_data_error)?;
         self.verify_finder(work.job.finder_reward, finder_value, &finder)?;
-        self.budget.check()?;
+        self.state.budget().check()?;
         if !work.meets_native_target() {
             if !append.nrd_lookbacks.is_empty()
                 && self.view.has_nrd_conflict(
                     Some(&parent.header),
                     &append.nrd_lookbacks,
-                    Some(&self.budget),
+                    Some(self.state.budget()),
                 )?
             {
                 return Err(Error::CandidateRejected("NRD kernel"));
@@ -104,14 +104,9 @@ impl<S: Source> Validator<'_, '_, S> {
             return Ok(None);
         }
 
-        let bitmap = Hash::from_vec(&proof.bitmap_root);
         if let Some(canonical) = self.view.canonical_candidate(&work.header)? {
-            if RewardAppend::from_block(&parent.header, &canonical, &expected, &binding, bitmap)?
-                != proof
-            {
-                return Err(Error::CandidateRejected("canonical native rewards"));
-            }
-            self.budget.check()?;
+            append.check_body(&parent.header, &canonical, &outputs)?;
+            self.state.budget().check()?;
             return Ok(None);
         }
 
@@ -128,7 +123,7 @@ impl<S: Source> Validator<'_, '_, S> {
         if offset.as_ref() != Some(&work.header.total_kernel_offset) {
             return Err(Error::CandidateRejected("transaction offset"));
         }
-        let reward_pairs = expected.len() as u64;
+        let reward_pairs = outputs.len() as u64;
         if counts
             != (
                 tx.outputs().len() as u64 + reward_pairs,
@@ -137,15 +132,13 @@ impl<S: Source> Validator<'_, '_, S> {
         {
             return Err(Error::CandidateRejected("native sizes"));
         }
-        self.budget.check()?;
+        self.state.budget().check()?;
         let block = Block {
             header: work.header.clone(),
             body: native::add_pool_rewards(tx.body, binding, finder, settlement.coupons)?,
         };
-        if RewardAppend::from_block(&parent.header, &block, &expected, &binding, bitmap)? != proof {
-            return Err(Error::CandidateRejected("reward append roots"));
-        }
-        self.budget.check()?;
+        append.check_body(&parent.header, &block, &outputs)?;
+        self.state.budget().check()?;
         self.view.candidate(&block)?;
         Ok(Some(block))
     }

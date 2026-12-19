@@ -88,8 +88,14 @@ fn cross_anchor_uncle_is_paid_after_collection_and_cold_join() {
         .contains(&Key::new(Kind::Finder, old_job.job.finder_reward)));
     let payout = |node: &Node, warm| {
         let view = node.view().unwrap();
-        let mut validator =
-            Validator::bounded(&node.store, &view, node.limits.clone(), node.cancel.clone());
+        let mut state = crate::consensus::EvalState::default();
+        let mut validator = Validator::bounded(
+            &node.store,
+            &view,
+            node.limits.clone(),
+            node.cancel.clone(),
+            &mut state,
+        );
         if warm {
             validator.seed(node.verified_facts(&view.head).unwrap());
         }
@@ -199,17 +205,19 @@ fn selected_uncle_dependencies_are_covered_by_branch_evaluation_and_template_pin
         );
         assert!(selected.windows(2).all(|w| w[0].tip < w[1].tip));
         for uncle in selected {
+            let mut state = crate::consensus::EvalState::default();
             let mut validator = Validator::bounded(
                 &target.store,
                 &view,
                 target.limits.clone(),
                 target.cancel.clone(),
+                &mut state,
             );
             if let Some(facts) = facts {
                 validator.seed(facts);
             }
             let (_, expected) = validator.evaluate_with_facts(uncle.tip).unwrap();
-            assert!(uncle.required.is_subset(&expected.replay_pins()));
+            assert!(uncle.required.is_subset(&expected.pins()));
             for other in tips.iter().filter(|id| **id != uncle.tip) {
                 assert!(
                     !uncle.required.contains(&Key::new(Kind::Core, *other)),
@@ -229,11 +237,13 @@ fn selected_uncle_dependencies_are_covered_by_branch_evaluation_and_template_pin
     let view = target.view().unwrap();
     view.candidate(&template.block).unwrap();
     for tip in &template.job.uncles.0 {
+        let mut state = crate::consensus::EvalState::default();
         let required = Validator::bounded(
             &target.store,
             &view,
             target.limits.clone(),
             target.cancel.clone(),
+            &mut state,
         )
         .uncle_dependencies(*tip, |_| true)
         .unwrap()
