@@ -12,16 +12,22 @@ fn evicted_acquisition_cannot_stage_a_late_download_reply() {
         node.finish_turn(turn, result).unwrap();
     }
     let lease = node
-        .reserve_download([1; 32], address, vec![Key::new(Kind::Core, [1; 32])])
+        .reserve_download(
+            [1; 32],
+            address,
+            vec![Key::new(Kind::Core, [1; 32])],
+            &download::Cooldowns::default(),
+        )
         .unwrap()
         .unwrap();
-    let turn = node.start_turn([99; 32], false, None).unwrap().unwrap();
+    let turn = node.take_local_turn([99; 32]).unwrap().unwrap();
     let (turn, result) = turn.run();
     node.finish_turn(turn, result).unwrap();
     assert!(matches!(
         node.check_download([1; 32], &lease),
         Err(Error::Cancelled)
     ));
+    let store_path = node.store.path().to_owned();
     let node = Arc::new(Mutex::new(node));
     let object = Object::content(&crate::codec::Inventory {
         owner: [2; 33],
@@ -34,7 +40,7 @@ fn evicted_acquisition_cannot_stage_a_late_download_reply() {
     .unwrap();
     let key = object.key;
     assert!(matches!(
-        stage_download(&node, vec![object], ([1; 32], &lease)),
+        stage_download(&node, vec![object], ([1; 32], &lease), &store_path),
         Err(Error::Cancelled)
     ));
     assert!(matches!(

@@ -3,17 +3,15 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    future::Future,
-    io,
     net::SocketAddr,
     str::FromStr,
-    time::{Duration, Instant},
+    sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use tokio::sync::watch;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-const ANSWER_GRACE: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -84,103 +82,53 @@ pub(crate) fn validate(seeds: impl IntoIterator<Item = Seed>) -> Result<Vec<Seed
             return Err(Error::Capacity("peer seeds"));
         }
     }
+    peers::validate_seeds(distinct.iter().filter_map(|seed| match seed {
+        Seed::Address(address) => Some(*address),
+        Seed::Dns(_, _) => None,
+    }))?;
     Ok(distinct.into_iter().collect())
-}
-
-type Answer = Option<(Vec<SocketAddr>, Instant)>;
-
-fn selected_addresses(
-    answers: &mut [Answer],
-    fixed: &[SocketAddr],
-    now: Instant,
-) -> BTreeSet<SocketAddr> {
-    for answer in answers.iter_mut() {
-        if answer
-            .as_ref()
-            .is_some_and(|(_, observed)| now.duration_since(*observed) >= ANSWER_GRACE)
-        {
-            *answer = None;
-        }
-    }
-    let mut seeds = BTreeSet::new();
-    let resolved = answers.iter().flatten().flat_map(|(addresses, _)| addresses);
-    for &address in fixed.iter().chain(resolved) {
-        if seeds.len() == peers::MAX_SEEDS {
-            break;
-        }
-        seeds.insert(address);
-    }
-    seeds
-}
-
-async fn resolve_with<F>(
-    names: &[(String, u16)],
-    answers: &mut [Answer],
-    now: Instant,
-    resolver: impl Fn(String, u16) -> F,
-) where
-    F: Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
-{
-    let mut queries = tokio::task::JoinSet::new();
-    for (index, (host, port)) in names.iter().enumerate() {
-        let lookup = resolver(host.clone(), *port);
-        queries.spawn(async move {
-            (
-                index,
-                tokio::time::timeout(Duration::from_secs(5), lookup).await,
-            )
-        });
-    }
-    while let Some(result) = queries.join_next().await {
-        let Ok((index, lookup)) = result else {
-            continue;
-        };
-        let Ok(Ok(resolved)) = lookup else {
-            log::debug!("bootstrap DNS lookup failed for {}", names[index].0);
-            continue;
-        };
-        let addresses: BTreeSet<_> = resolved
-            .into_iter()
-            .filter_map(|addr| peers::validate_seed(addr).ok())
-            .collect();
-        answers[index] = Some((addresses.into_iter().take(peers::MAX_SEEDS).collect(), now));
-    }
 }
 
 pub(crate) async fn maintain_async(
     book: peers::SharedBook,
     mut stop: watch::Receiver<bool>,
-    fixed: Vec<SocketAddr>,
     names: Vec<(String, u16)>,
+    verified_outbound: Arc<RwLock<Vec<SocketAddr>>>,
 ) -> Result<()> {
     let refresh = async {
-        let mut answers = vec![None; names.len()];
         loop {
-            let now = Instant::now();
-            resolve_with(&names, &mut answers, now, |host, port| async move {
-                Ok(tokio::net::lookup_host((host.as_str(), port))
-                    .await?
-                    .collect())
-            })
-            .await;
-            let seeds = selected_addresses(&mut answers, &fixed, now);
-            if let Err(error) = book.write().unwrap_or_else(|e| e.into_inner()).set_seeds(seeds) {
-                log::warn!("pool DNS seed refresh failed: {error}");
+            for (host, port) in &names {
+                if !verified_outbound
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty()
+                {
+                    break;
+                }
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::net::lookup_host((host.as_str(), *port)),
+                )
+                .await
+                {
+                    Ok(Ok(addresses)) => {
+                        let mut book = book.write().unwrap_or_else(|e| e.into_inner());
+                        for address in addresses {
+                            if let Err(error) = book.seed(address) {
+                                log::debug!("pool DNS seed {address}: {error}");
+                            }
+                        }
+                    }
+                    _ => log::debug!("bootstrap DNS lookup failed for {host}"),
+                }
             }
             tokio::time::sleep(REFRESH_INTERVAL).await;
         }
     };
-    let stopped = async {
-        while !*stop.borrow() && stop.changed().await.is_ok() {}
-    };
     tokio::select! {
         biased;
-        _ = stopped => {},
+        _ = super::supervisor::stopped(&mut stop) => {},
         _ = refresh => {},
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "seeds_tests.rs"]
-mod tests;

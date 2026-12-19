@@ -2,7 +2,7 @@ use super::*;
 use crate::consensus::Session;
 use crate::storage::{ACQUISITION_LIFETIME, MAX_ACQUISITIONS};
 use std::{
-    sync::atomic::Ordering as AtomicOrdering,
+    sync::Condvar,
     time::{Duration, Instant},
 };
 
@@ -13,14 +13,14 @@ pub(super) struct Task {
     session: Option<Session>,
     pub(super) acquired: Arc<Mutex<BTreeSet<Key>>>,
     pub(super) in_flight: bool,
-    turn_done: Option<Arc<AtomicBool>>,
+    turn_done: Option<Arc<TurnCompletion>>,
     pub(super) deadline: Instant,
     pub(super) waiting: Option<Key>,
     pub(super) native_retry_at: Option<Instant>,
     last_progress: Instant,
     last_run: Instant,
     owner: Arc<()>,
-    critical: bool,
+    pub(super) critical: bool,
 }
 impl Task {
     fn new(session: Session, acquired: BTreeSet<Key>, critical: bool) -> Self {
@@ -50,7 +50,24 @@ impl Task {
     fn abandoned(&self) -> bool {
         self.turn_done
             .as_ref()
-            .is_some_and(|done| done.load(AtomicOrdering::Acquire))
+            .is_some_and(|done| *done.done.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TurnCompletion {
+    done: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl TurnCompletion {
+    pub(crate) fn wait(&self) {
+        let done = self.done.lock().unwrap_or_else(|error| error.into_inner());
+        drop(
+            self.wake
+                .wait_while(done, |done| !*done)
+                .unwrap_or_else(|error| error.into_inner()),
+        );
     }
 }
 
@@ -67,11 +84,11 @@ pub(crate) struct Turn {
     critical: bool,
     session: Option<Session>,
     acquired: Arc<Mutex<BTreeSet<Key>>>,
-    done: Arc<AtomicBool>,
+    completion: Arc<TurnCompletion>,
     source: Option<crate::storage::Snapshot>,
     chain: Arc<Chain>,
-    solutions: crate::mining::submission::Solutions,
-    native_submissions: Option<std::sync::mpsc::SyncSender<grin_core::core::Block>>,
+    store: Store,
+    ready_block: Option<grin_core::core::Block>,
     staged_keys: Vec<Key>,
     profile: Profile,
     limits: Limits,
@@ -92,6 +109,11 @@ impl Turn {
     }
     pub(crate) fn needs_mining_parent(&self) -> bool {
         self.critical
+    }
+    pub(crate) fn take_ready_block(&mut self) -> Option<(Arc<Chain>, grin_core::core::Block)> {
+        self.ready_block
+            .take()
+            .map(|block| (self.chain.clone(), block))
     }
     pub(crate) fn run(mut self) -> (Self, Result<EvaluationProgress>) {
         let source = self.source.take().expect("unrun acquisition turn");
@@ -128,15 +150,9 @@ impl Turn {
         drop(keys);
         drop(source);
         if let Some(winner) = winner {
-            match self.solutions.save_verified(&winner) {
+            match self.store.save_verified_solution(&winner) {
                 Ok(staged) => {
-                    if let Some(submissions) = &self.native_submissions {
-                        crate::mining::submission::forward_peer_winner(
-                            &self.chain,
-                            submissions,
-                            winner.block.clone(),
-                        );
-                    }
+                    self.ready_block = Some(winner.block);
                     if staged {
                         self.staged_keys
                             .extend(winner.objects.iter().map(|object| object.key));
@@ -161,7 +177,12 @@ impl Turn {
 }
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.done.store(true, AtomicOrdering::Release);
+        *self
+            .completion
+            .done
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = true;
+        self.completion.wake.notify_all();
     }
 }
 
@@ -303,7 +324,7 @@ impl Node {
         mut tip: Id,
         mut found: impl FnMut(Id) -> Option<T>,
     ) -> Result<Option<T>> {
-        for _ in 0..crate::network::CONTINUATION_CORES {
+        for _ in 0..crate::network::LINEAGE_CORES {
             match self.store.parent_hint(tip) {
                 Ok(Parent::Receipt(parent)) => {
                     if let Some(value) = found(parent) {
@@ -370,6 +391,10 @@ impl Node {
             return Err(Error::View);
         }
         self.start_turn(tip, true, None)
+    }
+
+    pub(crate) fn turn_completion(&self, tip: Id) -> Option<Arc<TurnCompletion>> {
+        self.tasks.get(&tip)?.turn_done.clone()
     }
 
     pub(crate) fn prepare_pending_head(&mut self) -> Result<Option<Turn>> {
@@ -472,12 +497,12 @@ impl Node {
         let validation_anchor = self.validation_anchor.clone().ok_or(Error::View)?;
         self.prepare_acquisition(tip, &validation_anchor, critical)?;
         let source = self.store.snapshot()?;
-        let done = Arc::new(AtomicBool::new(false));
+        let completion = Arc::new(TurnCompletion::default());
         let task = self.tasks.get_mut(&tip).expect("prepared task");
         task.waiting = None;
         task.native_retry_at = None;
         task.in_flight = true;
-        task.turn_done = Some(done.clone());
+        task.turn_done = Some(completion.clone());
         task.last_run = Instant::now();
         let session = task.session.take().expect("idle task session");
         let acquired = task.acquired.clone();
@@ -489,11 +514,11 @@ impl Node {
             critical,
             session: Some(session),
             acquired,
-            done,
+            completion,
             source: Some(source),
             chain: self.chain.clone(),
-            solutions: crate::mining::submission::Solutions::new(&self.store),
-            native_submissions: self.native_submissions.clone(),
+            store: self.store.clone(),
+            ready_block: None,
             staged_keys: Vec::new(),
             profile: self.profile.clone(),
             limits: self.limits.clone(),
@@ -884,9 +909,10 @@ impl Node {
         tip: Id,
         address: std::net::SocketAddr,
         missing: Key,
+        cooldowns: &crate::network::download::Cooldowns,
     ) -> Result<Option<(crate::network::Message, crate::network::download::Lease)>> {
         use crate::network::{
-            download::{Downloads, COMMITTED_KEYS_PER_PROVIDER, DEPENDENCY_LOOKAHEAD},
+            download::{Downloads, DEPENDENCY_LOOKAHEAD, KEYS_PER_PROVIDER},
             Message,
         };
         self.release_abandoned();
@@ -914,14 +940,11 @@ impl Node {
                     .is_some_and(Session::acquiring_lineage)
         });
         if let Some(task) = lineage {
-            if let Some(mut lease) = Downloads::reserve_lineage(&self.downloads, address, missing) {
+            if let Some(mut lease) =
+                Downloads::reserve(&self.downloads, address, vec![missing], cooldowns)
+            {
                 lease.owner = Some(task.owner.clone());
-                let request = if lease.lineage {
-                    Message::GetLineage(missing.id)
-                } else {
-                    Message::Get(vec![missing])
-                };
-                return Ok(Some((request, lease)));
+                return Ok(Some((Message::GetLineage(missing.id), lease)));
             }
         }
         let mut keys = vec![missing];
@@ -934,11 +957,11 @@ impl Node {
                 let reader = self.store.snapshot()?;
                 let related = session
                     .reward_append_lookahead(missing)
-                    .chain(session.related_dependencies(missing, COMMITTED_KEYS_PER_PROVIDER));
+                    .chain(session.related_dependencies(missing, KEYS_PER_PROVIDER));
                 let lookahead = matches!(missing.kind, Kind::Inventory | Kind::CouponPage);
                 let related = related.chain(
                     lookahead
-                        .then(|| session.catalogue_lookahead(&reader, COMMITTED_KEYS_PER_PROVIDER))
+                        .then(|| session.catalogue_lookahead(&reader, KEYS_PER_PROVIDER))
                         .into_iter()
                         .flatten(),
                 );
@@ -968,15 +991,8 @@ impl Node {
                 }
             }
         }
-        let lease = self.reserve_download(tip, address, keys)?;
-        Ok(lease.map(|lease| {
-            let message = if lease.lineage {
-                Message::GetContinuation(self.continuation_parents(lease.keys()[0].id))
-            } else {
-                Message::Get(lease.keys().to_vec())
-            };
-            (message, lease)
-        }))
+        let lease = self.reserve_download(tip, address, keys, cooldowns)?;
+        Ok(lease.map(|lease| (Message::Get(lease.keys().to_vec()), lease)))
     }
 
     pub(crate) fn reserve_download(
@@ -984,6 +1000,7 @@ impl Node {
         tip: Id,
         address: std::net::SocketAddr,
         keys: Vec<Key>,
+        cooldowns: &crate::network::download::Cooldowns,
     ) -> Result<Option<crate::network::download::Lease>> {
         if self.tasks.get(&tip).is_some_and(|task| task.in_flight) {
             return Ok(None);
@@ -995,11 +1012,8 @@ impl Node {
                 return Err(Error::Cancelled);
             }
         }
-        let committed = task
-            .and_then(|task| task.session.as_ref())
-            .is_some_and(|session| session.tip_anchor().is_some());
         let Some(mut lease) =
-            crate::network::download::Downloads::reserve(&self.downloads, address, keys, committed)
+            crate::network::download::Downloads::reserve(&self.downloads, address, keys, cooldowns)
         else {
             return Ok(None);
         };

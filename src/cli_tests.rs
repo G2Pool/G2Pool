@@ -93,7 +93,11 @@ fn api_listeners_reach_daemon_config_and_require_distinct_nonzero_ports() {
     ] {
         let address = format!("127.0.0.1:{port}");
         let parsed = parse(&["g2pool", option, &address]).unwrap();
-        let actual = if getter == 0 { parsed.grin_api } else { parsed.pool_api };
+        let actual = if getter == 0 {
+            parsed.grin_api
+        } else {
+            parsed.pool_api
+        };
         assert_eq!(actual, Some(address.parse().unwrap()));
         let port_arg = format!("0.0.0.0:{port}");
         for listener in others {

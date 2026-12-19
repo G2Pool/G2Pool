@@ -171,7 +171,6 @@ fn full_head_set_keeps_the_stronger_disconnected_alternatives() {
         BTreeSet::from([stronger, incumbent, winner])
     );
     assert_eq!(receiver.published.read().unwrap().heads[0], winner);
-    assert!(receiver.can_continue_from(incumbent));
 }
 
 #[test]
@@ -331,9 +330,7 @@ fn slow_rolling_window_matches_cold_recovery_and_reorg() {
     assert_eq!(full, [shares[3], shares[4]].into_iter().collect());
     let low = profile.work_low(chain.head_header().unwrap().height);
     let expected_score = warm.branch().unwrap().anchored_work(low);
-    crate::mining::submission::Solutions::new(&node.store)
-        .discard_test_intents()
-        .unwrap();
+    node.store.discard_test_intents().unwrap();
     let keep = node.collection_keep().unwrap();
     let now = crate::unix_now();
     for now in [now, now + crate::storage::ACQUISITION_LIFETIME] {

@@ -66,9 +66,7 @@ fn cold_join_recovers_independent_contributors_after_native_advancement() {
     source.profile.extend_finance_fixture(10);
     let start = crate::unix_now_i64() - 50;
     let mut tip = share_at(&mut source, &signer, &payments, Some(start)).0;
-    crate::mining::submission::Solutions::new(&source.store)
-        .discard_test_intents()
-        .unwrap();
+    source.store.discard_test_intents().unwrap();
     for participant in 1..5 {
         if participant % 2 == 0 {
             let block = native_block(
@@ -141,9 +139,7 @@ fn cold_join_recovers_independent_contributors_after_native_advancement() {
             .len(),
         4
     );
-    crate::mining::submission::Solutions::new(&source.store)
-        .discard_test_intents()
-        .unwrap();
+    source.store.discard_test_intents().unwrap();
     let now = crate::unix_now();
     for now in [now, now + crate::storage::ACQUISITION_LIFETIME] {
         source.collect_turn(now, &BTreeSet::new()).unwrap();
@@ -224,9 +220,7 @@ fn cold_join_recovers_independent_contributors_after_native_advancement() {
             EvaluationProgress::Missing(key) => fetch_missing(&source, &mut target, tip, key),
             EvaluationProgress::Pending => {}
         }
-        crate::mining::submission::Solutions::new(&target.store)
-            .discard_test_intents()
-            .unwrap();
+        target.store.discard_test_intents().unwrap();
     }
     let (again, facts) = target.evaluate_cached(tip).unwrap();
     assert_eq!(again.primary.len(), source.profile.receipt_window());

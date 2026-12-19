@@ -1,0 +1,85 @@
+use super::*;
+use std::{net::IpAddr, sync::atomic::Ordering, thread};
+use tokio::{
+    runtime::{Handle, Runtime},
+    sync::watch,
+    task::JoinHandle,
+};
+
+pub(super) struct TestNetwork {
+    pub(super) runtime: Handle,
+    owner: Option<Runtime>,
+    stop: Arc<AtomicBool>,
+    shutdown: watch::Sender<bool>,
+    workers: Vec<JoinHandle<Result<()>>>,
+}
+
+impl TestNetwork {
+    pub(super) fn new() -> Self {
+        let (shutdown, _) = watch::channel(false);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(16)
+            .on_thread_start(|| {
+                grin_core::global::set_local_chain_type(
+                    grin_core::global::ChainTypes::AutomatedTesting,
+                );
+            })
+            .enable_all()
+            .build()
+            .unwrap();
+        Self {
+            runtime: runtime.handle().clone(),
+            owner: Some(runtime),
+            stop: Arc::default(),
+            shutdown,
+            workers: Vec::new(),
+        }
+    }
+
+    pub(super) fn start(&mut self, node: Arc<Mutex<Node>>, ip: impl Into<IpAddr>) -> SocketAddr {
+        let listener = supervisor::bind(SocketAddr::new(ip.into(), 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        self.workers.extend(
+            supervisor::start_bound_on(
+                &self.runtime,
+                vec![listener],
+                node,
+                self.stop.clone(),
+                self.shutdown.subscribe(),
+                INBOUND_PEERS,
+            )
+            .unwrap(),
+        );
+        address
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.shutdown.send_replace(true);
+        if let Some(runtime) = self.owner.take() {
+            let workers = std::mem::take(&mut self.workers);
+            // Also usable by async transport tests, which cannot drop a runtime
+            // or block on it from within their Tokio runtime.
+            thread::spawn(move || {
+                runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        for worker in workers {
+                            worker.await.unwrap().unwrap();
+                        }
+                    })
+                    .await
+                    .expect("peer task shutdown timed out");
+                });
+            })
+            .join()
+            .unwrap();
+        }
+    }
+}
+
+impl Drop for TestNetwork {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}

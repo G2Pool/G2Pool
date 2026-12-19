@@ -1,5 +1,5 @@
 use crate::{
-    codec::{decode, Core, Id, Parent},
+    codec::{decode, decode_with, Core, Field, Id, Parent, Reader},
     objects::{Key, Kind},
     storage::Object,
     Error, Result,
@@ -8,19 +8,19 @@ use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
+
 pub(super) const FRAME: usize = 16 * 1024 * 1024;
+pub(super) const CONTROL: usize = 8 * 1024;
 pub(super) const REPLY_HEADER_BYTES: usize = 4;
 const KEY_BYTES: usize = 33;
 pub(super) const OBJECT_LENGTH_BYTES: usize = std::mem::size_of::<u32>();
-pub(super) const OBJECT_HEADER_BYTES: usize = KEY_BYTES + OBJECT_LENGTH_BYTES;
+const OBJECT_HEADER_BYTES: usize = KEY_BYTES + OBJECT_LENGTH_BYTES;
 pub(crate) const REQUEST_KEYS: usize = 32;
 pub(crate) const MAX_TIPS: usize = 64;
 pub(super) const MAX_PEER_ADDRESSES: usize = 16;
 pub(crate) const LINEAGE_CORES: usize = REQUEST_KEYS;
 const LINEAGE_REPLY_BYTES: usize =
     REPLY_HEADER_BYTES + LINEAGE_CORES * reply_entry_ceiling(Kind::Core);
-pub(crate) const CONTINUATION_CORES: usize = 16;
-pub(crate) const CONTINUATION_PARENTS: usize = MAX_TIPS + 20;
 
 pub(super) fn core_parent(key: Key, bytes: &[u8]) -> Result<Option<Key>> {
     let core: Core = decode(bytes)?;
@@ -42,42 +42,34 @@ pub(super) fn keyed_reply_base(keys: usize) -> usize {
 }
 
 fn get_reply_ceiling(keys: &[Key]) -> Result<usize> {
-    if keys.len() > REQUEST_KEYS {
-        return Err(Error::Capacity("key list"));
-    }
+    check_request_keys(keys)?;
     let size = keys.iter().fold(REPLY_HEADER_BYTES, |size, key| {
         size + reply_entry_ceiling(key.kind)
     });
-    if size > FRAME {
-        return Err(Error::Capacity("request reply envelope"));
-    }
-    Ok(size)
+    Ok(size.min(FRAME))
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
     Heads,
-    Peers(u16),
-    Addresses(Vec<SocketAddr>),
+    PeerAddrs {
+        port: u16,
+        addresses: Vec<SocketAddr>,
+    },
     Tips(Vec<Id>),
     Get(Vec<Key>),
     GetLineage(Id),
-    GetContinuation(Vec<Id>),
     Reply {
         objects: Vec<Object>,
         missing: Vec<Key>,
         deferred: Vec<Key>,
     },
     Notice(Vec<Id>),
-    SharePush {
-        tips: Vec<Id>,
-        core: Object,
-        finder: Object,
-        reward_append: Object,
-    },
-    Ack,
     Busy,
+    Ping,
+    Pong,
 }
+
 fn key_bytes(key: Key) -> [u8; KEY_BYTES] {
     let mut bytes = [0; KEY_BYTES];
     bytes[0] = key.kind as u8;
@@ -85,195 +77,56 @@ fn key_bytes(key: Key) -> [u8; KEY_BYTES] {
     bytes
 }
 
-pub(super) fn share_push_overhead(tips: usize) -> usize {
-    2 + tips * 32 + 2 * OBJECT_LENGTH_BYTES
+fn read_key(r: &mut Reader<'_>) -> Result<Key> {
+    Ok(Key::new(Kind::from_byte(u8::read(r)?)?, Id::read(r)?))
 }
 
-fn share_push_size(tips: &[Id], core: &Object, finder: &Object, append: &Object) -> Result<usize> {
-    if !(1..=MAX_TIPS).contains(&tips.len())
-        || core.key != Key::new(Kind::Core, tips[0])
-        || finder.key.kind != Kind::Finder
-        || append.key.kind != Kind::RewardAppend
-    {
-        return Err(Error::Invalid("share push keys or tips"));
-    }
-    let mut size = share_push_overhead(tips.len());
-    for object in [core, finder, append] {
-        if object.bytes.len() > object.key.kind.ceiling() {
-            return Err(Error::Invalid("object frame ceiling"));
-        }
-        size += object.bytes.len();
-    }
-    if size > super::transport::CONTROL {
-        return Err(Error::Capacity("share push frame"));
-    }
-    let decoded: Core = decode(&core.bytes)?;
-    if decoded.work_id() != tips[0]
-        || finder.key != Key::new(Kind::Finder, decoded.job.finder_reward)
-        || append.key != Key::new(Kind::RewardAppend, decoded.job.reward_append)
-    {
-        return Err(Error::Invalid("share push keys"));
-    }
-    Ok(size)
-}
-
-pub(super) fn decode_key(bytes: [u8; KEY_BYTES]) -> Result<Key> {
-    Ok(Key::new(
-        Kind::from_byte(bytes[0])?,
-        bytes[1..].try_into().unwrap(),
-    ))
-}
-
-pub(super) fn reply_count(count: u8) -> Result<usize> {
-    let count = usize::from(count);
-    if count > REQUEST_KEYS {
-        return Err(Error::Invalid("reply item count"));
+fn read_count(r: &mut Reader<'_>, ceiling: usize) -> Result<usize> {
+    let count = usize::from(u8::read(r)?);
+    if count > ceiling {
+        return Err(Error::Invalid("message item count"));
     }
     Ok(count)
 }
 
-pub(super) fn object_header(bytes: [u8; OBJECT_HEADER_BYTES]) -> Result<(Key, usize)> {
-    let key = decode_key(bytes[..KEY_BYTES].try_into().unwrap())?;
-    let len = u32::from_be_bytes(bytes[KEY_BYTES..].try_into().unwrap()) as usize;
-    if len > key.kind.ceiling() {
+fn read_payload<'a>(r: &mut Reader<'a>, kind: Kind) -> Result<&'a [u8]> {
+    let size = u32::read(r)? as usize;
+    if size > kind.ceiling() {
         return Err(Error::Invalid("object frame ceiling"));
     }
-    Ok((key, len))
+    r.take(size)
 }
 
-pub(super) struct ReplyFrame<'a> {
-    prefix: [u8; 2],
-    entries: Vec<([u8; OBJECT_HEADER_BYTES], &'a [u8])>,
-    footer: Vec<u8>,
-    pub(super) len: usize,
-}
-
-impl<'a> ReplyFrame<'a> {
-    fn new(objects: &'a [Object], missing: &[Key], deferred: &[Key]) -> Result<Self> {
-        let keys = objects.len() + missing.len() + deferred.len();
-        if keys > REQUEST_KEYS {
-            return Err(Error::Capacity("reply partition"));
-        }
-        let mut len = keyed_reply_base(keys);
-        let mut entries = Vec::with_capacity(objects.len());
-        for object in objects {
-            let payload = object.bytes.as_ref();
-            if payload.len() > object.key.kind.ceiling() {
-                return Err(Error::Invalid("object frame ceiling"));
-            }
-            len += OBJECT_LENGTH_BYTES + payload.len();
-            let mut header = [0; OBJECT_HEADER_BYTES];
-            header[..KEY_BYTES].copy_from_slice(&key_bytes(object.key));
-            header[KEY_BYTES..].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-            entries.push((header, payload));
-        }
-        if len > FRAME {
-            return Err(Error::Capacity("wire frame"));
-        }
-        let mut footer = Vec::with_capacity(2 + (missing.len() + deferred.len()) * KEY_BYTES);
-        for keys in [missing, deferred] {
-            footer.push(keys.len() as u8);
-            footer.extend(keys.iter().flat_map(|&key| key_bytes(key)));
-        }
-        Ok(Self {
-            prefix: [3, objects.len() as u8],
-            entries,
-            footer,
-            len,
-        })
+fn reply_size(objects: &[Object], missing: &[Key], deferred: &[Key]) -> Result<usize> {
+    let keys = objects.len() + missing.len() + deferred.len();
+    if keys > REQUEST_KEYS {
+        return Err(Error::Capacity("reply partition"));
     }
-
-    pub(super) fn parts(&self) -> impl Iterator<Item = &[u8]> {
-        std::iter::once(self.prefix.as_slice())
-            .chain(
-                self.entries
-                    .iter()
-                    .flat_map(|(header, payload)| [header.as_slice(), *payload]),
-            )
-            .chain(std::iter::once(self.footer.as_slice()))
-    }
-
-    pub(super) fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        out.try_reserve_exact(self.len)
-            .map_err(|_| Error::Capacity("wire frame memory"))?;
-        for bytes in self.parts() {
-            out.extend_from_slice(bytes);
-        }
-        Ok(out)
-    }
-}
-struct Reader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-}
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self
-            .offset
-            .checked_add(n)
-            .ok_or(Error::Invalid("frame overflow"))?;
-        let bytes = self
-            .bytes
-            .get(self.offset..end)
-            .ok_or(Error::Invalid("frame truncation"))?;
-        self.offset = end;
-        Ok(bytes)
-    }
-    fn byte(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-    fn id(&mut self) -> Result<Id> {
-        Ok(self.take(32)?.try_into().unwrap())
-    }
-    fn key(&mut self) -> Result<Key> {
-        decode_key(self.take(KEY_BYTES)?.try_into().unwrap())
-    }
-    fn object(&mut self) -> Result<Object> {
-        let (key, size) = object_header(self.take(OBJECT_HEADER_BYTES)?.try_into().unwrap())?;
-        Ok(Object {
-            key,
-            bytes: self.take(size)?.into(),
-        })
-    }
-    fn sized_payload(&mut self, kind: Kind) -> Result<&'a [u8]> {
-        let size = u32::from_be_bytes(self.take(OBJECT_LENGTH_BYTES)?.try_into().unwrap()) as usize;
-        if size > kind.ceiling() {
+    let mut size = keyed_reply_base(keys);
+    for object in objects {
+        if object.bytes.len() > object.key.kind.ceiling() {
             return Err(Error::Invalid("object frame ceiling"));
         }
-        self.take(size)
+        size += OBJECT_LENGTH_BYTES + object.bytes.len();
     }
+    if size > FRAME {
+        return Err(Error::Capacity("wire frame"));
+    }
+    Ok(size)
 }
-impl Message {
-    pub(super) fn reply_frame(&self) -> Result<Option<ReplyFrame<'_>>> {
-        if let Self::Reply {
-            objects,
-            missing,
-            deferred,
-        } = self
-        {
-            Ok(Some(ReplyFrame::new(objects, missing, deferred)?))
-        } else {
-            Ok(None)
-        }
-    }
 
+impl Message {
     pub fn encode(&self) -> Result<Vec<u8>> {
-        if let Some(reply) = self.reply_frame()? {
-            return reply.encode();
-        }
         let mut out = Vec::new();
         match self {
             Self::Heads => out.push(0),
-            Self::Peers(port) => {
-                out.push(6);
-                out.extend(port.to_be_bytes());
-            }
-            Self::Addresses(addresses) => {
+            Self::PeerAddrs { port, addresses } => {
                 if addresses.len() > MAX_PEER_ADDRESSES {
                     return Err(Error::Capacity("peer addresses"));
                 }
-                out.extend([7, addresses.len() as u8]);
+                out.push(7);
+                out.extend(port.to_be_bytes());
+                out.push(addresses.len() as u8);
                 for address in addresses {
                     let address = super::normalize(*address);
                     if address.port() == 0 {
@@ -315,185 +168,116 @@ impl Message {
                 out.push(4);
                 out.extend(id);
             }
-            Self::GetContinuation(parents) => {
-                check_continuation_parents(parents)?;
-                out.extend([5, parents.len() as u8]);
-                for id in parents {
-                    out.extend(id);
-                }
-            }
-            Self::SharePush {
-                tips,
-                core,
-                finder,
-                reward_append,
+            Self::Reply {
+                objects,
+                missing,
+                deferred,
             } => {
-                out.reserve_exact(share_push_size(tips, core, finder, reward_append)?);
-                out.extend([11, tips.len() as u8]);
-                for tip in tips {
-                    out.extend(tip);
-                }
-                for object in [core, finder] {
+                let size = reply_size(objects, missing, deferred)?;
+                out.try_reserve_exact(size)
+                    .map_err(|_| Error::Capacity("wire frame memory"))?;
+                out.extend([3, objects.len() as u8]);
+                for object in objects {
+                    out.extend(key_bytes(object.key));
                     out.extend((object.bytes.len() as u32).to_be_bytes());
                     out.extend_from_slice(&object.bytes);
                 }
-                out.extend_from_slice(&reward_append.bytes);
+                for keys in [missing, deferred] {
+                    out.push(keys.len() as u8);
+                    out.extend(keys.iter().flat_map(|&key| key_bytes(key)));
+                }
             }
-            Self::Reply { .. } => unreachable!("reply encoded above"),
-            Self::Ack => out.push(9),
             Self::Busy => out.push(10),
-        }
-        if out.len() > FRAME {
-            return Err(Error::Capacity("wire frame"));
+            Self::Ping => out.push(12),
+            Self::Pong => out.push(13),
         }
         Ok(out)
     }
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > FRAME {
-            return Err(Error::Capacity("wire frame"));
-        }
-        let mut r = Reader { bytes, offset: 0 };
-        let tag = r.byte()?;
-        let result = match tag {
-            0 => Self::Heads,
-            6 => Self::Peers(u16::from_be_bytes(r.take(2)?.try_into().unwrap())),
-            7 => {
-                let count = r.byte()?;
-                if usize::from(count) > MAX_PEER_ADDRESSES {
-                    return Err(Error::Invalid("peer address count"));
-                }
-                let mut addresses = Vec::new();
-                for _ in 0..count {
-                    let ip = match r.byte()? {
-                        4 => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(r.take(4)?).unwrap())),
-                        6 => {
-                            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(r.take(16)?).unwrap());
-                            if ip.to_ipv4_mapped().is_some() {
-                                return Err(Error::Invalid("mapped IPv6 peer address"));
-                            }
-                            IpAddr::V6(ip)
-                        }
-                        _ => return Err(Error::Invalid("peer address family")),
-                    };
-                    let port = u16::from_be_bytes(r.take(2)?.try_into().unwrap());
-                    if port == 0 {
-                        return Err(Error::Invalid("peer address port"));
-                    }
-                    addresses.push(SocketAddr::new(ip, port));
-                }
-                Self::Addresses(addresses)
-            }
-            1 | 8 => {
-                let n = r.byte()?;
-                if usize::from(n) > MAX_TIPS {
-                    return Err(Error::Invalid("tip count"));
-                }
-                let mut tips = Vec::new();
-                for _ in 0..n {
-                    tips.push(r.id()?);
-                }
-                if tag == 1 {
-                    Self::Tips(tips)
-                } else {
-                    Self::Notice(tips)
-                }
-            }
-            2 => {
-                let n = r.byte()?;
-                if n as usize > REQUEST_KEYS {
-                    return Err(Error::Invalid("key count"));
-                }
-                let mut keys = Vec::new();
-                for _ in 0..n {
-                    keys.push(r.key()?);
-                }
-                check_request_keys(&keys)?;
-                Self::Get(keys)
-            }
-            3 => {
-                let n = reply_count(r.byte()?)?;
-                let mut objects = Vec::with_capacity(n);
-                for _ in 0..n {
-                    objects.push(r.object()?);
-                }
-                let mut lists = [Vec::new(), Vec::new()];
-                for keys in &mut lists {
-                    let n = reply_count(r.byte()?)?;
-                    for _ in 0..n {
-                        keys.push(r.key()?);
-                    }
-                }
-                let [missing, deferred] = lists;
-                Self::Reply {
-                    objects,
-                    missing,
-                    deferred,
-                }
-            }
-            4 => Self::GetLineage(r.id()?),
-            5 => {
-                let count = usize::from(r.byte()?);
-                if !(1..=CONTINUATION_PARENTS).contains(&count) {
-                    return Err(Error::Invalid("continuation locator count"));
-                }
-                let parents = (0..count).map(|_| r.id()).collect::<Result<Vec<_>>>()?;
-                check_continuation_parents(&parents)?;
-                Self::GetContinuation(parents)
-            }
-            9 => Self::Ack,
-            10 => Self::Busy,
-            11 => {
-                if bytes.len() > super::transport::CONTROL {
-                    return Err(Error::Invalid("share push frame"));
-                }
-                let count = usize::from(r.byte()?);
-                if !(1..=MAX_TIPS).contains(&count) {
-                    return Err(Error::Invalid("share push tips"));
-                }
-                let tips = (0..count).map(|_| r.id()).collect::<Result<Vec<_>>>()?;
-                let core_bytes = r.sized_payload(Kind::Core)?;
-                let core: Core = decode(core_bytes)?;
-                if core.work_id() != tips[0] {
-                    return Err(Error::Invalid("pushed WorkID"));
-                }
-                let finder_bytes = r.sized_payload(Kind::Finder)?;
-                let append_len = bytes.len() - r.offset;
-                if append_len > Kind::RewardAppend.ceiling() {
-                    return Err(Error::Invalid("object frame ceiling"));
-                }
-                Self::SharePush {
-                    core: Object {
-                        key: Key::new(Kind::Core, tips[0]),
-                        bytes: core_bytes.into(),
-                    },
-                    finder: Object {
-                        key: Key::new(Kind::Finder, core.job.finder_reward),
-                        bytes: finder_bytes.into(),
-                    },
-                    reward_append: Object {
-                        key: Key::new(Kind::RewardAppend, core.job.reward_append),
-                        bytes: r.take(append_len)?.into(),
-                    },
-                    tips,
-                }
-            }
-            _ => return Err(Error::Invalid("message tag")),
-        };
-        if r.offset != bytes.len() {
-            return Err(Error::Invalid("frame trailing bytes"));
-        }
-        Ok(result)
-    }
-}
 
-impl Message {
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        decode_with(bytes, FRAME, |r| {
+            let tag = u8::read(r)?;
+            if tag != 3 && bytes.len() > CONTROL {
+                return Err(Error::Invalid("control frame ceiling"));
+            }
+            Ok(match tag {
+                0 => Self::Heads,
+                7 => {
+                    let port = u16::read(r)?;
+                    let count = read_count(r, MAX_PEER_ADDRESSES)?;
+                    let mut addresses = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let ip = match u8::read(r)? {
+                            4 => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::read(r)?)),
+                            6 => {
+                                let ip = Ipv6Addr::from(<[u8; 16]>::read(r)?);
+                                if ip.to_ipv4_mapped().is_some() {
+                                    return Err(Error::Invalid("mapped IPv6 peer address"));
+                                }
+                                IpAddr::V6(ip)
+                            }
+                            _ => return Err(Error::Invalid("peer address family")),
+                        };
+                        let port = u16::read(r)?;
+                        if port == 0 {
+                            return Err(Error::Invalid("peer address port"));
+                        }
+                        addresses.push(SocketAddr::new(ip, port));
+                    }
+                    Self::PeerAddrs { port, addresses }
+                }
+                1 | 8 => {
+                    let count = read_count(r, MAX_TIPS)?;
+                    let tips = (0..count).map(|_| Id::read(r)).collect::<Result<_>>()?;
+                    if tag == 1 {
+                        Self::Tips(tips)
+                    } else {
+                        Self::Notice(tips)
+                    }
+                }
+                2 => {
+                    let count = read_count(r, REQUEST_KEYS)?;
+                    let keys = (0..count)
+                        .map(|_| read_key(r))
+                        .collect::<Result<Vec<_>>>()?;
+                    check_request_keys(&keys)?;
+                    Self::Get(keys)
+                }
+                3 => {
+                    let count = read_count(r, REQUEST_KEYS)?;
+                    let mut objects = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let key = read_key(r)?;
+                        let bytes = read_payload(r, key.kind)?.into();
+                        objects.push(Object { key, bytes });
+                    }
+                    let missing_count = read_count(r, REQUEST_KEYS - count)?;
+                    let missing = (0..missing_count)
+                        .map(|_| read_key(r))
+                        .collect::<Result<_>>()?;
+                    let deferred_count = read_count(r, REQUEST_KEYS - count - missing_count)?;
+                    let deferred = (0..deferred_count)
+                        .map(|_| read_key(r))
+                        .collect::<Result<_>>()?;
+                    Self::Reply {
+                        objects,
+                        missing,
+                        deferred,
+                    }
+                }
+                4 => Self::GetLineage(Id::read(r)?),
+                10 => Self::Busy,
+                12 => Self::Ping,
+                13 => Self::Pong,
+                _ => return Err(Error::Invalid("message tag")),
+            })
+        })
+    }
+
     pub(super) fn validate_reply(&self, request: &Message) -> Result<()> {
         match (request, self) {
-            (_, Self::Busy) => Ok(()),
-            (Self::Heads, Self::Tips(_))
-            | (Self::Peers(_), Self::Addresses(_))
-            | (Self::Notice(_) | Self::SharePush { .. }, Self::Ack) => Ok(()),
-            (Self::GetContinuation(_), Self::Tips(tips)) if tips.len() <= 1 => Ok(()),
+            (Self::Heads | Self::Get(_) | Self::GetLineage(_), Self::Busy) => Ok(()),
+            (Self::Heads, Self::Tips(_)) => Ok(()),
             (
                 Self::Get(keys),
                 Self::Reply {
@@ -519,47 +303,24 @@ impl Message {
                 Ok(())
             }
             (
-                Self::GetLineage(_) | Self::GetContinuation(_),
+                Self::GetLineage(head),
                 Self::Reply {
                     objects,
                     missing,
                     deferred,
                 },
             ) => {
-                let (head, locator) = match request {
-                    Self::GetLineage(head) => (*head, None),
-                    Self::GetContinuation(parents) => {
-                        let Some(head) = parents.first() else {
-                            return Err(Error::Invalid("empty continuation locator"));
-                        };
-                        (*head, Some(parents))
-                    }
-                    _ => unreachable!(),
-                };
-                let requested = Key::new(Kind::Core, head);
-                if objects.is_empty() && locator.is_none() {
+                let requested = Key::new(Kind::Core, *head);
+                if objects.is_empty() {
                     return match (missing.as_slice(), deferred.as_slice()) {
                         ([key], []) | ([], [key]) if *key == requested => Ok(()),
                         _ => Err(Error::Invalid("empty lineage reply")),
                     };
                 }
-                let limit = if locator.is_some() {
-                    CONTINUATION_CORES
-                } else {
-                    LINEAGE_CORES
-                };
-                if objects.is_empty()
-                    || objects.len() > limit
-                    || !missing.is_empty()
-                    || !deferred.is_empty()
-                {
+                if objects.len() > LINEAGE_CORES || !missing.is_empty() || !deferred.is_empty() {
                     return Err(Error::Invalid("lineage reply count"));
                 }
-                let mut next = Some(if locator.is_some() {
-                    objects[0].key
-                } else {
-                    requested
-                });
+                let mut next = Some(requested);
                 let mut seen = BTreeSet::new();
                 for object in objects {
                     if Some(object.key) != next || !seen.insert(object.key) {
@@ -567,49 +328,31 @@ impl Message {
                     }
                     next = core_parent(object.key, &object.bytes)?;
                 }
-                if let Some(parents) = locator {
-                    if !next.is_some_and(|key| parents.contains(&key.id) && !seen.contains(&key)) {
-                        return Err(Error::Invalid("continuation parent"));
-                    }
-                }
                 Ok(())
             }
             _ => Err(Error::Invalid("unexpected message role")),
         }
     }
+
     pub(super) fn validate_request(&self) -> Result<()> {
         match self {
-            Self::Heads | Self::Peers(_) | Self::GetLineage(_) => Ok(()),
-            Self::Notice(ids) if ids.len() <= MAX_TIPS => Ok(()),
-            Self::SharePush {
-                tips,
-                core,
-                finder,
-                reward_append,
-            } => share_push_size(tips, core, finder, reward_append).map(|_| ()),
+            Self::Heads | Self::GetLineage(_) => Ok(()),
             Self::Get(keys) => check_request_keys(keys),
-            Self::GetContinuation(parents) => check_continuation_parents(parents),
-            _ => Err(Error::Invalid("not an RPC request")),
+            _ => Err(Error::Invalid("request role")),
         }
     }
+
     pub(super) fn response_ceiling(&self) -> Result<usize> {
         Ok(match self {
             Self::Heads => 2 + MAX_TIPS * 32,
-            Self::Peers(_) => 2 + MAX_PEER_ADDRESSES * 19,
-            Self::Notice(_) | Self::SharePush { .. } => 1,
             Self::Get(keys) => get_reply_ceiling(keys)?,
             Self::GetLineage(_) => LINEAGE_REPLY_BYTES,
-            Self::GetContinuation(_) => {
-                REPLY_HEADER_BYTES + CONTINUATION_CORES * reply_entry_ceiling(Kind::Core)
-            }
             _ => return Err(Error::Invalid("request role")),
         })
     }
+
     pub(super) fn is_bulk(&self) -> bool {
-        matches!(
-            self,
-            Self::Get(_) | Self::GetLineage(_) | Self::GetContinuation(_)
-        )
+        matches!(self, Self::Get(_) | Self::GetLineage(_))
     }
 }
 
@@ -619,16 +362,6 @@ fn check_request_keys(keys: &[Key]) -> Result<()> {
     }
     if keys.iter().collect::<BTreeSet<_>>().len() != keys.len() {
         return Err(Error::Invalid("duplicate request key"));
-    }
-    Ok(())
-}
-
-fn check_continuation_parents(parents: &[Id]) -> Result<()> {
-    if !(1..=CONTINUATION_PARENTS).contains(&parents.len()) {
-        return Err(Error::Invalid("continuation locator count"));
-    }
-    if parents.iter().collect::<BTreeSet<_>>().len() != parents.len() {
-        return Err(Error::Invalid("duplicate continuation locator"));
     }
     Ok(())
 }

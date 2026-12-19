@@ -5,7 +5,6 @@ use std::time::Instant;
 #[derive(Clone, Copy)]
 pub(crate) enum StageOrigin<'a> {
     Local,
-    Push(Id),
     Download { tip: Id, lease: &'a Lease },
 }
 
@@ -96,12 +95,6 @@ impl Node {
         }
         package_bytes(&objects)?;
         let probe_tip = match origin {
-            StageOrigin::Push(tip) => {
-                if self.knows_head(tip) {
-                    return Ok(None);
-                }
-                Some(tip)
-            }
             StageOrigin::Download { tip, lease } => {
                 self.check_download(tip, lease)?;
                 lease.owner.is_none().then_some(tip)
@@ -180,15 +173,9 @@ impl Node {
             StageOrigin::Download { tip, lease } => {
                 // The acquisition may have expired or been evicted off-lock.
                 self.check_download(tip, lease)?;
-                if lease.owner.is_none() && lease.lineage {
-                    let Some(last) = self.continuation_prefix(tip, &verified.objects)? else {
-                        return Ok(false);
-                    };
-                    verified.objects.truncate(last + 1);
-                }
                 lease.owner.as_ref().map(|_| tip)
             }
-            _ => None,
+            StageOrigin::Local => None,
         };
         match self.commit_stage_objects(owner, &verified.objects) {
             Err(Error::Capacity(_)) if owner.is_some() => {
@@ -240,32 +227,5 @@ impl Node {
         if let Some(cores) = cores {
             self.staged_cores = Some(Arc::new(cores));
         }
-    }
-
-    /// A continuation probe may use the free space only for cores linking
-    /// back to retained, verified work. The ordinary evaluator verifies the
-    /// resulting candidate before any of its body dependencies are fetched.
-    fn continuation_prefix(&self, mut tip: Id, objects: &[Object]) -> Result<Option<usize>> {
-        if self.best.is_none() || self.knows_head(tip) {
-            return Ok(None);
-        }
-        for (index, object) in objects
-            .iter()
-            .take(crate::network::CONTINUATION_CORES)
-            .enumerate()
-        {
-            if object.key != Key::new(Kind::Core, tip) {
-                return Ok(None);
-            }
-            let core: Core = decode(&object.bytes)?;
-            match core.job.parent {
-                Parent::Receipt(parent) if self.can_continue_from(parent) => {
-                    return Ok(Some(index))
-                }
-                Parent::Receipt(parent) => tip = parent,
-                Parent::Root => break,
-            }
-        }
-        Ok(None)
     }
 }

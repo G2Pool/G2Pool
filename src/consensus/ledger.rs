@@ -69,44 +69,6 @@ impl Ledger {
             .map(|right| (left, right))
     }
 
-    /// Link a known parent to the selected tip or to an intermediate live frame.
-    pub fn continuation(
-        &self,
-        parents: &[Id],
-        limit: usize,
-        window: usize,
-        low: u64,
-    ) -> impl Iterator<Item = Id> + '_ {
-        let parents: BTreeSet<_> = parents.iter().copied().collect();
-        let end = if self
-            .frames
-            .front()
-            .is_some_and(|frame| !parents.contains(&frame.id()))
-            && parents.iter().any(|parent| self.contains_ancestor(parent))
-        {
-            let mut slots = window;
-            self.frames
-                .iter()
-                .enumerate()
-                .take_while(|(index, frame)| {
-                    let count = frame.contributions().count();
-                    let live = count <= slots && frame.height() >= low;
-                    slots = slots.saturating_sub(count);
-                    // One reply can bridge an older parent directly to the tip.
-                    *index < limit || live
-                })
-                .position(|(_, frame)| frame.parent.is_some_and(|parent| parents.contains(&parent)))
-                .map_or(0, |i| i + 1)
-        } else {
-            0
-        };
-        let count = limit.min(end);
-        self.frames
-            .iter()
-            .skip(end - count)
-            .take(count)
-            .map(|frame| frame.id())
-    }
     pub(super) fn receipt_count(&self) -> usize {
         self.seen.len()
     }

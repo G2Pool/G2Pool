@@ -325,7 +325,6 @@ fn catalogue_renews_when_the_next_receipt_would_outlive_its_epoch() {
     let original: std::collections::BTreeSet<_> = initial.pages.iter().copied().collect();
     let mut expected_epoch = initial.epoch.clone();
     let mut expected_ids = original.clone();
-    let mut prepared_output = None;
     for height in 1..=3 {
         let block = crate::node::tests::native_block(
             &node,
@@ -389,10 +388,6 @@ fn catalogue_renews_when_the_next_receipt_would_outlive_its_epoch() {
             )
             .unwrap();
             let coupon = &page.coupons.0[0];
-            assert_eq!(
-                Some(coupon.reward.output.0.as_slice()),
-                prepared_output.as_deref()
-            );
             let (_, kernel) = native::reward(coupon).unwrap();
             let public = kernel
                 .excess
@@ -416,40 +411,5 @@ fn catalogue_renews_when_the_next_receipt_would_outlive_its_epoch() {
             );
         }
         node.store.publish_wallet_catalogue(&mut refreshed).unwrap();
-        if height == 1 {
-            let view = node.view().unwrap();
-            let mut checks = 0;
-            assert!(matches!(
-                signer.prepare_catalogue_rewards(&payments, &view.profile, || {
-                    checks += 1;
-                    if checks == 3 {
-                        return Err(Error::View);
-                    }
-                    Ok(())
-                }),
-                Err(Error::View)
-            ));
-            assert!(signer
-                .catalogue_rewards_needed(&payments, &view.profile)
-                .unwrap());
-            let total = usize::from(view.profile.coupon_rows()) * COUPON_LEAVES_PER_ROW;
-            let first = {
-                let rewards = payments.unpublished_rewards(signer.account()).unwrap();
-                let rewards = &rewards.entries;
-                assert!(!rewards.is_empty() && rewards.len() < total);
-                native::native_bytes(&rewards[0].1.output).unwrap()
-            };
-            signer
-                .prepare_catalogue_rewards(&payments, &view.profile, || view.check())
-                .unwrap();
-            assert!(!signer
-                .catalogue_rewards_needed(&payments, &view.profile)
-                .unwrap());
-            let rewards = payments.unpublished_rewards(signer.account()).unwrap();
-            let rewards = &rewards.entries;
-            assert_eq!(rewards.len(), total);
-            assert_eq!(native::native_bytes(&rewards[0].1.output).unwrap(), first);
-            prepared_output = Some(first);
-        }
     }
 }

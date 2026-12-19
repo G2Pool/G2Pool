@@ -1,7 +1,3 @@
-mod retention;
-use retention::Leases;
-pub use retention::Retention;
-
 use crate::{
     codec::{Id, Parent},
     mining::{submission::VerifiedProof, Submitted, Template},
@@ -12,18 +8,23 @@ use crate::{
 };
 use grin_core::pow::Proof;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    io,
     net::TcpListener,
-    sync::{Arc, Condvar, Mutex},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    net::TcpStream,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+        TcpStream,
+    },
     sync::watch,
     task::JoinSet,
+    time::Instant,
 };
 const LINE: usize = 16 * 1024;
 const INITIAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -39,6 +40,8 @@ const VARDIFF_TARGET_SECS: f64 = 15.0;
 const VARDIFF_RETARGET_SHARES: u32 = 4;
 const VARDIFF_IDLE_DECAY_SECS: u64 = 45;
 const VARDIFF_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const JOB_RETENTION: Duration = Duration::from_secs(120);
+const MAX_JOBS: usize = 64;
 const CONNECTION_JOB_HISTORY: usize = 64;
 const CREDITED_SHARE_HISTORY: usize = 65_536;
 const MAX_WORKER_NAME_LEN: usize = 64;
@@ -96,8 +99,8 @@ struct ShareTotals {
     work: [WorkBucket; GPS_BUCKETS],
 }
 
-impl ShareTotals {
-    fn new() -> Self {
+impl Default for ShareTotals {
+    fn default() -> Self {
         Self {
             accepted_pool: 0,
             accepted_local: 0,
@@ -106,7 +109,9 @@ impl ShareTotals {
             work: [WorkBucket::default(); GPS_BUCKETS],
         }
     }
+}
 
+impl ShareTotals {
     fn accept(&mut self, pool_share: bool, elapsed_secs: u64, difficulty: u64, proof_size: u64) {
         let counter = if pool_share {
             &mut self.accepted_pool
@@ -144,7 +149,7 @@ impl RigTotals {
             reporting_difficulty: None,
             last_share: None,
             last_disconnected: None,
-            shares: ShareTotals::new(),
+            shares: ShareTotals::default(),
         }
     }
 
@@ -170,6 +175,7 @@ impl RigTotals {
     }
 }
 
+#[derive(Default)]
 struct StratumTotals {
     next_connection_id: u64,
     connections: usize,
@@ -189,10 +195,12 @@ impl StratumTotals {
         if self.rigs.contains_key(&name) {
             return name;
         }
-        // Reserve one slot for overflow, even when the unnamed rig is absent.
-        let limit = MAX_TRACKED_RIGS
-            - usize::from(name != UNNAMED_RIG && !self.rigs.contains_key(UNNAMED_RIG));
-        if self.rigs.len() < limit {
+        let cap = if name == UNNAMED_RIG || self.rigs.contains_key(UNNAMED_RIG) {
+            MAX_TRACKED_RIGS
+        } else {
+            MAX_TRACKED_RIGS - 1
+        };
+        if self.rigs.len() < cap {
             return name;
         }
         let oldest = self
@@ -231,12 +239,7 @@ impl Telemetry {
     fn new(started: Instant) -> Self {
         Self {
             started,
-            totals: Mutex::new(StratumTotals {
-                next_connection_id: 0,
-                connections: 0,
-                shares: ShareTotals::new(),
-                rigs: BTreeMap::new(),
-            }),
+            totals: Mutex::default(),
         }
     }
 
@@ -246,28 +249,15 @@ impl Telemetry {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    fn connected(&self) -> ConnectionTelemetry<'_> {
-        let mut totals = self.totals();
-        let id = totals.next_connection_id;
-        totals.next_connection_id += 1;
-        totals.connections += 1;
-        ConnectionTelemetry {
-            telemetry: self,
-            id,
-            rig: None,
-        }
-    }
-
     fn accepted_for(
         &self,
         rig: Option<&str>,
         pool_share: bool,
         reporting_difficulty: u64,
         proof_size: u64,
-        now: impl FnOnce() -> Instant,
     ) {
         let mut totals = self.totals();
-        let now = now();
+        let now = Instant::now();
         totals.shares.accept(
             pool_share,
             now.duration_since(self.started).as_secs(),
@@ -294,12 +284,11 @@ impl Telemetry {
     }
 
     pub(crate) fn snapshot(&self) -> StratumSnapshot {
-        self.snapshot_at(Instant::now)
+        self.snapshot_at(Instant::now())
     }
 
-    fn snapshot_at(&self, now: impl FnOnce() -> Instant) -> StratumSnapshot {
+    fn snapshot_at(&self, now: Instant) -> StratumSnapshot {
         let mut totals = self.totals();
-        let now = now();
         totals.prune(now);
         let mut workers: Vec<_> = totals
             .rigs
@@ -321,73 +310,16 @@ impl Telemetry {
     }
 }
 
-struct ConnectionTelemetry<'a> {
-    telemetry: &'a Telemetry,
-    id: u64,
-    rig: Option<String>,
-}
-
-impl ConnectionTelemetry<'_> {
-    fn attach(&mut self, name: String, now: Instant) -> Option<u64> {
-        let mut totals = self.telemetry.totals();
-        totals.prune(now);
-        if self.rig.as_ref() == Some(&name) {
-            return None;
-        }
-        let offline = self
-            .rig
-            .as_deref()
-            .filter(|previous| totals.detach(previous, now));
-        let name = totals.rig_name(name);
-        // An overflow login can resolve to the same tracked rig.
-        if let Some(previous) = offline.filter(|previous| *previous != name) {
-            log::info!("Stratum rig '{previous}' disconnected");
-        }
-        let rig = totals
-            .rigs
-            .entry(name.clone())
-            .or_insert_with(|| RigTotals::new(now));
-        rig.connections += 1;
-        rig.last_disconnected = None;
-        let difficulty = rig.reporting_difficulty.unwrap_or(1);
-        let changed = self.rig.as_ref() != Some(&name);
-        if changed && rig.connections == 1 {
-            log::info!("Stratum rig '{name}' connected");
-        }
-        self.rig = Some(name);
-        changed.then_some(difficulty)
-    }
-
-    fn set_difficulty(&self, difficulty: u64) {
-        let mut totals = self.telemetry.totals();
-        if let Some(rig) = self.rig.as_ref().and_then(|name| totals.rigs.get_mut(name)) {
-            rig.reporting_difficulty = Some(difficulty);
-        }
-    }
-}
-
-impl Drop for ConnectionTelemetry<'_> {
-    fn drop(&mut self) {
-        let mut totals = self.telemetry.totals();
-        totals.connections -= 1;
-        if let Some(name) = &self.rig {
-            if totals.detach(name, Instant::now()) {
-                log::info!("Stratum rig '{name}' disconnected");
-            }
-        }
-    }
-}
-
 struct Vardiff {
     current: u64,
-    window_start: tokio::time::Instant,
-    last_share: tokio::time::Instant,
+    window_start: Instant,
+    last_share: Instant,
     window_shares: u32,
     window_work: u128,
 }
 
 impl Vardiff {
-    fn new(now: tokio::time::Instant) -> Self {
+    fn new(now: Instant) -> Self {
         Self {
             current: 1,
             window_start: now,
@@ -409,7 +341,7 @@ impl Vardiff {
         &mut self,
         advertised_diff: u64,
         pool_miner_diff: u64,
-        now: tokio::time::Instant,
+        now: Instant,
     ) -> bool {
         self.last_share = now;
         self.window_shares = self.window_shares.saturating_add(1);
@@ -440,7 +372,7 @@ impl Vardiff {
         next != prev
     }
 
-    fn check_idle(&mut self, pool_miner_diff: u64, now: tokio::time::Instant) -> bool {
+    fn check_idle(&mut self, pool_miner_diff: u64, now: Instant) -> bool {
         let prev = self.effective_difficulty(pool_miner_diff);
         if prev == 1
             || now.duration_since(self.last_share) < Duration::from_secs(VARDIFF_IDLE_DECAY_SECS)
@@ -458,7 +390,9 @@ impl Vardiff {
 }
 
 pub(crate) struct ConnectionState<'a> {
-    telemetry: ConnectionTelemetry<'a>,
+    telemetry: &'a Telemetry,
+    id: u64,
+    rig: Option<String>,
     vardiff: Vardiff,
     advertised: VecDeque<AdvertisedJob>,
     accepted: u64,
@@ -474,10 +408,16 @@ struct AdvertisedJob {
 }
 
 impl<'a> ConnectionState<'a> {
-    fn new(telemetry: &'a Telemetry) -> Self {
+    pub(super) fn new(telemetry: &'a Telemetry) -> Self {
+        let mut totals = telemetry.totals();
+        let id = totals.next_connection_id;
+        totals.next_connection_id += 1;
+        totals.connections += 1;
         Self {
-            telemetry: telemetry.connected(),
-            vardiff: Vardiff::new(tokio::time::Instant::now()),
+            telemetry,
+            id,
+            rig: None,
+            vardiff: Vardiff::new(Instant::now()),
             advertised: VecDeque::new(),
             accepted: 0,
             rejected: 0,
@@ -486,32 +426,53 @@ impl<'a> ConnectionState<'a> {
     }
 
     fn attach(&mut self, name: String, now: Instant) {
-        if let Some(difficulty) = self.telemetry.attach(name, now) {
-            self.vardiff = Vardiff::new(tokio::time::Instant::now());
+        let mut totals = self.telemetry.totals();
+        totals.prune(now);
+        if self.rig.as_ref() == Some(&name) {
+            return;
+        }
+        let offline = self
+            .rig
+            .as_deref()
+            .filter(|previous| totals.detach(previous, now));
+        let name = totals.rig_name(name);
+        // An overflow login can resolve to the same tracked rig.
+        if let Some(previous) = offline.filter(|previous| *previous != name) {
+            log::info!("Stratum rig '{previous}' disconnected");
+        }
+        let rig = totals
+            .rigs
+            .entry(name.clone())
+            .or_insert_with(|| RigTotals::new(now));
+        rig.connections += 1;
+        rig.last_disconnected = None;
+        let difficulty = rig.reporting_difficulty.unwrap_or(1);
+        let changed = self.rig.as_ref() != Some(&name);
+        if changed && rig.connections == 1 {
+            log::info!("Stratum rig '{name}' connected");
+        }
+        self.rig = Some(name);
+        if changed {
+            self.vardiff = Vardiff::new(now);
             self.vardiff.seed(difficulty);
             if self
                 .advertised
                 .back()
                 .is_some_and(|job| job.difficulty == difficulty)
             {
-                self.telemetry.set_difficulty(difficulty);
+                rig.reporting_difficulty = Some(difficulty);
             }
         }
     }
 
-    fn adjust_vardiff(&mut self, pool: u64, update: impl FnOnce(&mut Vardiff) -> bool) {
-        let old = self.vardiff.current;
-        if update(&mut self.vardiff) {
-            log::debug!(
-                "Vardiff difficulty for '{}' adjusted from {} to {}",
-                self.telemetry.rig.as_deref().unwrap_or(UNNAMED_RIG),
-                old.clamp(1, pool),
-                self.vardiff.current,
-            );
+    fn set_difficulty(&self, difficulty: u64) {
+        let mut totals = self.telemetry.totals();
+        if let Some(rig) = self.rig.as_ref().and_then(|name| totals.rigs.get_mut(name)) {
+            rig.reporting_difficulty = Some(difficulty);
         }
     }
 
-    fn advertise(&mut self, template_id: u64, difficulty: u64) -> Result<(u64, bool)> {
+    pub(super) fn advertise(&mut self, template_id: u64, difficulty: u64) -> Result<(u64, bool)> {
         // In-flight shares must retain the exact difficulty their wire ID
         // advertised, even when Vardiff retargets the same template.
         let id = match self.advertised.back() {
@@ -532,7 +493,7 @@ impl<'a> ConnectionState<'a> {
             template_id,
             difficulty,
         });
-        self.telemetry.set_difficulty(difficulty);
+        self.set_difficulty(difficulty);
         Ok((id, true))
     }
 
@@ -546,11 +507,19 @@ impl<'a> ConnectionState<'a> {
     }
 }
 
-fn sanitize_worker_name(request: &Value) -> Option<String> {
-    let raw = request
-        .get("params")
-        .and_then(|params| params.get("login"))
-        .and_then(Value::as_str)?;
+impl Drop for ConnectionState<'_> {
+    fn drop(&mut self) {
+        let mut totals = self.telemetry.totals();
+        totals.connections -= 1;
+        if let Some(name) = &self.rig {
+            if totals.detach(name, Instant::now()) {
+                log::info!("Stratum rig '{name}' disconnected");
+            }
+        }
+    }
+}
+
+fn sanitize_worker_name(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
         .filter(|ch| ch.is_ascii_graphic() || *ch == ' ')
@@ -560,44 +529,53 @@ fn sanitize_worker_name(request: &Value) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn valid_request_id(id: &Value) -> bool {
-    id.is_null() || id.is_string() || id.is_number()
-}
-
-fn request_method(request: &Value) -> Result<&str> {
+fn request_call(request: &Map<String, Value>) -> Result<(&str, Option<String>)> {
+    let invalid = || Error::Invalid("Stratum request");
+    if request
+        .get("id")
+        .is_some_and(|id| !id.is_null() && !id.is_number() && !id.is_string())
+        || request
+            .get("jsonrpc")
+            .is_some_and(|version| version != "2.0")
+    {
+        return Err(invalid());
+    }
     let method = request
         .get("method")
         .and_then(Value::as_str)
-        .ok_or(Error::Invalid("Stratum request"))?;
-    if request
-        .get("jsonrpc")
-        .is_some_and(|version| version != "2.0")
-        || request.get("id").is_some_and(|id| !valid_request_id(id))
-    {
-        return Err(Error::Invalid("Stratum request"));
-    }
-    if let Some(params) = request.get("params").filter(|params| !params.is_null()) {
-        let valid = match method {
-            "login" => {
-                params.is_object()
-                    && ["login", "pass", "agent"]
-                        .into_iter()
-                        .all(|field| params.get(field).is_none_or(Value::is_string))
+        .ok_or_else(invalid)?;
+    let Some(params) = request.get("params").filter(|params| !params.is_null()) else {
+        return Ok((method, None));
+    };
+    match method {
+        "login" => {
+            let params = params.as_object().ok_or_else(invalid)?;
+            for field in ["login", "pass", "agent"] {
+                if params.get(field).is_some_and(|value| !value.is_string()) {
+                    return Err(invalid());
+                }
             }
-            "getjobtemplate" | "status" | "keepalive" => {
-                params.as_object().is_some_and(serde_json::Map::is_empty)
-                    || params.as_array().is_some_and(Vec::is_empty)
-            }
-            // Submission parameter validation belongs to submission admission
-            // so malformed shares also reach the rejection counters.
-            "submit" => true,
-            _ => params.is_object() || params.is_array(),
-        };
-        if !valid {
-            return Err(Error::Invalid("Stratum request"));
+            Ok((
+                method,
+                params
+                    .get("login")
+                    .and_then(Value::as_str)
+                    .and_then(sanitize_worker_name),
+            ))
         }
+        "submit" => Ok((method, None)),
+        "getjobtemplate" | "status" | "keepalive" => {
+            if params.as_object().is_some_and(Map::is_empty)
+                || params.as_array().is_some_and(Vec::is_empty)
+            {
+                Ok((method, None))
+            } else {
+                Err(invalid())
+            }
+        }
+        _ if params.is_object() || params.is_array() => Ok((method, None)),
+        _ => Err(invalid()),
     }
-    Ok(method)
 }
 
 fn rpc_error(error: &Error) -> Value {
@@ -629,12 +607,12 @@ fn pool_parent(template: &Template) -> Option<String> {
 }
 
 #[derive(Deserialize)]
-struct Submission {
-    height: u64,
-    job_id: u64,
-    nonce: u64,
-    edge_bits: u8,
-    pow: Vec<u64>,
+pub(crate) struct Submission {
+    pub(crate) height: u64,
+    pub(crate) job_id: u64,
+    pub(crate) nonce: u64,
+    pub(crate) edge_bits: u8,
+    pub(crate) pow: Vec<u64>,
 }
 impl Submission {
     fn proof(self, template: &Template) -> Result<Proof> {
@@ -676,69 +654,34 @@ pub(crate) struct SubmitReply {
 }
 
 #[derive(Default)]
-struct ShareCredits {
-    entries: Mutex<CreditEntries>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
 struct CreditEntries {
-    pending: HashSet<Id>,
     credited: HashSet<Id>,
     order: VecDeque<Id>,
 }
 
-impl ShareCredits {
-    fn reserve(&self, id: Id) -> Option<ShareCredit<'_>> {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        // Keep simultaneous retries of one proof out of accounting. A failed
-        // attempt releases its reservation so a waiting retry can try again.
-        while entries.pending.contains(&id) {
-            entries = self
-                .changed
-                .wait(entries)
-                .unwrap_or_else(|error| error.into_inner());
+impl CreditEntries {
+    fn reserve(&mut self, id: Id, meets_target: bool) -> Result<bool> {
+        if self.credited.contains(&id) {
+            return Ok(false);
         }
-        if entries.credited.contains(&id) {
-            return None;
+        if !meets_target {
+            return Err(Error::Invalid("submitted difficulty"));
         }
-        entries.pending.insert(id);
-        Some(ShareCredit {
-            credits: self,
-            id,
-            accepted: false,
-        })
+        if self.order.len() == CREDITED_SHARE_HISTORY {
+            let oldest = self.order.pop_front().expect("full credit history");
+            self.credited.remove(&oldest);
+        }
+        self.credited.insert(id);
+        self.order.push_back(id);
+        Ok(true)
+    }
+
+    fn forget(&mut self, id: Id) {
+        self.credited.remove(&id);
+        self.order.retain(|credited| *credited != id);
     }
 }
 
-struct ShareCredit<'a> {
-    credits: &'a ShareCredits,
-    id: Id,
-    accepted: bool,
-}
-
-impl Drop for ShareCredit<'_> {
-    fn drop(&mut self) {
-        let mut entries = self
-            .credits
-            .entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        entries.pending.remove(&self.id);
-        if self.accepted {
-            if entries.order.len() == CREDITED_SHARE_HISTORY {
-                let oldest = entries.order.pop_front().expect("full credit history");
-                entries.credited.remove(&oldest);
-            }
-            entries.credited.insert(self.id);
-            entries.order.push_back(self.id);
-        }
-        self.credits.changed.notify_all();
-    }
-}
 fn miner_difficulty(assigned: u64, native: u64, weight: u64) -> Result<u64> {
     if weight == 0 || assigned < weight || native == 0 {
         return Err(Error::Invalid("miner difficulty scale"));
@@ -747,11 +690,32 @@ fn miner_difficulty(assigned: u64, native: u64, weight: u64) -> Result<u64> {
     // winner even when share retargeting requires more work for pool credit.
     Ok((assigned.min(native) / weight).max(1))
 }
+struct JobLease {
+    id: u64,
+    expires: Instant,
+    template: Arc<Template>,
+}
+
 struct Jobs {
     next: u64,
     current: Option<(u64, Instant)>,
-    active: std::collections::BTreeMap<u64, std::sync::Weak<Template>>,
-    templates: Leases<Arc<Template>>,
+    active: Vec<std::sync::Weak<Template>>,
+    templates: VecDeque<JobLease>,
+}
+
+impl Jobs {
+    fn expire(&mut self, now: Instant) {
+        while self.templates.front().is_some_and(|job| job.expires <= now) {
+            self.templates.pop_front();
+        }
+    }
+
+    fn template(&self, id: u64) -> Option<&Arc<Template>> {
+        let index = id.checked_sub(self.templates.front()?.id)?;
+        self.templates
+            .get(usize::try_from(index).ok()?)
+            .map(|job| &job.template)
+    }
 }
 struct CurrentTemplate {
     id: u64,
@@ -764,22 +728,18 @@ pub struct Mining {
     native_connected_peers: Box<dyn Fn() -> usize + Send + Sync>,
     network: grin_core::global::ChainTypes,
     published: Arc<std::sync::RwLock<crate::node::Published>>,
-    pub node: Arc<Mutex<Node>>,
+    node: Arc<Mutex<Node>>,
     jobs: Mutex<Jobs>,
     updates: watch::Sender<()>,
     telemetry: Telemetry,
-    credits: ShareCredits,
-    pub(crate) solutions: crate::mining::submission::Solutions,
+    credits: Mutex<CreditEntries>,
+    pub(crate) store: crate::storage::Store,
 }
 impl Mining {
-    pub fn bounded(
+    pub fn new(
         node: Arc<Mutex<Node>>,
-        retention: Retention,
         native_connected_peers: impl Fn() -> usize + Send + Sync + 'static,
     ) -> Result<Self> {
-        if retention.duration.is_zero() || retention.max_jobs == 0 {
-            return Err(Error::Invalid("job retention policy must be positive"));
-        }
         let guard = node
             .lock()
             .map_err(|_| Error::Invalid("node sequencer poisoned"))?;
@@ -787,7 +747,7 @@ impl Mining {
         let native_sync = guard.native_sync.clone();
         let network = guard.profile.network;
         let published = guard.published.clone();
-        let solutions = crate::mining::submission::Solutions::new(&guard.store);
+        let store = guard.store.clone();
         drop(guard);
         Ok(Self {
             native,
@@ -795,17 +755,17 @@ impl Mining {
             native_connected_peers: Box::new(native_connected_peers),
             network,
             published,
-            solutions,
+            store,
             node,
             jobs: Mutex::new(Jobs {
                 next: 0,
                 current: None,
                 active: Default::default(),
-                templates: Leases::new(retention),
+                templates: VecDeque::new(),
             }),
             updates: watch::channel(()).0,
             telemetry: Telemetry::new(Instant::now()),
-            credits: ShareCredits::default(),
+            credits: Mutex::default(),
         })
     }
 
@@ -820,13 +780,9 @@ impl Mining {
         Ok((pool, weight))
     }
 
-    fn reporting_difficulty(
-        &self,
-        template: &Template,
-        target: Option<u64>,
-    ) -> Result<(u64, u64, u64)> {
+    fn reporting_difficulty(&self, template: &Template, target: u64) -> Result<(u64, u64, u64)> {
         let (pool, weight) = self.pool_miner_difficulty(template)?;
-        let difficulty = target.map_or(pool, |target| target.clamp(1, pool));
+        let difficulty = target.clamp(1, pool);
         Ok((difficulty, pool, weight))
     }
     pub fn publish(&self, template: Template) -> Result<u64> {
@@ -837,8 +793,16 @@ impl Mining {
         let id = jobs.next;
         let next = id.checked_add(1).ok_or(Error::Capacity("job IDs"))?;
         let published_at = Instant::now();
-        jobs.templates
-            .insert(id, Arc::new(template), published_at)?;
+        let expires = published_at + JOB_RETENTION;
+        jobs.expire(published_at);
+        if jobs.templates.len() == MAX_JOBS {
+            jobs.templates.pop_front();
+        }
+        jobs.templates.push_back(JobLease {
+            id,
+            expires,
+            template: Arc::new(template),
+        });
         jobs.next = next;
         jobs.current = Some((id, published_at));
         self.updates.send_replace(());
@@ -849,11 +813,11 @@ impl Mining {
             .jobs
             .lock()
             .map_err(|_| Error::Invalid("job registry poisoned"))?;
-        jobs.templates.expire(Instant::now());
+        jobs.expire(Instant::now());
         Ok(jobs.current.map(|(id, published_at)| CurrentTemplate {
             id,
             published_at,
-            template: jobs.templates.get(id).cloned(),
+            template: jobs.template(id).cloned(),
         }))
     }
     pub(crate) fn native_mining_head(&self) -> Result<grin_chain::Tip> {
@@ -866,7 +830,12 @@ impl Mining {
         let head = self.native.head().map_err(unavailable)?;
         // Grin can exit sync when it loses its last peer during catch-up.
         // The header chain still records the better work already seen.
-        if self.native.header_head().map_err(unavailable)?.total_difficulty > head.total_difficulty
+        if self
+            .native
+            .header_head()
+            .map_err(unavailable)?
+            .total_difficulty
+            > head.total_difficulty
             && (self.native_connected_peers)() == 0
         {
             return Err(Error::NativeUnavailable(
@@ -878,7 +847,7 @@ impl Mining {
     fn usable_job(
         &self,
         current: Option<CurrentTemplate>,
-        target: Option<u64>,
+        target: u64,
     ) -> Result<(u64, Arc<Template>, u64, u64)> {
         let head = self.native_mining_head()?;
         let current = current.ok_or(Error::Capacity("no prepared mining job"))?;
@@ -902,20 +871,8 @@ impl Mining {
         let (difficulty, pool, _) = self.reporting_difficulty(&template, target)?;
         Ok((current.id, template, difficulty, pool))
     }
-    pub fn job(&self) -> Result<Value> {
-        let (id, template, difficulty, _) = self.usable_job(self.current_template()?, None)?;
-        // The pool display needs the assigned sharechain difficulty alongside the miner target.
-        Ok(json!({
-            "job_id": id,
-            "height": template.block.header.height,
-            "difficulty": difficulty,
-            "edge_bits": template.block.header.pow.proof.edge_bits,
-            "pool_difficulty": template.job.difficulty,
-            "pre_pow": template.pre_pow(),
-        }))
-    }
     pub(crate) fn current_work(&self) -> Result<Arc<Template>> {
-        let (_, template, _, _) = self.usable_job(self.current_template()?, None)?;
+        let (_, template, _, _) = self.usable_job(self.current_template()?, u64::MAX)?;
         Ok(template)
     }
 
@@ -926,7 +883,7 @@ impl Mining {
             .ok()
             .and_then(Option::as_ref)
             .map(|job| job.published_at.elapsed().as_secs());
-        match current.and_then(|current| self.usable_job(current, None)) {
+        match current.and_then(|current| self.usable_job(current, u64::MAX)) {
             Ok((id, template, difficulty, _)) => json!({
                 "state": "ready",
                 "last_publication_age_seconds": age,
@@ -950,80 +907,65 @@ impl Mining {
             .jobs
             .lock()
             .map_err(|_| Error::Invalid("job registry poisoned"))?;
-        jobs.templates.expire(Instant::now());
-        jobs.active.retain(|_, job| job.strong_count() > 0);
+        jobs.expire(Instant::now());
+        jobs.active.retain(|job| job.strong_count() > 0);
         // Include active submissions whose advertised lease has already expired.
         let mut roots: BTreeSet<_> = jobs
             .templates
-            .values()
-            .flat_map(|job| job.dependencies.iter().copied())
-            .collect();
-        for job in jobs
-            .active
             .iter()
-            .filter(|(id, _)| jobs.templates.get(**id).is_none())
-            .filter_map(|(_, job)| job.upgrade())
-        {
+            .flat_map(|job| job.template.dependencies.iter().copied())
+            .collect();
+        for job in jobs.active.iter().filter_map(std::sync::Weak::upgrade) {
             roots.extend(job.dependencies.iter().copied());
         }
         Ok(roots)
     }
     pub(crate) fn admit_submission_for(
         &self,
-        request: &Value,
-        state: Option<&ConnectionState<'_>>,
-    ) -> Result<(AdmittedSubmission, Option<u64>)> {
-        self.prepare_submission(request, state)
-            .inspect_err(|error| {
-                self.telemetry.failed_for(
-                    state.and_then(|state| state.telemetry.rig.as_deref()),
-                    error,
-                )
-            })
+        submission: Result<Submission>,
+        state: &ConnectionState<'_>,
+    ) -> Result<(AdmittedSubmission, u64)> {
+        submission
+            .and_then(|submission| self.prepare_submission(submission, state))
+            .inspect_err(|error| self.telemetry.failed_for(state.rig.as_deref(), error))
     }
 
     fn prepare_submission(
         &self,
-        request: &Value,
-        state: Option<&ConnectionState<'_>>,
-    ) -> Result<(AdmittedSubmission, Option<u64>)> {
-        let params = request
-            .get("params")
-            .filter(|params| params.is_object())
-            .ok_or(Error::Invalid("submit params"))?;
-        let submission =
-            Submission::deserialize(params).map_err(|_| Error::Invalid("submit params"))?;
+        submission: Submission,
+        state: &ConnectionState<'_>,
+    ) -> Result<(AdmittedSubmission, u64)> {
         let Submission { job_id, nonce, .. } = submission;
-        let (job_id, advertised_difficulty) = match state {
-            Some(state) => {
-                let advertised = state.advertised_job(job_id)?;
-                (advertised.template_id, Some(advertised.difficulty))
-            }
-            None => (job_id, None),
-        };
+        let advertised = state.advertised_job(job_id)?;
         let mut jobs = self
             .jobs
             .lock()
             .map_err(|_| Error::Invalid("job registry poisoned"))?;
-        jobs.templates.expire(Instant::now());
-        let template = jobs.templates.get(job_id).cloned().ok_or(Error::Expired)?;
+        jobs.expire(Instant::now());
+        let template = jobs
+            .template(advertised.template_id)
+            .cloned()
+            .ok_or(Error::Expired)?;
         let proof = submission.proof(&template)?;
-        jobs.active.retain(|_, job| job.strong_count() > 0);
-        jobs.active.insert(job_id, Arc::downgrade(&template));
+        jobs.active.retain(|job| job.strong_count() > 0);
+        let weak = Arc::downgrade(&template);
+        if !jobs.active.iter().any(|existing| existing.ptr_eq(&weak)) {
+            jobs.active.push(weak);
+        }
         Ok((
             AdmittedSubmission {
                 template,
                 nonce,
                 proof,
             },
-            advertised_difficulty,
+            advertised.difficulty,
         ))
     }
     pub(crate) fn submit_for(
         &self,
         submission: AdmittedSubmission,
         rig: Option<&str>,
-        advertised_difficulty: Option<u64>,
+        advertised_difficulty: u64,
     ) -> Result<SubmitReply> {
         (|| {
             let template = &submission.template;
@@ -1040,29 +982,39 @@ impl Mining {
             };
             let mut accepted_at = None;
             let mut block_found = false;
-            if let Some(mut credit) = self.credits.reserve(submitted.work_id) {
-                if !consensus_share
-                    && (advertised_difficulty.is_none()
-                        || proof.difficulty < difficulty.saturating_mul(weight))
-                {
-                    return Err(Error::Invalid("submitted difficulty"));
-                }
+            let credited = self
+                .credits
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .reserve(
+                    submitted.work_id,
+                    consensus_share || proof.difficulty >= difficulty.saturating_mul(weight),
+                )?;
+            if credited {
                 if consensus_share {
-                    (submitted, block_found) =
-                        self.solutions
-                            .submit_verified(&self.native, &self.node, proof)?;
-                    if !submitted.pool_accepted && !submitted.native_accepted {
-                        return Err(Error::Invalid("native solution rejected"));
-                    }
+                    let result = self
+                        .store
+                        .submit_verified(&self.native, &self.node, proof)
+                        .and_then(|(submitted, block_found)| {
+                            if submitted.pool_accepted || submitted.native_accepted {
+                                Ok((submitted, block_found))
+                            } else {
+                                Err(Error::Invalid("native solution rejected"))
+                            }
+                        });
+                    (submitted, block_found) = result.inspect_err(|_| {
+                        self.credits
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .forget(submitted.work_id);
+                    })?;
                 }
                 self.telemetry.accepted_for(
                     rig,
                     submitted.pool_accepted,
                     difficulty,
                     template.block.header.pow.proof.proof_size() as u64,
-                    Instant::now,
                 );
-                credit.accepted = true;
                 accepted_at = Some((difficulty, pool));
                 if submitted.pool_accepted {
                     log::info!(
@@ -1085,7 +1037,7 @@ impl Mining {
         })()
         .inspect_err(|error| self.telemetry.failed_for(rig, error))
     }
-    fn miner_status_work(&self, target: Option<u64>) -> (u64, u64) {
+    fn miner_status_work(&self, target: u64) -> (u64, u64) {
         self.current_template()
             .and_then(|current| self.usable_job(current, target))
             .map_or((0, 0), |(_, template, difficulty, _)| {
@@ -1097,14 +1049,15 @@ pub(crate) async fn serve_async(
     listener: TcpListener,
     mining: Arc<Mining>,
     mut stop: watch::Receiver<bool>,
-    max_connections: usize,
 ) -> Result<()> {
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
+    let (shutdown, _) = watch::channel(false);
     let mut workers = JoinSet::new();
     let mut result = async {
         while !*stop.borrow() {
             tokio::select! {
+                biased;
                 changed = stop.changed() => {
                     if changed.is_err() {
                         break;
@@ -1115,22 +1068,32 @@ pub(crate) async fn serve_async(
                 },
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => {
-                        if workers.len() < max_connections {
-                            let mining = mining.clone();
-                            workers.spawn(async move {
-                                let _ = connection(stream, &mining).await;
-                            });
+                        let mining = mining.clone();
+                        let stop = shutdown.subscribe();
+                        workers.spawn(async move {
+                            let _ = connection(stream, &mining, stop).await;
+                        });
+                    },
+                    Err(error) if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+                    ) => {},
+                    Err(error) => {
+                        log::warn!("Stratum accept failed: {error}");
+                        tokio::select! {
+                            _ = stop.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                         }
                     },
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {},
-                    Err(error) => return Err(error.into()),
                 },
             }
         }
         Ok(())
     }
     .await;
-    workers.abort_all();
+    drop(listener);
+    // Stop reading new work, then wait for sessions to finish admitted submissions.
+    shutdown.send_replace(true);
     while let Some(worker) = workers.join_next().await {
         if worker.is_err_and(|error| error.is_panic()) && result.is_ok() {
             result = Err(Error::Invalid("Stratum worker panicked"));
@@ -1138,7 +1101,7 @@ pub(crate) async fn serve_async(
     }
     result
 }
-async fn write_message(writer: &mut (impl AsyncWrite + Unpin), message: &Value) -> Result<()> {
+async fn write_message(writer: &mut OwnedWriteHalf, message: &Value) -> Result<()> {
     let mut bytes = serde_json::to_vec(message)?;
     bytes.push(b'\n');
     tokio::time::timeout(Duration::from_secs(5), writer.write_all(&bytes))
@@ -1155,7 +1118,7 @@ fn job_message(id: u64, template: &Template, difficulty: u64) -> Value {
     })
 }
 async fn send_job_for(
-    writer: &mut (impl AsyncWrite + Unpin),
+    writer: &mut OwnedWriteHalf,
     mining: &Mining,
     updates: &mut watch::Receiver<()>,
     state: &mut ConnectionState<'_>,
@@ -1165,7 +1128,7 @@ async fn send_job_for(
     // Keep the session during the gap between a view change and publication
     // of a usable job. A submission already admitted keeps its own template.
     let Ok((template_id, template, difficulty, _)) =
-        mining.usable_job(current, Some(state.vardiff.current))
+        mining.usable_job(current, state.vardiff.current)
     else {
         return Ok(());
     };
@@ -1182,26 +1145,23 @@ async fn send_job_for(
     Ok(())
 }
 
-async fn connection(stream: TcpStream, mining: &Arc<Mining>) -> Result<()> {
-    stream.set_nodelay(true)?;
-    let (reader, writer) = stream.into_split();
-    connection_io(BufReader::new(reader), writer, mining).await
-}
-
-async fn connection_io(
-    mut reader: impl AsyncBufRead + Unpin,
-    mut writer: impl AsyncWrite + Unpin,
+async fn connection(
+    stream: TcpStream,
     mining: &Arc<Mining>,
+    mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
+    stream.set_nodelay(true)?;
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader);
     let mut updates = mining.updates.subscribe();
     let mut state = ConnectionState::new(&mining.telemetry);
     let mut subscribed = false;
-    let start = tokio::time::Instant::now();
+    let start = Instant::now();
     let mut request_deadline = start + INITIAL_REQUEST_TIMEOUT;
     let mut vardiff_tick =
         tokio::time::interval_at(start + VARDIFF_CHECK_INTERVAL, VARDIFF_CHECK_INTERVAL);
     vardiff_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
+    while !*stop.borrow() {
         let read = read_line(&mut reader, request_deadline);
         tokio::pin!(read);
         let line = loop {
@@ -1209,15 +1169,15 @@ async fn connection_io(
                 send_job_for(&mut writer, mining, &mut updates, &mut state).await?;
             }
             tokio::select! {
+                biased;
+                _ = stop.changed() => return Ok(()),
                 line = &mut read => break line?,
                 _ = updates.changed(), if subscribed => {},
-                _ = vardiff_tick.tick(), if subscribed => {
+                _ = vardiff_tick.tick(), if subscribed && state.vardiff.current > 1 => {
                     if let Ok((_, _, _, pool)) = mining.current_template()
-                        .and_then(|current| mining.usable_job(current, Some(state.vardiff.current)))
+                        .and_then(|current| mining.usable_job(current, state.vardiff.current))
                     {
-                        state.adjust_vardiff(pool, |vardiff| {
-                            vardiff.check_idle(pool, tokio::time::Instant::now())
-                        });
+                        state.vardiff.check_idle(pool, Instant::now());
                     }
                 },
             }
@@ -1225,45 +1185,54 @@ async fn connection_io(
         let Some(line) = line else {
             return Ok(());
         };
-        if line.is_empty() {
-            return Ok(());
-        }
-        let request: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
-        let id = request.get("id").filter(|id| valid_request_id(id)).cloned();
-        let method = request_method(&request);
-        let response_method = method.as_ref().ok().copied();
-        if method.is_ok() {
-            request_deadline = tokio::time::Instant::now() + CONNECTION_IDLE_TIMEOUT;
-            if matches!(method, Ok("getjobtemplate" | "submit")) && state.telemetry.rig.is_none() {
+        let request = serde_json::from_slice::<Value>(&line).ok();
+        let request = request.as_ref().and_then(Value::as_object);
+        let id = request
+            .and_then(|request| request.get("id"))
+            .filter(|id| id.is_number() || id.is_string());
+        let call = request
+            .ok_or(Error::Invalid("Stratum request"))
+            .and_then(request_call);
+        let response_method = call.as_ref().ok().map(|(method, _)| *method);
+        if call.is_ok() {
+            request_deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+            if matches!(response_method, Some("getjobtemplate" | "submit")) && state.rig.is_none() {
                 state.attach(UNNAMED_RIG.to_owned(), Instant::now());
             }
         }
-        let result = match method {
+        let result = match call {
             Err(error) => Err(error),
-            Ok("login") => {
+            Ok(("login", name)) => {
                 state.attach(
-                    sanitize_worker_name(&request).unwrap_or_else(|| UNNAMED_RIG.to_owned()),
+                    name.unwrap_or_else(|| UNNAMED_RIG.to_owned()),
                     Instant::now(),
                 );
                 Ok(json!("ok"))
             }
-            Ok("getjobtemplate") => mining
+            Ok(("getjobtemplate", _)) => mining
                 .current_template()
-                .and_then(|current| mining.usable_job(current, Some(state.vardiff.current)))
+                .and_then(|current| mining.usable_job(current, state.vardiff.current))
                 .and_then(|(template_id, template, difficulty, _)| {
                     let (id, _) = state.advertise(template_id, difficulty)?;
                     Ok(job_message(id, &template, difficulty))
                 }),
-            Ok("status") => {
-                let (height, difficulty) = mining.miner_status_work(Some(state.vardiff.current));
+            Ok(("status", _)) => {
+                let (height, difficulty) = mining.miner_status_work(state.vardiff.current);
                 Ok(
-                    json!({"id":state.telemetry.id.to_string(),"height":height,"difficulty":difficulty,
+                    json!({"id":state.id.to_string(),"height":height,"difficulty":difficulty,
                     "accepted":state.accepted,"rejected":state.rejected,"stale":state.stale}),
                 )
             }
-            Ok("submit") => match mining.admit_submission_for(&request, Some(&state)) {
+            Ok(("submit", _)) => match mining.admit_submission_for(
+                request
+                    .and_then(|request| request.get("params"))
+                    .filter(|params| params.is_object())
+                    .and_then(|params| serde_json::from_value(params.clone()).ok())
+                    .ok_or(Error::Invalid("submit params")),
+                &state,
+            ) {
                 Ok((admitted, advertised_diff)) => {
-                    let rig = state.telemetry.rig.clone();
+                    let rig = state.rig.clone();
                     let service = mining.clone();
                     let mut submission = tokio::task::spawn_blocking(move || {
                         grin_core::global::set_local_chain_type(service.network);
@@ -1272,10 +1241,15 @@ async fn connection_io(
                     let mut delivery = Ok(());
                     let result = loop {
                         tokio::select! {
+                            biased;
+                            _ = stop.changed() => {
+                                let _ = submission.await
+                                    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+                                return Ok(());
+                            },
                             result = &mut submission => break result,
                             _ = updates.changed(), if subscribed && delivery.is_ok() => {
-                                // Keep the connection slot until its submission finishes,
-                                // even if this socket can no longer receive a job.
+                                // Finish the submission even if the socket can no longer receive a job.
                                 delivery = send_job_for(&mut writer, mining, &mut updates, &mut state).await;
                             },
                         }
@@ -1285,13 +1259,9 @@ async fn connection_io(
                     result.map(|reply| {
                         if let Some((used_diff, pool_diff)) = reply.accepted_at {
                             state.accepted = state.accepted.saturating_add(1);
-                            state.adjust_vardiff(pool_diff, |vardiff| {
-                                vardiff.record_accepted(
-                                    used_diff,
-                                    pool_diff,
-                                    tokio::time::Instant::now(),
-                                )
-                            });
+                            state
+                                .vardiff
+                                .record_accepted(used_diff, pool_diff, Instant::now());
                         }
                         if reply.block_found {
                             json!(format!("blockfound - {}", hex(&reply.submitted.block_hash)))
@@ -1302,7 +1272,7 @@ async fn connection_io(
                 }
                 Err(error) => Err(error),
             },
-            Ok("keepalive") => Ok(json!("ok")),
+            Ok(("keepalive", _)) => Ok(json!("ok")),
             Ok(_) => Err(Error::Invalid("unknown Stratum method")),
         };
         let response = match result {
@@ -1326,43 +1296,25 @@ async fn connection_io(
             subscribed = true;
         }
     }
+    Ok(())
 }
 
 async fn read_line(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    deadline: tokio::time::Instant,
+    reader: &mut BufReader<OwnedReadHalf>,
+    deadline: Instant,
 ) -> Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        match tokio::time::timeout_at(deadline, reader.fill_buf()).await {
-            Ok(Ok([])) => return Ok(None),
-            Ok(Ok(bytes)) => {
-                let take = bytes
-                    .iter()
-                    .position(|byte| *byte == b'\n')
-                    .map_or(bytes.len(), |position| position + 1);
-                if line.len() + take > LINE {
-                    return Err(Error::Capacity("Stratum line"));
-                }
-                let done = bytes[take - 1] == b'\n';
-                line.extend_from_slice(&bytes[..take]);
-                reader.consume(take);
-                if done {
-                    return Ok(Some(line));
-                }
-            }
-            Err(_) => break,
-            Ok(Err(error)) => return Err(error.into()),
-        }
+    let mut limited = reader.take(LINE as u64);
+    tokio::time::timeout_at(deadline, limited.read_until(b'\n', &mut line))
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+    if line.last() == Some(&b'\n') {
+        return Ok(Some(line));
     }
-    if line.is_empty() {
-        Ok(Some(line))
-    } else {
-        Err(Error::Capacity("partial Stratum line"))
+    if line.len() == LINE {
+        return Err(Error::Capacity("Stratum line"));
     }
+    Ok(None)
 }
 
 #[cfg(test)]

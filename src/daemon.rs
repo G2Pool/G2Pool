@@ -1,9 +1,9 @@
 use crate::{
-    codec::{decode, hash, Id, RewardAppend, WalletCatalogue},
+    codec::{decode, WalletCatalogue},
     limits::Limits,
     mining::{
         stratum::{self, Mining},
-        Template,
+        Template, TransactionSelection,
     },
     native::{self, Profile},
     network::{
@@ -13,15 +13,12 @@ use crate::{
     node::Node,
     objects::hex,
     storage::{StorageLimits, Store},
-    wallet::{
-        payments::{load_passphrase, DirectNodeClient, Payments},
-        Signer,
-    },
+    wallet::payments::{load_passphrase, DirectNodeClient, Payments},
     Error, Result,
 };
 use grin_core::{
     consensus::BLOCK_TIME_SEC,
-    core::{hash::Hashed, transaction::aggregate, Transaction, Weighting},
+    core::hash::Hashed,
     global::{self, ChainTypes},
 };
 use grin_servers::{Server, ServerConfig};
@@ -33,7 +30,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -61,19 +58,18 @@ pub struct Config {
     pub grin_port: u16,
     pub grin_api: Option<SocketAddr>,
     pub pool_api: Option<SocketAddr>,
-    pub evaluation: Limits,
     pub storage: StorageLimits,
-    pub jobs: stratum::Retention,
+}
+pub(crate) fn network_dir(base: PathBuf, network: ChainTypes) -> PathBuf {
+    base.join(if network == ChainTypes::Testnet {
+        "testnet"
+    } else {
+        "mainnet"
+    })
 }
 fn default_grin_host() -> IpAddr {
     IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
 }
-pub fn private_api_secret(path: &Path) -> Result<String> {
-    let secret = hex(&rand::random::<[u8; 32]>());
-    crate::secure_file::publish_atomic(path, format!("{secret}\n").as_bytes(), true)?;
-    Ok(secret)
-}
-
 fn ensure_owner_api_secret(path: &Path) -> Result<String> {
     let bytes = match crate::secure_file::read_regular(path, 4096, true) {
         Ok(bytes) => bytes,
@@ -102,15 +98,15 @@ impl Config {
         stratum: Option<SocketAddr>,
         mut pool_listeners: Vec<SocketAddr>,
         grin: Option<SocketAddr>,
-    ) -> Result<Self> {
+    ) -> Self {
         let testnet = network == ChainTypes::Testnet;
-        let data = base.join(if testnet { "testnet" } else { "mainnet" });
+        let data = network_dir(base, network);
         if pool_listeners.is_empty() {
             pool_listeners.push(([0, 0, 0, 0], if testnet { 13417 } else { 3417 }).into());
         }
         pool_listeners.sort_unstable();
         pool_listeners.dedup();
-        let config = Self {
+        Self {
             data,
             network,
             wallet_passphrase_file: None,
@@ -125,53 +121,40 @@ impl Config {
                 .unwrap_or(if testnet { 13418 } else { 3418 }),
             grin_api: None,
             pool_api: None,
-            evaluation: Limits::default(),
             storage: StorageLimits::default(),
-            jobs: stratum::Retention::default(),
-        };
-        config.validate_listeners()?;
-        Ok(config)
+        }
     }
 
     pub(crate) fn validate_listeners(&self) -> Result<()> {
-        let (first, remaining) = self
+        let pool_port = self
             .pool_listeners
-            .split_first()
-            .ok_or(Error::Invalid("pool listener address is required"))?;
-        let pool_port = first.port();
-        if remaining.iter().any(|address| address.port() != pool_port) {
+            .first()
+            .ok_or(Error::Invalid("pool listener address is required"))?
+            .port();
+        if self
+            .pool_listeners
+            .iter()
+            .any(|address| address.port() != pool_port)
+        {
             return Err(Error::Invalid("pool listeners must use the same port"));
         }
-        let ports = [self.stratum.port(), pool_port, self.grin_port];
-        if ports.contains(&0) || self.pool_api.is_some_and(|address| address.port() == 0) {
-            return Err(Error::Invalid("listener port must not be zero"));
-        }
-        for (index, port) in ports.iter().enumerate() {
-            if ports[..index].contains(port) {
-                return Err(Error::Invalid(
-                    "listener ports must be distinct (Stratum, pool peer, and Grin P2P)",
-                ));
+        let mut seen = std::collections::BTreeSet::new();
+        for port in [
+            Some(self.stratum.port()),
+            Some(pool_port),
+            Some(self.grin_port),
+            self.grin_api.map(|a| a.port()),
+            self.pool_api.map(|a| a.port()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if port == 0 {
+                return Err(Error::Invalid("listener port must not be zero"));
             }
-        }
-        if let Some(address) = self.grin_api {
-            if address.port() == 0 {
-                return Err(Error::Invalid(
-                    "Grin HTTP API listener port must not be zero",
-                ));
+            if !seen.insert(port) {
+                return Err(Error::Invalid("listener ports must be distinct"));
             }
-            if ports.contains(&address.port()) {
-                return Err(Error::Invalid(
-                    "Grin HTTP API listener port must be distinct from other listener ports",
-                ));
-            }
-        }
-        if self.pool_api.is_some_and(|address| {
-            ports.contains(&address.port())
-                || self
-                    .grin_api
-                    .is_some_and(|grin| grin.port() == address.port())
-        }) {
-            return Err(Error::Invalid("pool API listener port must be distinct"));
         }
         Ok(())
     }
@@ -181,9 +164,6 @@ impl Config {
         peers.extend_from_slice(&self.pool_seeds);
         seeds::validate(peers)
     }
-}
-pub fn open_node_lock(data: &std::path::Path) -> Result<fs::File> {
-    crate::secure_file::open_lock(&data.join("node.lock"))
 }
 fn initialize_wallet<C: grin_wallet_libwallet::NodeClient + 'static>(
     data: &std::path::Path,
@@ -207,49 +187,27 @@ type PreparationResult = Result<Option<crate::mining::Prepared>>;
 /// One owned preparation at a time. The next task captures current state
 /// only after the previous result is consumed or discarded.
 #[derive(Default)]
-struct PreparationTask(Option<JoinHandle<PreparationResult>>);
+struct PreparationTask {
+    worker: Option<JoinHandle<(TransactionSelection, PreparationResult)>>,
+    selection: TransactionSelection,
+}
 
 impl PreparationTask {
     fn start(
         &mut self,
-        runtime: &Handle,
-        wake: &Arc<Notify>,
-        work: impl FnOnce() -> PreparationResult + Send + 'static,
-    ) -> bool {
-        if self.0.is_some() {
-            return false;
-        }
-        let wake = wake.clone();
-        self.0 = Some(runtime.spawn_blocking(move || {
-            let result = work();
-            wake.notify_one();
-            result
+        work: impl FnOnce(&mut TransactionSelection) -> PreparationResult + Send + 'static,
+    ) {
+        assert!(self.worker.is_none(), "preparation already running");
+        let mut selection = std::mem::take(&mut self.selection);
+        self.worker = Some(tokio::task::spawn_blocking(move || {
+            let result = work(&mut selection);
+            (selection, result)
         }));
-        true
-    }
-
-    fn refill_catalogue<C: grin_wallet_libwallet::NodeClient + 'static>(
-        &mut self,
-        runtime: &Handle,
-        wake: &Arc<Notify>,
-        wallet: Arc<Signer>,
-        payments: Arc<Payments<C>>,
-        profile: Profile,
-        check: impl FnMut() -> Result<()> + Send + 'static,
-    ) -> bool {
-        self.start(runtime, wake, move || {
-            if let Err(error) = wallet.prepare_catalogue_rewards(&payments, &profile, check) {
-                if !matches!(error, Error::Cancelled | Error::View) {
-                    log::warn!("catalogue reserve refill deferred: {error}");
-                }
-            }
-            Ok(None)
-        })
     }
 
     async fn wait(&mut self, wake: &Notify) -> Result<Option<PreparationResult>> {
         let completion = async {
-            match self.0.as_mut() {
+            match self.worker.as_mut() {
                 Some(worker) => worker.await,
                 None => std::future::pending().await,
             }
@@ -257,18 +215,25 @@ impl PreparationTask {
         tokio::select! {
             biased;
             result = completion => {
-                self.0 = None;
-                result.map(Some).map_err(|_| Error::Invalid("template preparation panicked"))
+                self.worker = None;
+                let (selection, result) =
+                    result.map_err(|_| Error::Invalid("template preparation panicked"))?;
+                self.selection = selection;
+                Ok(Some(result))
             },
-            _ = tokio::time::timeout(Duration::from_millis(100), wake.notified()) => Ok(None),
+            _ = wake.notified() => Ok(None),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => Ok(None),
         }
     }
 
     async fn join(&mut self) -> PreparationResult {
-        match self.0.take() {
-            Some(worker) => worker
-                .await
-                .map_err(|_| Error::Invalid("template preparation panicked"))?,
+        match self.worker.take() {
+            Some(worker) => {
+                worker
+                    .await
+                    .map_err(|_| Error::Invalid("template preparation panicked"))?
+                    .1
+            }
             None => Ok(None),
         }
     }
@@ -302,244 +267,44 @@ fn transaction_mark(
     })
 }
 
-#[derive(Default)]
-struct TransactionSelection {
-    checked: Option<(Id, Id, bool)>,
-    binding_fallback: Option<Id>,
-}
-
-impl TransactionSelection {
-    fn select<B: grin_pool::BlockChain>(
-        &mut self,
-        pool: impl std::ops::Deref<Target = grin_pool::Pool<B>>,
-        view: &native::View<'_>,
-        limit: u64,
-        reward_count: usize,
-        exclude_low_kernels: bool,
-    ) -> Result<Transaction> {
-        if exclude_low_kernels {
-            self.binding_fallback = Some(view.head.hash);
-        }
-        let exclude = self.binding_fallback == Some(view.head.hash);
-        if pool.entries.is_empty() {
-            return Ok(Transaction::empty());
-        }
-        // Including every entry makes fee ordering unnecessary. The sum of
-        // their weights plus Grin's coinbase is an upper bound before cut-through.
-        let coinbase = Transaction::weight_by_iok(0, 1, 1);
-        let native_limit = global::max_block_weight();
-        let weight = pool.entries.iter().try_fold(coinbase, |weight, entry| {
-            weight
-                .checked_add(entry.tx.weight())
-                .filter(|sum| *sum <= native_limit)
-        });
-        let Some(weight) = weight else {
-            // Avoid copying an unbounded number of native blocks' worth of
-            // transactions just to release the read lock in this case.
-            return Self::select_ordered(&pool, view, limit, reward_count, exclude);
-        };
-        let snapshot = grin_pool::Pool {
-            entries: if exclude {
-                // Filter before Grin builds dependency buckets. Its native input
-                // validation will also drop children of skipped parents.
-                pool.entries
-                    .iter()
-                    .filter(|entry| entry.tx.kernels().iter().all(native::kernel_passes_floor))
-                    .cloned()
-                    .collect()
-            } else {
-                pool.entries.clone()
-            },
-            blockchain: pool.blockchain.clone(),
-            name: pool.name.clone(),
-        };
-        // The caller can pass a mapped mempool read guard. Drop it before
-        // aggregating, verifying proofs or taking native chain locks.
-        drop(pool);
-        if snapshot.entries.is_empty() {
-            return Ok(Transaction::empty());
-        }
-        let weight = if exclude {
-            snapshot
-                .entries
-                .iter()
-                .fold(coinbase, |sum, entry| sum + entry.tx.weight())
-        } else {
-            weight
-        };
-        if weight <= limit {
-            let candidate = match aggregate(&snapshot.all_transactions()) {
-                Ok(candidate) => candidate,
-                Err(error) => return Self::empty_fallback(view, error),
-            };
-            if !RewardAppend::fits_transaction(reward_count, &candidate) {
-                return Self::select_ordered(&snapshot, view, limit, reward_count, false);
-            }
-            // Bind the complete bytes and the NRD feature state to the body
-            // head. The current weight and append bounds apply even on a hit.
-            let key = if native::cacheable_body(&candidate.body) {
-                let digest = hash("MINEABLE_TRANSACTIONS", &native::native_bytes(&candidate)?);
-                Some((view.head.hash, digest, global::is_nrd_enabled()))
-            } else {
-                None
-            };
-            if key.is_some() && self.checked == key {
-                return Ok(candidate);
-            }
-            if view.transaction_eligible(&candidate)? {
-                let header = view.anchor(&view.head)?;
-                let mut selected = match snapshot.validate_raw_txs(
-                    &[candidate],
-                    None,
-                    &header,
-                    Weighting::AsLimitedTransaction(limit),
-                ) {
-                    Ok(selected) => selected,
-                    Err(error) => return Self::empty_fallback(view, error),
-                };
-                if let Some(transaction) = selected.pop() {
-                    view.check()?;
-                    self.checked = key;
-                    return Ok(transaction);
-                }
-            }
-        }
-        Self::select_ordered(&snapshot, view, limit, reward_count, false)
-    }
-
-    fn select_ordered<B: grin_pool::BlockChain>(
-        pool: &grin_pool::Pool<B>,
-        view: &native::View<'_>,
-        limit: u64,
-        reward_count: usize,
-        exclude_low_kernels: bool,
-    ) -> Result<Transaction> {
-        let transactions = match pool.prepare_mineable_transactions(limit) {
-            Ok(transactions) => transactions,
-            Err(error) => return Self::empty_fallback(view, error),
-        };
-        let selected = match aggregate(&transactions) {
-            Ok(selected) => selected,
-            Err(error) => return Self::empty_fallback(view, error),
-        };
-        if (!exclude_low_kernels || selected.kernels().iter().all(native::kernel_passes_floor))
-            && RewardAppend::fits_transaction(reward_count, &selected)
-            && view.transaction_eligible(&selected)?
-        {
-            return Ok(selected);
-        }
-
-        // Grin's mempool can retain next-block constraints from a taller
-        // branch. Filter in dependency order for kernel floor, eligibility, and
-        // append size. Check the cut-through inputs so children can spend a
-        // retained parent's output without requiring that output in the UTXO set.
-        let weighting = Weighting::AsLimitedTransaction(limit);
-        let mut retained = Vec::new();
-        let mut selected = Transaction::empty();
-        for tx in transactions {
-            if exclude_low_kernels && !tx.kernels().iter().all(native::kernel_passes_floor) {
-                continue;
-            }
-            retained.push(tx);
-            let candidate = match aggregate(&retained) {
-                Ok(candidate) => candidate,
-                Err(error) => return Self::empty_fallback(view, error),
-            };
-            if RewardAppend::fits_transaction(reward_count, &candidate)
-                && candidate.body.validate_read(weighting).is_ok()
-                && view.transaction_eligible(&candidate)?
-                && pool.blockchain.validate_tx(&candidate).is_ok()
-            {
-                selected = candidate;
-                continue;
-            }
-            retained.pop();
-        }
-        Ok(selected)
-    }
-
-    fn empty_fallback(
-        view: &native::View<'_>,
-        error: impl std::fmt::Display,
-    ) -> Result<Transaction> {
-        view.check()?;
-        log::warn!("Grin mempool selection failed ({error}), mining without transactions");
-        Ok(Transaction::empty())
-    }
-}
-
-async fn continue_acquisitions(
+async fn maintain(
     node: Arc<Mutex<Node>>,
-    mut stop_rx: watch::Receiver<bool>,
-    wake: Arc<Notify>,
-) -> Result<()> {
-    while !*stop_rx.borrow() {
-        let node = node.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let turn = node
-                .lock()
-                .map_err(|_| Error::Invalid("node poisoned"))?
-                .prepare_acquisition_continuation()?;
-            let Some(turn) = turn else {
-                return Ok(false);
-            };
-            let (turn, outcome) = turn.run();
-            let progressed = turn.progressed(&outcome);
-            node.lock()
-                .map_err(|_| Error::Invalid("node poisoned"))?
-                .finish_turn(turn, outcome)
-                .map(|_| progressed)
-        })
-        .await
-        .map_err(|_| Error::Invalid("pool acquisition worker panicked"))?;
-        match result {
-            Ok(true) => continue,
-            Ok(false) => {}
-            Err(Error::Cancelled) if *stop_rx.borrow() => break,
-            Err(error @ Error::Invalid("node poisoned")) => return Err(error),
-            Err(error) if preparation_deferred(&error) => {}
-            Err(error) => log::warn!("pool acquisition continuation: {error}"),
-        }
-        tokio::select! {
-            biased;
-            changed = stop_rx.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-            },
-            _ = tokio::time::timeout(Duration::from_millis(100), wake.notified()) => {},
-        }
-    }
-    Ok(())
-}
-
-async fn maintain_recovery(
-    node: Arc<Mutex<Node>>,
-    solutions: crate::mining::submission::Solutions,
+    mining: Arc<Mining>,
+    peer_book: SharedBook,
     reporting: Arc<crate::status::reporting::Reporting>,
     stop: Arc<AtomicBool>,
-    stop_rx: watch::Receiver<bool>,
+    mut stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let (critical, native_sync) = {
+    let (critical, native_sync, heads_wake, acquisition_wake) = {
         let node = node.clone();
         tokio::task::spawn_blocking(move || {
             let node = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
-            Ok::<_, Error>((node.critical.clone(), node.native_sync.clone()))
+            Ok::<_, Error>((
+                node.critical.clone(),
+                node.native_sync.clone(),
+                node.heads_wake.clone(),
+                node.acquisition_wake.clone(),
+            ))
         })
         .await
         .map_err(|_| Error::Invalid("recovery initialization panicked"))??
     };
-    let mut recovery_retry = Instant::now();
-    let mut solution_retry = Instant::now();
-    let turn = move || {
-        let mut recover_head = || -> Result<()> {
-            if stop.load(Ordering::Acquire) || Instant::now() < recovery_retry {
-                return Ok(());
-            }
-            let result = (|| -> Result<bool> {
+    let mut recovery_retry = Some(Instant::now());
+    let mut acquisition_retry = Some(Instant::now());
+    let mut solution_retry = Some(Instant::now());
+    let mut next_collection = Instant::now();
+    let mut next_save = Instant::now();
+    let store = mining.store.clone();
+    let mut turn = move |woke_heads, woke_acquisition| {
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        if woke_heads || recovery_retry.is_some_and(|retry| now >= retry) {
+            let result = (|| -> Result<Option<bool>> {
                 let critical_guard = match critical.try_lock() {
                     Ok(guard) => guard,
-                    Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+                    Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
                     Err(_) => return Err(Error::Invalid("critical validation poisoned")),
                 };
                 let turn = node
@@ -547,86 +312,123 @@ async fn maintain_recovery(
                     .map_err(|_| Error::Invalid("node poisoned"))?
                     .prepare_pending_head()?;
                 let Some(turn) = turn else {
-                    return Ok(false);
+                    return Ok(Some(false));
                 };
                 // Once mining has a parent, ordinary peer slots bound the
                 // investigation of saved alternatives.
                 let _critical = turn.needs_mining_parent().then_some(critical_guard);
-                let (turn, outcome) = turn.run();
+                let (mut turn, outcome) = turn.run();
+                let ready = turn.take_ready_block();
                 let progressed = turn.progressed(&outcome);
-                node.lock()
+                let result = node
+                    .lock()
                     .map_err(|_| Error::Invalid("node poisoned"))?
-                    .finish_turn(turn, outcome)?;
-                Ok(progressed)
-            })();
-            let delay = match result {
-                Ok(true) => {
-                    reporting.condition("Pool recovery", None);
-                    recovery_retry = Instant::now();
-                    return Ok(());
+                    .finish_turn(turn, outcome);
+                if let Some((chain, block)) = ready {
+                    crate::mining::submission::submit_journaled_winner(&chain, block);
                 }
-                Ok(false) | Err(Error::View) => {
+                result?;
+                Ok(Some(progressed))
+            })();
+            recovery_retry = match result {
+                Ok(Some(true)) => {
                     reporting.condition("Pool recovery", None);
-                    Duration::from_millis(100)
+                    Some(Instant::now())
+                }
+                Ok(None) => {
+                    reporting.condition("Pool recovery", None);
+                    Some(Instant::now() + Duration::from_secs(1))
+                }
+                Ok(Some(false)) | Err(Error::View) => {
+                    reporting.condition("Pool recovery", None);
+                    node.lock()
+                        .map_err(|_| Error::Invalid("node poisoned"))?
+                        .has_pending_heads()
+                        .then(|| Instant::now() + Duration::from_secs(1))
                 }
                 Err(Error::NativeUnavailable(_)) if native_sync.is_syncing() => {
                     reporting.condition("Pool recovery", None);
-                    Duration::from_secs(1)
+                    Some(Instant::now() + Duration::from_secs(1))
                 }
                 Err(error) if preparation_deferred(&error) => {
                     let message = error.to_string();
                     if reporting.condition("Pool recovery", Some(message)) {
                         log::info!("pool recovery retryable: {error}");
                     }
-                    Duration::from_secs(1)
+                    Some(Instant::now() + Duration::from_secs(1))
                 }
-                Err(Error::Cancelled) if stop.load(Ordering::Acquire) => return Ok(()),
+                Err(Error::Cancelled) if stop.load(Ordering::Acquire) => return Ok(None),
                 Err(error) => return Err(error),
             };
-            recovery_retry = Instant::now() + delay;
-            Ok(())
-        };
+        }
+        if woke_acquisition || acquisition_retry.is_some_and(|retry| Instant::now() >= retry) {
+            while !stop.load(Ordering::Acquire) {
+                let result = (|| -> Result<bool> {
+                    let turn = node
+                        .lock()
+                        .map_err(|_| Error::Invalid("node poisoned"))?
+                        .prepare_acquisition_continuation()?;
+                    let Some(turn) = turn else {
+                        return Ok(false);
+                    };
+                    let (mut turn, outcome) = turn.run();
+                    let ready = turn.take_ready_block();
+                    let progressed = turn.progressed(&outcome);
+                    let result = node
+                        .lock()
+                        .map_err(|_| Error::Invalid("node poisoned"))?
+                        .finish_turn(turn, outcome)
+                        .map(|_| progressed);
+                    if let Some((chain, block)) = ready {
+                        crate::mining::submission::submit_journaled_winner(&chain, block);
+                    }
+                    result
+                })();
+                match result {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        acquisition_retry = node
+                            .lock()
+                            .map_err(|_| Error::Invalid("node poisoned"))?
+                            .next_acquisition_retry();
+                    }
+                    Err(Error::Cancelled) if stop.load(Ordering::Acquire) => return Ok(None),
+                    Err(error @ Error::Invalid("node poisoned")) => return Err(error),
+                    Err(error) => {
+                        if !preparation_deferred(&error) {
+                            log::warn!("pool acquisition continuation: {error}");
+                        }
+                        acquisition_retry = Some(Instant::now() + Duration::from_secs(1));
+                    }
+                }
+                break;
+            }
+        }
         if stop.load(Ordering::Acquire) {
             return Ok(None);
         }
-        if Instant::now() >= solution_retry {
-            match solutions.replay_with(&node, &mut recover_head) {
+        // Finish pending-head and acquisition turns before replay, which can
+        // require a recovered parent for pool accounting.
+        if woke_heads
+            || woke_acquisition
+            || solution_retry.is_some_and(|retry| Instant::now() >= retry)
+        {
+            match store.replay_solutions(&node) {
                 Ok(()) => {
                     reporting.condition("Solution recovery", None);
+                    solution_retry = (!store.pending_solutions()?.is_empty())
+                        .then(|| Instant::now() + Duration::from_secs(1));
                 }
                 Err(error) if preparation_deferred(&error) => {
                     let message = error.to_string();
                     if reporting.condition("Solution recovery", Some(message.clone())) {
                         log::warn!("solution recovery pending: {message}");
                     }
+                    solution_retry = Some(Instant::now() + Duration::from_secs(1));
                 }
                 Err(Error::Cancelled) if stop.load(Ordering::Acquire) => return Ok(None),
                 Err(error) => return Err(error),
             }
-            solution_retry = Instant::now() + Duration::from_secs(1);
-        }
-        // Release the critical lock between bounded pending-head turns. Keep
-        // progressing, while still checking the native solution deadline.
-        recover_head()?;
-        Ok(Some(recovery_retry.min(solution_retry)))
-    };
-    run_maintenance(turn, stop_rx).await
-}
-
-async fn maintain_storage(
-    node: Arc<Mutex<Node>>,
-    mining: Arc<Mining>,
-    peer_book: SharedBook,
-    reporting: Arc<crate::status::reporting::Reporting>,
-    stop: Arc<AtomicBool>,
-    stop_rx: watch::Receiver<bool>,
-) -> Result<()> {
-    let mut next_collection = Instant::now();
-    let save_interval = Duration::from_secs(30);
-    let mut next_save = Instant::now();
-    let turn = move || {
-        if stop.load(Ordering::Acquire) {
-            return Ok(None);
         }
         if Instant::now() >= next_save {
             match persist_peer_book(&peer_book) {
@@ -639,7 +441,7 @@ async fn maintain_storage(
                     }
                 }
             }
-            next_save = Instant::now() + save_interval;
+            next_save = Instant::now() + Duration::from_secs(30);
         }
         let now = Instant::now();
         if now >= next_collection {
@@ -665,19 +467,28 @@ async fn maintain_storage(
                 }
             };
         }
-        Ok(Some(next_save.min(next_collection)))
+        Ok([
+            recovery_retry,
+            acquisition_retry,
+            solution_retry,
+            Some(next_save),
+            Some(next_collection),
+        ]
+        .into_iter()
+        .flatten()
+        .min())
     };
-    run_maintenance(turn, stop_rx).await
-}
 
-async fn run_maintenance(
-    mut turn: impl FnMut() -> Result<Option<Instant>> + Send + 'static,
-    mut stop_rx: watch::Receiver<bool>,
-) -> Result<()> {
     // The runtime's thread-start hook sets the Grin chain type on blocking workers.
-    while !*stop_rx.borrow() {
+    let (mut woke_heads, mut woke_acquisition) = (true, true);
+    let heads = heads_wake.notified();
+    let acquisitions = acquisition_wake.notified();
+    tokio::pin!(heads, acquisitions);
+    while stop_rx.has_changed().is_ok() {
+        heads.as_mut().enable();
+        acquisitions.as_mut().enable();
         let (next_turn, deadline) = tokio::task::spawn_blocking(move || {
-            let deadline = turn();
+            let deadline = turn(woke_heads, woke_acquisition);
             (turn, deadline)
         })
         .await
@@ -686,28 +497,33 @@ async fn run_maintenance(
         let Some(deadline) = deadline? else {
             break;
         };
-        tokio::select! {
+        (woke_heads, woke_acquisition) = tokio::select! {
             biased;
             changed = stop_rx.changed() => {
                 if changed.is_err() {
                     break;
                 }
+                (false, false)
             },
-            _ = tokio::time::sleep_until(deadline.into()) => {},
+            _ = &mut heads => (true, false),
+            _ = &mut acquisitions => (false, true),
+            _ = tokio::time::sleep_until(deadline.into()) => (false, false),
+        };
+        // Both notifications can arrive during the blocking turn.
+        woke_heads = woke_heads || heads.as_mut().enable();
+        woke_acquisition = woke_acquisition || acquisitions.as_mut().enable();
+        if woke_heads {
+            heads.set(heads_wake.notified());
+        }
+        if woke_acquisition {
+            acquisitions.set(acquisition_wake.notified());
         }
     }
     Ok(())
 }
 
 fn persist_peer_book(book: &SharedBook) -> Result<()> {
-    let pending = book.read().unwrap_or_else(|e| e.into_inner()).persistence();
-    if let Some(pending) = pending {
-        let generation = pending.write()?;
-        book.write()
-            .unwrap_or_else(|e| e.into_inner())
-            .persisted(generation);
-    }
-    Ok(())
+    book.read().unwrap_or_else(|e| e.into_inner()).persist()
 }
 
 fn service_runtime(network: ChainTypes) -> std::io::Result<TokioRuntime> {
@@ -720,80 +536,91 @@ fn service_runtime(network: ChainTypes) -> std::io::Result<TokioRuntime> {
         .build()
 }
 
+// The atomic flag is shared with synchronous wallet and validation workers.
+// Closing the notification channel wakes services waiting in async selects.
+struct Shutdown {
+    stop: Arc<AtomicBool>,
+    notification: Mutex<Option<watch::Sender<bool>>>,
+}
+
+impl Shutdown {
+    fn new() -> (Arc<Self>, watch::Receiver<bool>) {
+        let (sender, receiver) = watch::channel(false);
+        (
+            Arc::new(Self {
+                stop: Arc::new(AtomicBool::new(false)),
+                notification: Mutex::new(Some(sender)),
+            }),
+            receiver,
+        )
+    }
+
+    fn request(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.notification
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
+}
+
 struct Runtime {
     server: Option<Server>,
-    stop: Arc<AtomicBool>,
-    stop_tx: watch::Sender<bool>,
-    services: Option<TokioRuntime>,
-    workers: Vec<thread::JoinHandle<Result<()>>>,
+    shutdown: Arc<Shutdown>,
+    workers: Option<thread::JoinHandle<Result<()>>>,
     async_workers: Vec<JoinHandle<Result<()>>>,
-    background: Vec<JoinHandle<()>>,
     preparation: PreparationTask,
     peer_book: Option<SharedBook>,
 }
 impl Runtime {
-    fn new(services: TokioRuntime, stop: Arc<AtomicBool>, stop_tx: watch::Sender<bool>) -> Self {
+    fn new(shutdown: Arc<Shutdown>) -> Self {
         Self {
             server: None,
-            stop,
-            stop_tx,
-            services: Some(services),
-            workers: Vec::new(),
+            shutdown,
+            workers: None,
             async_workers: Vec::new(),
-            background: Vec::new(),
             preparation: PreparationTask::default(),
             peer_book: None,
         }
     }
 
     fn service_finished(&self) -> bool {
-        self.workers.iter().any(|worker| worker.is_finished())
+        self.workers
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
             || self.async_workers.iter().any(|worker| worker.is_finished())
     }
 
-    fn finish(&mut self) -> Result<()> {
-        request_shutdown(&self.stop, &self.stop_tx);
+    async fn finish(&mut self) -> Result<()> {
+        self.shutdown.request();
         let mut failure = None;
-        let services = self.services.take();
-        if let Some(services) = services.as_ref() {
-            for task in &self.background {
-                task.abort();
+        // Join wallet preparation, validation and admitted submissions before
+        // stopping the embedded Grin server.
+        if let Err(error) = self.preparation.join().await {
+            if !matches!(error, Error::Cancelled) && !preparation_deferred(&error) {
+                failure = Some(error);
             }
-            services.block_on(async {
-                for task in self.background.drain(..) {
-                    if let Err(error) = task.await {
-                        if !error.is_cancelled() {
-                            log::warn!("background network task: {error}");
-                        }
-                    }
-                }
-                // Validation and payment work observe stop. Join before
-                // releasing any wallet or embedded Grin handles.
-                if let Err(error) = self.preparation.join().await {
-                    if !matches!(error, Error::Cancelled) && !preparation_deferred(&error) {
-                        failure = Some(error);
-                    }
-                }
-                for task in self.async_workers.drain(..) {
-                    let result = task
-                        .await
-                        .unwrap_or(Err(Error::Invalid("runtime service panicked")));
-                    if let Err(error) = result {
-                        failure.get_or_insert(error);
-                    }
-                }
-            });
         }
-        for worker in self.workers.drain(..) {
+        for task in self.async_workers.drain(..) {
+            let result = task
+                .await
+                .unwrap_or(Err(Error::Invalid("runtime service panicked")));
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn finish_native(&mut self) -> Result<()> {
+        let mut failure = None;
+        if let Some(worker) = self.workers.take() {
             let result = worker
                 .join()
                 .unwrap_or(Err(Error::Invalid("runtime service panicked")));
             if let Err(error) = result {
                 failure.get_or_insert(error);
             }
-        }
-        if let Some(services) = services {
-            services.shutdown_timeout(Duration::from_secs(5));
         }
         if let Some(server) = self.server.take() {
             server.stop();
@@ -808,15 +635,11 @@ impl Runtime {
 }
 impl Drop for Runtime {
     fn drop(&mut self) {
-        if let Err(error) = self.finish() {
+        self.shutdown.request();
+        if let Err(error) = self.finish_native() {
             log::error!("runtime shutdown: {error}");
         }
     }
-}
-
-fn request_shutdown(stop: &AtomicBool, stop_tx: &watch::Sender<bool>) {
-    stop.store(true, Ordering::Release);
-    let _ = stop_tx.send(true);
 }
 
 pub fn run(config: Config, interactive: bool) -> Result<()> {
@@ -824,31 +647,28 @@ pub fn run(config: Config, interactive: bool) -> Result<()> {
     let interactive =
         interactive && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let reporting = Arc::new(crate::status::reporting::Reporting::new(interactive)?);
-    let stop = Arc::new(AtomicBool::new(false));
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let (signal, signal_tx) = (stop.clone(), stop_tx.clone());
-    ctrlc::set_handler(move || request_shutdown(&signal, &signal_tx))
-        .map_err(|_| Error::Invalid("signal handler"))?;
+    let (shutdown, stop_rx) = Shutdown::new();
+    let signal = shutdown.clone();
+    ctrlc::set_handler(move || signal.request()).map_err(|_| Error::Invalid("signal handler"))?;
     global::set_local_chain_type(config.network);
     if interactive {
-        struct Shutdown<'a>(&'a AtomicBool, &'a watch::Sender<bool>);
-        impl Drop for Shutdown<'_> {
+        struct ShutdownOnDrop<'a>(&'a Shutdown);
+        impl Drop for ShutdownOnDrop<'_> {
             fn drop(&mut self) {
-                request_shutdown(self.0, self.1);
+                self.0.request();
             }
         }
         return thread::scope(|scope| {
-            let worker_stop = stop.clone();
-            let worker_tx = stop_tx.clone();
-            let worker = scope
-                .spawn(|| run_node(&config, reporting.clone(), worker_stop, worker_tx, stop_rx));
+            let worker_shutdown = shutdown.clone();
+            let worker =
+                scope.spawn(|| run_node(&config, reporting.clone(), worker_shutdown, stop_rx));
             let ui = {
-                let _shutdown = Shutdown(&stop, &stop_tx);
+                let _shutdown = ShutdownOnDrop(&shutdown);
                 crate::tui::run(
                     &config,
                     &reporting,
-                    &stop,
-                    || request_shutdown(&stop, &stop_tx),
+                    &shutdown.stop,
+                    || shutdown.request(),
                     || worker.is_finished(),
                 )
             };
@@ -858,7 +678,7 @@ pub fn run(config: Config, interactive: bool) -> Result<()> {
                 .and(ui)
         });
     }
-    run_node(&config, reporting, stop, stop_tx, stop_rx)
+    run_node(&config, reporting, shutdown, stop_rx)
 }
 
 fn check_tcp_bind(address: SocketAddr, label: &str) -> Result<()> {
@@ -883,15 +703,31 @@ fn create_private_dir(path: &Path) -> Result<()> {
 fn run_node(
     config: &Config,
     reporting: Arc<crate::status::reporting::Reporting>,
-    stop: Arc<AtomicBool>,
-    stop_tx: watch::Sender<bool>,
-    mut stop_rx: watch::Receiver<bool>,
+    shutdown: Arc<Shutdown>,
+    stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    config.validate_listeners()?;
     create_private_dir(&config.data)?;
-    let process_lock = open_node_lock(&config.data)?;
+    let process_lock = crate::secure_file::open_lock(&config.data.join("node.lock"))?;
     fs2::FileExt::try_lock_exclusive(&process_lock)
         .map_err(|_| Error::Capacity("another node owns this data directory"))?;
+    let services = service_runtime(config.network)?;
+    let mut runtime = Runtime::new(shutdown);
+    let result = services.block_on(async {
+        let result = run_services(config, reporting, &mut runtime, stop_rx).await;
+        result.and(runtime.finish().await)
+    });
+    services.shutdown_timeout(Duration::from_secs(5));
+    result.and(runtime.finish_native())
+}
+
+async fn run_services(
+    config: &Config,
+    reporting: Arc<crate::status::reporting::Reporting>,
+    runtime: &mut Runtime,
+    mut stop_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let stop = runtime.shutdown.stop.clone();
+    let handle = Handle::current();
     let pool_api = config.pool_api.map(TcpListener::bind).transpose()?;
     if let Some(listener) = &pool_api {
         listener.set_nonblocking(true)?;
@@ -933,7 +769,8 @@ fn run_node(
         .unwrap_or_else(|| ([127, 0, 0, 1], 0).into());
     let foreign_api_secret_path = if config.grin_api.is_none() {
         let path = grin_dir.join(".foreign_api_secret");
-        private_api_secret(&path)?;
+        let secret = hex(&rand::random::<[u8; 32]>());
+        crate::secure_file::publish_atomic(&path, format!("{secret}\n").as_bytes(), true)?;
         Some(path.to_string_lossy().into_owned())
     } else {
         None
@@ -951,19 +788,12 @@ fn run_node(
     };
     native.p2p_config.host = config.grin_host;
     native.p2p_config.port = config.grin_port;
-    #[cfg(test)]
-    if config.network == ChainTypes::AutomatedTesting {
-        native.skip_sync_wait = Some(true);
-        native.p2p_config.seeding_type = serde_json::from_str("\"Programmatic\"")?;
-    }
     global::init_global_accept_fee_base(native.pool_config.accept_fee_base);
     global::init_global_future_time_limit(native.future_time_limit);
     let channel = tokio::sync::mpsc::channel(1);
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    let services = service_runtime(config.network)?;
-    let handle = services.handle().clone();
     reporting.phase("Starting embedded Grin node");
     // Grin binds listeners on detached threads and reports failures there.
     check_tcp_bind(
@@ -971,7 +801,9 @@ fn run_node(
         "Grin P2P",
     )?;
     check_tcp_bind(api_address, "Grin HTTP API")?;
-    let grin = Server::start(native, None, None, channel)
+    let grin = tokio::task::spawn_blocking(move || Server::start(native, None, None, channel))
+        .await
+        .map_err(|_| Error::Invalid("native server startup panicked"))?
         .map_err(|e| Error::NativeUnavailable(format!("native server: {e:?}")))?;
     let chain = grin.chain.clone();
     let native_peers = grin.p2p.peers.clone();
@@ -979,19 +811,7 @@ fn run_node(
     let transaction_pool = grin.tx_pool.clone();
     let payment_client =
         DirectNodeClient::new(chain.clone(), transaction_pool.clone(), stop.clone());
-    let mut runtime = Runtime::new(services, stop.clone(), stop_tx);
     runtime.server = Some(grin);
-    #[cfg(test)]
-    if config.network == ChainTypes::AutomatedTesting {
-        let store = chain.store();
-        if chain.head().unwrap().height == 0 {
-            // Grin's missing-PIBD default is unmined genesis_dev. Persist the
-            // actual mined genesis so an AutomatedTesting node can reopen it.
-            let mut batch = store.batch().unwrap();
-            batch.save_pibd_head(&chain.genesis().into()).unwrap();
-            batch.commit().unwrap();
-        }
-    }
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -1031,31 +851,13 @@ fn run_node(
         chain.clone(),
         profile,
         store,
-        config.evaluation.clone(),
+        Limits::default(),
         native_sync.clone(),
     )?;
     let job_wake = node.job_wake.clone();
-    let acquisition_wake = node.acquisition_wake.clone();
-    if !wallet_existed && native_sync.is_syncing() {
-        // Reward proofs need no native state. Registration still waits for
-        // the validated head and consumes the unpublished reserve there.
-        let cancel = stop.clone();
-        runtime.preparation.refill_catalogue(
-            &handle,
-            &job_wake,
-            wallet.clone(),
-            payment_service.clone(),
-            node.profile.clone(),
-            move || {
-                if cancel.load(Ordering::Acquire) {
-                    return Err(Error::Cancelled);
-                }
-                Ok(())
-            },
-        );
-    }
-    let (submit_native, native_winners) = mpsc::sync_channel(1);
-    node.native_submissions = Some(submit_native);
+    let heads_wake = node.heads_wake.clone();
+    let mut native_syncing = native_sync.is_syncing();
+    let mut native_head = chain.head().ok().map(|head| head.last_block_h);
     node.cancel = stop.clone();
     let book = crate::network::peers::Book::open_store(
         &node.store,
@@ -1079,6 +881,7 @@ fn run_node(
         fixed_seeds.len() + dns_seeds.len()
     );
     let peer_book = node.peers.clone();
+    let verified_outbound = node.verified_outbound.clone();
     runtime.peer_book = Some(peer_book.clone());
     let node = Arc::new(Mutex::new(node));
     let (payment_worker, payment_thread) = crate::wallet::payments::PaymentWorker::new(
@@ -1094,9 +897,10 @@ fn run_node(
         stop.clone(),
     )
     .map_err(|error| Error::NativeUnavailable(format!("wallet service: {error}")))?;
-    runtime.workers.push(payment_thread);
+    runtime.workers = Some(payment_thread);
 
-    let mining = Arc::new(Mining::bounded(node.clone(), config.jobs.clone(), {
+    let refresh_interval = JOB_REFRESH_INTERVAL.min(stratum::JOB_RETENTION);
+    let mining = Arc::new(Mining::new(node.clone(), {
         let native_peers = native_peers.clone();
         move || native_peers.iter().connected().count()
     })?);
@@ -1153,11 +957,12 @@ fn run_node(
     *reporting.sources.write().unwrap_or_else(|e| e.into_inner()) = Some(sources);
 
     let miner_listener = TcpListener::bind(config.stratum)?;
-    runtime.background.extend(crate::network::start_on(
+    runtime.async_workers.extend(crate::network::start_on(
         &handle,
         &config.pool_listeners,
         node.clone(),
         stop.clone(),
+        stop_rx.clone(),
         crate::network::INBOUND_PEERS,
     )?);
     runtime
@@ -1166,62 +971,24 @@ fn run_node(
             miner_listener,
             mining.clone(),
             stop_rx.clone(),
-            32,
         )));
     let mut next_job_refresh = Instant::now();
     let mut next_preparation = Instant::now();
     let mut next_transaction_check = Instant::now();
-    let mut next_catalogue_refill = None::<Instant>;
     let mut attempted_revision = None;
     let mut attempted_heads = Vec::new();
     let mut attempted_transactions = None;
-    let transaction_selection = Arc::new(Mutex::new(TransactionSelection::default()));
-    runtime
-        .async_workers
-        .push(handle.spawn(crate::network::outbound::maintain_async(
-            node.clone(),
-            stop.clone(),
-        )));
     if !dns_seeds.is_empty() {
         runtime
             .async_workers
             .push(handle.spawn(seeds::maintain_async(
                 peer_book.clone(),
                 stop_rx.clone(),
-                fixed_seeds,
                 dns_seeds,
+                verified_outbound,
             )));
     }
-    runtime
-        .async_workers
-        .push(handle.spawn(continue_acquisitions(
-            node.clone(),
-            stop_rx.clone(),
-            acquisition_wake,
-        )));
-    let network = config.network;
-    let native_stop = stop.clone();
-    runtime.workers.push(
-        thread::Builder::new()
-            .name("pool-native-submission".into())
-            .spawn(move || {
-                global::set_local_chain_type(network);
-                crate::mining::submission::submit_peer_winners(
-                    &chain,
-                    native_winners,
-                    &native_stop,
-                );
-                Ok(())
-            })?,
-    );
-    runtime.async_workers.push(handle.spawn(maintain_recovery(
-        node.clone(),
-        mining.solutions.clone(),
-        reporting.clone(),
-        stop.clone(),
-        stop_rx.clone(),
-    )));
-    runtime.async_workers.push(handle.spawn(maintain_storage(
+    runtime.async_workers.push(handle.spawn(maintain(
         node.clone(),
         mining.clone(),
         peer_book,
@@ -1233,10 +1000,17 @@ fn run_node(
     let mut service_failed = false;
     let mut completed: Option<PreparationResult> = None;
     while !stop.load(Ordering::Acquire) {
+        let syncing = native_sync.is_syncing();
+        let head = chain.head().ok().map(|head| head.last_block_h);
+        if syncing != native_syncing || head != native_head {
+            native_syncing = syncing;
+            native_head = head;
+            heads_wake.notify_waiters();
+        }
         if runtime.service_finished() {
             service_failed = !stop.load(Ordering::Acquire);
             if service_failed {
-                request_shutdown(&stop, &runtime.stop_tx);
+                runtime.shutdown.request();
                 log::error!("a runtime service stopped unexpectedly; shutting down");
             }
             break;
@@ -1260,8 +1034,7 @@ fn run_node(
                     log::debug!("mining job {job} published");
                     reporting.condition("Mining", None);
                     let now = Instant::now();
-                    next_job_refresh = now + JOB_REFRESH_INTERVAL.min(config.jobs.duration);
-                    next_catalogue_refill = Some(now);
+                    next_job_refresh = now + refresh_interval;
                 }
                 Ok(None) => {}
                 Err(Error::View) => {}
@@ -1275,7 +1048,7 @@ fn run_node(
                 Err(error) => return Err(error),
             }
         }
-        if runtime.preparation.0.is_none() && mining.native_mining_head().is_ok() {
+        if runtime.preparation.worker.is_none() && mining.native_mining_head().is_ok() {
             let (recovering, heads, revision, validation_anchor) = {
                 let snapshot = published
                     .read()
@@ -1325,24 +1098,27 @@ fn run_node(
             };
             if prepare {
                 let pool = transaction_pool.clone();
-                let transaction_selection = transaction_selection.clone();
                 let node = node.clone();
                 let wallet = wallet.clone();
                 let payments = payment_service.clone();
-                runtime.preparation.start(&handle, &job_wake, move || {
+                runtime.preparation.start(move |transaction_selection| {
                     let current = current.as_deref().map(|work| (work, next_job_refresh));
                     Template::prepare_unpublished(
                         &node,
                         &wallet,
                         &payments,
                         current,
-                        |view, limit, reward_count, exclude_low_kernels| {
+                        |view, limit, reward_count, exclude_low_kernels, reserved_commitments| {
                             let pool =
                                 grin_util::RwLockReadGuard::map(pool.read(), |pool| &pool.txpool);
-                            transaction_selection
-                                .lock()
-                                .map_err(|_| Error::Invalid("transaction selection poisoned"))?
-                                .select(pool, view, limit, reward_count, exclude_low_kernels)
+                            transaction_selection.select(
+                                pool,
+                                view,
+                                limit,
+                                reward_count,
+                                exclude_low_kernels,
+                                reserved_commitments,
+                            )
                         },
                     )
                 });
@@ -1351,82 +1127,15 @@ fn run_node(
                 attempted_heads = heads;
                 attempted_transactions = transactions.or(attempted_transactions);
                 next_transaction_check = Instant::now() + Duration::from_secs(5);
-            } else if let Some(work) = current.filter(|_| {
-                !heads_changed
-                    && !transactions_changed
-                    && next_catalogue_refill.is_some_and(|at| Instant::now() >= at)
-            }) {
-                let profile = node
-                    .lock()
-                    .map_err(|_| Error::Invalid("node poisoned"))?
-                    .profile
-                    .clone();
-                if !wallet.catalogue_rewards_needed(&payment_service, &profile)? {
-                    next_catalogue_refill = None;
-                    continue;
-                }
-                // Keep the refill due across an interruption, including a
-                // template check that ends up keeping the current work.
-                next_catalogue_refill = Some(Instant::now() + Duration::from_secs(1));
-                let revision = work.revision.clone();
-                let (wallet, payments) = (wallet.clone(), payment_service.clone());
-                let (published, stop) = (published.clone(), stop.clone());
-                let mining = mining.clone();
-                let pool = transaction_pool.clone();
-                let transactions = attempted_transactions;
-                runtime.preparation.refill_catalogue(
-                    &handle,
-                    &job_wake,
-                    wallet,
-                    payments,
-                    profile,
-                    move || {
-                        if stop.load(Ordering::Acquire) {
-                            return Err(Error::Cancelled);
-                        }
-                        let now = Instant::now();
-                        if now >= next_job_refresh
-                            || (now >= next_transaction_check
-                                && transaction_mark(&pool)
-                                    .is_some_and(|mark| Some(mark) != transactions))
-                        {
-                            return Err(Error::View);
-                        }
-                        {
-                            let snapshot = published
-                                .read()
-                                .map_err(|_| Error::Invalid("publication snapshot poisoned"))?;
-                            if !snapshot.selects(&revision)
-                                || snapshot.heads.iter().any(|tip| !heads.contains(tip))
-                            {
-                                return Err(Error::View);
-                            }
-                        }
-                        let head = mining.native_mining_head().map_err(|_| Error::View)?;
-                        if head.height != revision.anchor.height
-                            || native::hash_bytes(head.last_block_h) != revision.anchor.hash
-                        {
-                            return Err(Error::View);
-                        }
-                        Ok(())
-                    },
-                );
             }
         }
-        completed = runtime
-            .services
-            .as_ref()
-            .expect("daemon runtime is active")
-            .block_on(async {
-                tokio::select! {
-                    biased;
-                    _ = stop_rx.changed() => Ok(None),
-                    result = runtime.preparation.wait(&job_wake) => result,
-                }
-            })?;
+        completed = tokio::select! {
+            biased;
+            _ = stop_rx.changed() => Ok(None),
+            result = runtime.preparation.wait(&job_wake) => result,
+        }?;
     }
     reporting.phase("Stopping runtime services");
-    runtime.finish()?;
     if service_failed {
         return Err(Error::Invalid("runtime service stopped unexpectedly"));
     }

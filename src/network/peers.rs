@@ -8,16 +8,9 @@ use std::{
     sync::{Arc, RwLock},
 };
 pub(crate) const MAX_SEEDS: usize = 64;
-const MAX_VERIFIED: usize = 128;
-const MAX_HINTS: usize = 256;
-const MAX_PEERS: usize = MAX_SEEDS + MAX_VERIFIED + MAX_HINTS;
-const MAX_PEER_BOOK_BYTES: usize = MAX_PEERS * 1100;
+const MAX_PEERS: usize = 256;
 const MAX_HINTS_PER_SOURCE: usize = 16;
-const BUSY_RETRY_SECONDS: i64 = 2;
-const MAX_VERIFIED_BACKOFF_EXPONENT: u8 = 2;
 const MAX_FAILURE_BACKOFF_EXPONENT: u8 = 8;
-const MAX_RETRY_SECONDS: i64 = 1 << MAX_FAILURE_BACKOFF_EXPONENT;
-// Apply the subnet limit independently to verified routes and hints.
 const MAX_ROUTES_PER_SUBNET: usize = 2;
 
 pub(crate) fn validate_seed(addr: SocketAddr) -> Result<SocketAddr> {
@@ -28,10 +21,21 @@ pub(crate) fn validate_seed(addr: SocketAddr) -> Result<SocketAddr> {
     Ok(addr)
 }
 
-pub(crate) fn validate_seeds(seeds: impl IntoIterator<Item = SocketAddr>) -> Result<Vec<SocketAddr>> {
+pub(crate) fn validate_seeds(
+    seeds: impl IntoIterator<Item = SocketAddr>,
+) -> Result<Vec<SocketAddr>> {
     let mut distinct = BTreeSet::new();
     for seed in seeds {
-        distinct.insert(validate_seed(seed)?);
+        let seed = validate_seed(seed)?;
+        if distinct.insert(seed)
+            && distinct
+                .iter()
+                .filter(|&&addr| route(addr) == route(seed))
+                .count()
+                > MAX_ROUTES_PER_SUBNET
+        {
+            return Err(Error::Capacity("peer seed subnet"));
+        }
         if distinct.len() > MAX_SEEDS {
             return Err(Error::Capacity("peer seeds"));
         }
@@ -53,30 +57,6 @@ struct Peer {
 }
 
 impl Peer {
-    fn retry_beyond_backoff(&self, now: i64) -> bool {
-        self.retry > now.saturating_add(MAX_RETRY_SECONDS)
-    }
-
-    fn retry_due(&self, now: i64) -> bool {
-        self.retry <= now || self.retry_beyond_backoff(now)
-    }
-
-    fn restore(&mut self, now: i64) -> bool {
-        let reset_retry = self.retry_beyond_backoff(now);
-        let observations = [&mut self.heard, &mut self.last_success];
-        if self.retry < 0 || observations.iter().any(|time| **time < 0) {
-            return false;
-        }
-        if reset_retry || observations.iter().any(|time| **time > now) {
-            // Preserve locally observed routes across wall-clock corrections.
-            for time in observations {
-                *time = (*time).min(now);
-            }
-            self.retry = now;
-        }
-        self.fresh(now)
-    }
-
     fn fresh(&self, now: i64) -> bool {
         self.seed
             || now.saturating_sub(self.heard.max(self.last_success))
@@ -88,8 +68,6 @@ impl Peer {
     }
 }
 pub struct Book {
-    generation: u64,
-    saved: u64,
     local: bool,
     store: Option<Store>,
     peers: BTreeMap<SocketAddr, Peer>,
@@ -112,41 +90,18 @@ pub(crate) fn route(addr: SocketAddr) -> [u8; 7] {
 }
 
 fn routable(addr: SocketAddr) -> bool {
-    match addr.ip() {
-        IpAddr::V4(ip) => {
-            let [a, b, c, d] = ip.octets();
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && !ip.is_broadcast()
-                && !ip.is_documentation()
-                && a != 0
-                && a < 240
-                && !(a == 100 && (64..=127).contains(&b))
-                && !(a == 198 && (18..=19).contains(&b))
-                && !(a == 192 && b == 0 && c == 0 && ![9, 10].contains(&d))
-                && !(a == 192 && b == 88 && c == 99)
+    let ip = super::normalize(addr).ip();
+    !ip.is_loopback()
+        && !ip.is_multicast()
+        && !ip.is_unspecified()
+        && match ip {
+            IpAddr::V4(ip) => !ip.is_private() && !ip.is_link_local() && !ip.is_broadcast(),
+            IpAddr::V6(ip) => !ip.is_unique_local() && !ip.is_unicast_link_local(),
         }
-        IpAddr::V6(ip) => {
-            if let Some(mapped) = ip.to_ipv4_mapped() {
-                return routable(SocketAddr::new(IpAddr::V4(mapped), addr.port()));
-            }
-            let segments = ip.segments();
-            segments[0] & 0xe000 == 0x2000
-                && !(segments[0] == 0x2001 && segments[1] < 0x0200)
-                && !(segments[0] == 0x2001 && segments[1] == 0x0db8)
-                && segments[0] != 0x2002
-                && !(segments[0] == 0x3fff && segments[1] & 0xf000 == 0)
-        }
-    }
 }
 impl Book {
     pub fn memory(local: bool) -> Self {
         Self {
-            generation: 1,
-            saved: 0,
             local,
             store: None,
             peers: BTreeMap::new(),
@@ -165,79 +120,63 @@ impl Book {
         }
         let seeds = validate_seeds(seeds.iter().copied())?;
         let bytes = store.reader().read_peers()?.unwrap_or_default();
-        if bytes.len() > MAX_PEER_BOOK_BYTES {
-            return Err(Error::Invalid("peer book bytes"));
-        }
-        let records: BTreeMap<String, serde_json::Value> =
+        let records: BTreeMap<SocketAddr, Peer> =
             serde_json::from_slice(&bytes).unwrap_or_default();
-        if records.len() > MAX_PEERS {
-            return Err(Error::Invalid("peer book count"));
-        }
         let mut book = Self::memory(local);
         book.store = Some(store.clone());
-        for &seed in &seeds {
+        let now = crate::unix_now_i64();
+        for seed in seeds {
             book.seed(seed)?;
         }
-        let now = crate::unix_now_i64();
-        let mut learned = Vec::new();
-        for (text, record) in records {
-            let Ok(address) = text.parse::<SocketAddr>() else {
-                continue;
-            };
-            let address = crate::network::normalize(address);
-            let Ok(mut peer) = serde_json::from_value::<Peer>(record) else {
-                continue;
-            };
-            peer.seed = seeds.binary_search(&address).is_ok();
-            if !peer.restore(now) {
-                continue;
-            }
-            if peer.seed {
-                book.peers.insert(address, peer);
-            } else if learnable(address, local) {
-                learned.push((address, peer));
-            }
-        }
-        // Prefer verified, recently observed peers within each quota.
-        learned.sort_unstable_by_key(|(address, peer)| {
-            (
-                peer.last_success == 0,
-                peer.failures != 0,
-                Reverse(peer.last_success),
-                Reverse(peer.heard.max(peer.last_success)),
-                *address,
-            )
-        });
-        for (address, peer) in learned {
-            let verified = peer.last_success != 0;
-            if book.peers.contains_key(&address) || !book.subnet_has_room(address, verified) {
-                continue;
-            }
-            if verified && book.learned_count(true) < MAX_VERIFIED
-                || !verified
-                    && book.learned_count(false) < MAX_HINTS
-                    && book.source_has_room(peer.source)
+        let mut records: Vec<_> = records.into_iter().collect();
+        records.sort_unstable_by_key(|(_, peer)| (Reverse(peer.last_success), Reverse(peer.heard)));
+        for (addr, mut peer) in records {
+            let addr = super::normalize(addr);
+            peer.seed = book.peers.get(&addr).is_some_and(|peer| peer.seed);
+            if peer.seed
+                || (book.peers.len() < MAX_PEERS
+                    && peer.fresh(now)
+                    && learnable(addr, local)
+                    && book.subnet_count(addr) < MAX_ROUTES_PER_SUBNET
+                    && (peer.last_success != 0 || book.source_has_room(peer.source)))
             {
-                book.peers.insert(address, peer);
+                book.peers.insert(addr, peer);
             }
         }
-
         Ok(book)
     }
     pub fn seed(&mut self, addr: SocketAddr) -> Result<()> {
         let addr = validate_seed(addr)?;
-        if !self.peers.get(&addr).is_some_and(|p| p.seed)
-            && self.peers.values().filter(|p| p.seed).count() >= MAX_SEEDS
-        {
+        if self.peers.get(&addr).is_some_and(|peer| peer.seed) {
+            return Ok(());
+        }
+        if self.peers.values().filter(|peer| peer.seed).count() >= MAX_SEEDS {
             return Err(Error::Capacity("peer seeds"));
+        }
+        if self
+            .peers
+            .iter()
+            .filter(|(address, peer)| peer.seed && route(**address) == route(addr))
+            .count()
+            >= MAX_ROUTES_PER_SUBNET
+        {
+            return Err(Error::Capacity("peer seed subnet"));
+        }
+        if !self.peers.contains_key(&addr) && self.peers.len() >= MAX_PEERS {
+            let victim = self
+                .peers
+                .iter()
+                .filter(|(_, peer)| !peer.seed)
+                .min_by_key(|(_, peer)| (peer.last_success != 0, peer.heard))
+                .map(|(&address, _)| address)
+                .ok_or(Error::Capacity("peer book"))?;
+            self.peers.remove(&victim);
         }
         self.peers
             .entry(addr)
-            .and_modify(|p| {
-                if !p.seed {
-                    p.seed = true;
-                    p.last_attempt = None;
-                }
+            .and_modify(|peer| {
+                peer.seed = true;
+                peer.last_attempt = None;
             })
             .or_insert(Peer {
                 heard: crate::unix_now_i64(),
@@ -248,64 +187,22 @@ impl Book {
                 retry: 0,
                 failures: 0,
             });
-        self.changed();
         Ok(())
     }
-    pub(super) fn set_seeds(&mut self, seeds: BTreeSet<SocketAddr>) -> Result<()> {
-        let seeds: BTreeSet<_> = validate_seeds(seeds)?.into_iter().collect();
-        let mut retired = Vec::new();
-        self.peers.retain(|&address, peer| {
-            let keep = !peer.seed || seeds.contains(&address);
-            if !keep {
-                retired.push((address, peer.clone()));
-            }
-            keep
-        });
-        if !retired.is_empty() {
-            self.changed();
-        }
-        for address in seeds {
-            if !self.peers.get(&address).is_some_and(|peer| peer.seed) {
-                self.seed(address)?;
-            }
-        }
-        let now = crate::unix_now_i64();
-        for (address, mut peer) in retired {
-            peer.seed = false;
-            if peer.last_success != 0
-                && peer.fresh(now)
-                && learnable(address, self.local)
-                && self.subnet_has_room(address, true)
-                && self.learned_count(true) < MAX_VERIFIED
-            {
-                self.peers.insert(address, peer);
-            }
-        }
-        Ok(())
-    }
-    fn learned_count(&self, verified: bool) -> usize {
-        self.peers
-            .values()
-            .filter(|peer| !peer.seed && (peer.last_success != 0) == verified)
-            .count()
-    }
-    fn subnet_count(&self, address: SocketAddr, verified: bool) -> usize {
+    fn subnet_count(&self, address: SocketAddr) -> usize {
         let subnet = route(address);
         self.peers
-            .iter()
-            .filter(|(addr, peer)| {
-                !peer.seed && (peer.last_success != 0) == verified && route(**addr) == subnet
-            })
+            .keys()
+            .filter(|addr| route(**addr) == subnet)
             .count()
     }
-    fn subnet_has_room(&self, address: SocketAddr, verified: bool) -> bool {
-        self.subnet_count(address, verified) < MAX_ROUTES_PER_SUBNET
-    }
+
     fn source_has_room(&self, source: [u8; 7]) -> bool {
         self.peers
             .values()
             .filter(|peer| peer.source == source && peer.last_success == 0 && !peer.seed)
-            .count() < MAX_HINTS_PER_SOURCE
+            .count()
+            < MAX_HINTS_PER_SOURCE
     }
     pub fn learn_from(&mut self, addr: SocketAddr, from: SocketAddr) -> bool {
         let addr = crate::network::normalize(addr);
@@ -315,28 +212,11 @@ impl Book {
         if !learnable(addr, self.local) || self.peers.contains_key(&addr) {
             return false;
         }
-        let source_full = !self.source_has_room(origin);
-        let subnet_full = !self.subnet_has_room(addr, false);
-        let replace_failed_only = source_full || subnet_full;
-        if replace_failed_only || self.learned_count(false) >= MAX_HINTS {
-            let subnet = route(addr);
-            // A new hint may replace a failed, cooled hint if removing it
-            // frees room in each saturated group. Keep every verified route.
-            let Some(victim) = self
-                .peers
-                .iter()
-                .filter(|(_, p)| !p.seed && p.last_success == 0)
-                .filter(|(address, p)| {
-                    (!source_full || p.source == origin)
-                        && (!subnet_full || route(**address) == subnet)
-                        && (!replace_failed_only || p.failures > 0 && p.retry_due(now))
-                })
-                .min_by_key(|(a, p)| (Reverse(p.failures), p.heard, **a))
-                .map(|(a, _)| *a)
-            else {
-                return false;
-            };
-            self.peers.remove(&victim);
+        if !self.source_has_room(origin)
+            || self.subnet_count(addr) >= MAX_ROUTES_PER_SUBNET
+            || self.peers.len() >= MAX_PEERS
+        {
+            return false;
         }
         self.peers.insert(
             addr,
@@ -350,7 +230,6 @@ impl Book {
                 failures: 0,
             },
         );
-        self.changed();
         true
     }
     pub fn addresses(&self) -> Vec<SocketAddr> {
@@ -371,13 +250,7 @@ impl Book {
         addresses.truncate(MAX_PEER_ADDRESSES);
         addresses
     }
-    pub fn targets(
-        &self,
-        now: i64,
-        outbound: &[SocketAddr],
-        available: usize,
-        bootstrapping: bool,
-    ) -> Vec<SocketAddr> {
+    pub fn targets(&self, now: i64, outbound: &[SocketAddr], available: usize) -> Vec<SocketAddr> {
         if available == 0 {
             return Vec::new();
         }
@@ -390,7 +263,7 @@ impl Book {
             .peers
             .iter()
             .filter(|(addr, p)| {
-                p.retry_due(now)
+                p.retry <= now
                     && p.fresh(now)
                     && !ips.contains(&addr.ip())
                     && !self.bans.contains(addr.ip())
@@ -399,45 +272,23 @@ impl Book {
             .collect();
         use rand::seq::SliceRandom;
         peers.shuffle(&mut rand::rng());
-        let first_seed = |address: &SocketAddr| {
+        peers.sort_by_key(|address| {
             let peer = &self.peers[address];
-            peer.seed && peer.last_attempt.is_none() && peer.failures == 0
-        };
-        if bootstrapping {
-            // Try seeds first once. Then prefer known working routes and give
-            // untried alternatives a turn before retrying busy listeners.
-            peers.sort_by_key(|address| {
-                let peer = &self.peers[address];
-                let verified = peer.last_success > 0
-                    && peer.last_attempt.is_none_or(|attempt| peer.last_success >= attempt);
-                (
-                    !first_seed(address),
-                    peer.failures != 0,
-                    !verified,
-                    peer.last_attempt.map(|attempt| attempt.min(now)),
-                )
-            });
-        } else {
-            // Give a newly configured seed a first dial. Then rotate through
-            // eligible routes so a stream of newer hints cannot keep older
-            // routes waiting behind repeated random probes.
-            peers.sort_by_key(|address| {
-                let peer = &self.peers[address];
-                (!first_seed(address), peer.last_attempt.unwrap_or(peer.heard).min(now))
-            });
-        }
-        // Give untried seeds an attempt even when gossip offers routes in
-        // unused subnets. Diversity still orders each group of dials.
-        let (first, rest) = peers.split_at(peers.partition_point(first_seed));
+            (
+                !(peer.seed && peer.last_attempt.is_none()),
+                peer.last_attempt,
+                Reverse(peer.last_success),
+            )
+        });
         let mut targets = Vec::new();
-        for (peers, diverse) in [(first, true), (first, false), (rest, true), (rest, false)] {
-            for address in peers {
-                if ips.contains(&address.ip()) || (diverse && routes.contains(&route(*address))) {
+        for diverse in [true, false] {
+            for &address in &peers {
+                if ips.contains(&address.ip()) || (diverse && routes.contains(&route(address))) {
                     continue;
                 }
-                targets.push(*address);
+                targets.push(address);
                 ips.insert(address.ip());
-                routes.insert(route(*address));
+                routes.insert(route(address));
                 if targets.len() == available {
                     return targets;
                 }
@@ -450,106 +301,30 @@ impl Book {
             peer.last_attempt = Some(now);
         }
     }
-    pub(super) fn defer_busy(&mut self, addr: SocketAddr, now: i64) {
-        if let Some(peer) = self.peers.get_mut(&crate::network::normalize(addr)) {
-            // Free the slot for another route while the listener is busy.
-            peer.retry = now.saturating_add(BUSY_RETRY_SECONDS);
-            self.changed();
-        }
-    }
-
     pub fn outcome(&mut self, addr: SocketAddr, success: bool, now: i64) {
-        if !success {
-            self.failed(addr, now, false);
-            return;
-        }
         let addr = crate::network::normalize(addr);
         let Some(peer) = self.peers.get_mut(&addr) else {
             return;
         };
-        let newly_verified = !peer.seed && peer.last_success == 0;
-        // Bootstrap ranking checks whether the latest dial qualified.
-        let persist = peer.last_success == 0
-            || peer.failures != 0
-            || peer
-                .last_attempt
-                .is_some_and(|attempt| peer.last_success < attempt && attempt <= now)
-            || now.saturating_sub(peer.last_success) >= 30;
+        if !success {
+            peer.failures = peer.failures.saturating_add(1);
+            peer.retry =
+                now.saturating_add(1i64 << peer.failures.min(MAX_FAILURE_BACKOFF_EXPONENT));
+            return;
+        }
         peer.failures = 0;
         peer.retry = now;
-        if !persist {
-            return;
-        }
         peer.last_success = now;
-        if newly_verified {
-            let subnet = route(addr);
-            let subnet_full = self.subnet_count(addr, true) > MAX_ROUTES_PER_SUBNET;
-            if subnet_full || self.learned_count(true) > MAX_VERIFIED {
-                let victim = self
-                    .peers
-                    .iter()
-                    .filter(|(_, p)| !p.seed && p.last_success != 0)
-                    .filter(|(a, _)| !subnet_full || route(**a) == subnet)
-                    .min_by_key(|(a, p)| (p.failures == 0, p.last_success, **a))
-                    .map(|(a, _)| *a)
-                    .expect("verified route quota exceeded");
-                self.peers.remove(&victim);
-            }
-        }
-        self.changed();
-    }
-
-    pub(super) fn failed(&mut self, addr: SocketAddr, now: i64, underfilled: bool) {
-        let Some(peer) = self.peers.get_mut(&crate::network::normalize(addr)) else {
-            return;
-        };
-        peer.failures = peer.failures.saturating_add(1);
-        let exponent = if underfilled && peer.last_success != 0 {
-            (peer.failures - 1).min(MAX_VERIFIED_BACKOFF_EXPONENT)
-        } else {
-            peer.failures.min(MAX_FAILURE_BACKOFF_EXPONENT)
-        };
-        peer.retry = now.saturating_add(1i64 << exponent);
-        self.changed();
-    }
-    fn changed(&mut self) {
-        self.generation = self.generation.saturating_add(1);
     }
     pub fn expire(&mut self, now: i64) {
-        let previous = self.peers.len();
         self.peers.retain(|_, peer| peer.fresh(now));
-        if self.peers.len() != previous {
-            self.changed();
-        }
     }
-    pub fn persistence(&self) -> Option<Persistence> {
-        if self.generation == self.saved {
-            return None;
-        }
-        Some(Persistence {
-            store: self.store.clone()?,
-            generation: self.generation,
-            peers: self.peers.clone(),
-        })
-    }
-    pub fn persisted(&mut self, generation: u64) {
-        self.saved = self.saved.max(generation);
-    }
-}
 
-pub struct Persistence {
-    store: Store,
-    generation: u64,
-    peers: BTreeMap<SocketAddr, Peer>,
-}
-impl Persistence {
-    pub fn write(self) -> Result<u64> {
-        let bytes = serde_json::to_vec(&self.peers)?;
-        if bytes.len() > MAX_PEER_BOOK_BYTES || self.peers.len() > MAX_PEERS {
-            return Err(Error::Capacity("peer book"));
+    pub fn persist(&self) -> Result<()> {
+        if let Some(store) = &self.store {
+            store.write_peers(&serde_json::to_vec(&self.peers)?)?;
         }
-        self.store.write_peers(&bytes)?;
-        Ok(self.generation)
+        Ok(())
     }
 }
 

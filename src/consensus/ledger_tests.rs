@@ -88,32 +88,6 @@ fn uncle_still_blocks_duplicates_until_its_frame_is_removed() {
     assert_eq!(ledger.full(2, 0), BTreeSet::from([[3; 32], [2; 32]]));
 }
 
-#[test]
-fn continuation_starts_after_the_requested_parent_across_batches() {
-    let mut ledger = Ledger::default();
-    for n in 1..=19u8 {
-        ledger
-            .prepend(frame(n, u64::from(n), (n > 1).then_some(n - 1), None))
-            .unwrap();
-    }
-    ledger.trim(18);
-    let mut parent = [1; 32];
-    for expected in [2..=9, 10..=17, 18..=19] {
-        let batch: Vec<_> = ledger
-            .continuation(&[[1; 32], [99; 32], parent], 8, 18, 0)
-            .collect();
-        parent = batch[0];
-        assert_eq!(batch, expected.rev().map(|n| [n; 32]).collect::<Vec<_>>());
-    }
-    assert_eq!(ledger.continuation(&[[1; 32], parent], 8, 18, 0).count(), 0);
-    assert_eq!(ledger.continuation(&[[0; 32]], 8, 18, 0).count(), 0);
-    assert_eq!(ledger.continuation(&[[1; 32]], 8, 17, 0).count(), 0);
-    assert_eq!(ledger.continuation(&[[1; 32]], 8, 18, 3).count(), 0);
-    assert_eq!(
-        ledger.continuation(&[[12; 32]], 8, 3, 0).next(),
-        Some([19; 32])
-    );
-}
 
 #[test]
 fn expired_uncle_occupies_a_position_before_older_primaries() {

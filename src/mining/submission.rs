@@ -13,12 +13,7 @@ use grin_core::{
 };
 use std::{
     collections::BTreeSet,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError},
-        Arc, Mutex,
-    },
-    time::Duration,
+    sync::{atomic::Ordering, Arc, Mutex},
 };
 
 pub(super) struct VerifiedProof<'a> {
@@ -58,10 +53,6 @@ impl<'a> VerifiedProof<'a> {
     }
 }
 
-#[derive(Clone)]
-pub struct Solutions {
-    store: Store,
-}
 pub(crate) fn submit_native(
     chain: &grin_chain::Chain,
     block: Block,
@@ -80,33 +71,7 @@ fn process_native(
     )
 }
 
-pub(crate) fn submit_peer_winners(
-    chain: &grin_chain::Chain,
-    winners: Receiver<Block>,
-    stop: &AtomicBool,
-) {
-    while !stop.load(Ordering::Acquire) {
-        match winners.recv_timeout(Duration::from_millis(100)) {
-            Ok(block) => submit_journaled_winner(chain, block),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-    }
-}
-
-pub(crate) fn forward_peer_winner(
-    chain: &grin_chain::Chain,
-    submissions: &SyncSender<Block>,
-    block: Block,
-) {
-    if let Err(TrySendError::Full(block) | TrySendError::Disconnected(block)) =
-        submissions.try_send(block)
-    {
-        submit_journaled_winner(chain, block);
-    }
-}
-
-fn submit_journaled_winner(chain: &grin_chain::Chain, block: Block) {
+pub(crate) fn submit_journaled_winner(chain: &grin_chain::Chain, block: Block) {
     if let Err(error) = submit_native(chain, block) {
         log::warn!("submission of journaled peer solution deferred: {error}");
     }
@@ -150,51 +115,42 @@ fn submission_result(
         Err(error) => Err(error),
     }
 }
-impl Solutions {
-    pub(crate) fn new(store: &Store) -> Self {
-        Self {
-            store: store.clone(),
-        }
-    }
-
+impl Store {
     fn save_local(
         &self,
         template: &Template,
         block: &Block,
-        wake: impl FnOnce(&[Object]),
-    ) -> Result<Id> {
-        let core = signed_core(template, &block.header)?;
-        let below_target =
-            below_pool_target(&core, &block.header, &template.native_parent)?;
-        let core = core_object(&core)?;
-        let objects = if below_target {
-            // Replay needs the signed binding to classify this winner, but
-            // there is no pool share to reconstruct.
-            vec![core]
+        pool_share: bool,
+    ) -> Result<(Id, Vec<Key>)> {
+        let objects = if pool_share {
+            material(template, &block.header)?
         } else {
-            share_objects(template, &block.header, core)
+            // A verified native-only intent pins just its Core for replay.
+            vec![core_object(template, &block.header)?]
         };
         let (id, staged) = self.save_block(
             block,
             &objects,
-            (!below_target)
+            pool_share
                 .then_some(&template.dependencies)
                 .into_iter()
                 .flatten()
                 .copied(),
         )?;
-        if staged {
-            wake(&objects);
-        }
-        Ok(id)
+        let staged_keys = if staged {
+            objects.into_iter().map(|object| object.key).collect()
+        } else {
+            Vec::new()
+        };
+        Ok((id, staged_keys))
     }
 
-    pub(crate) fn save_verified(&self, winner: &crate::consensus::NativeWinner) -> Result<bool> {
-        let (_, staged) = self.save_block(
-            &winner.block,
-            &winner.objects,
-            winner.pins.iter().copied(),
-        )?;
+    pub(crate) fn save_verified_solution(
+        &self,
+        winner: &crate::consensus::NativeWinner,
+    ) -> Result<bool> {
+        let (_, staged) =
+            self.save_block(&winner.block, &winner.objects, winner.pins.iter().copied())?;
         Ok(staged)
     }
     fn save_block(
@@ -209,14 +165,8 @@ impl Solutions {
             .into_iter()
             .chain(objects.iter().map(|object| object.key))
             .collect();
-        let staged = self.store.save_solution(id, &bytes, objects, &required)?;
+        let staged = self.save_solution(id, &bytes, objects, &required)?;
         Ok((id, staged))
-    }
-    fn done(&self, id: Id) -> Result<()> {
-        self.store.finish_solution(id)
-    }
-    fn pending(&self) -> Result<Vec<Id>> {
-        self.store.pending_solutions()
     }
     pub(super) fn submit_verified(
         &self,
@@ -248,15 +198,15 @@ impl Solutions {
             header: header.clone(),
             body: template.block.body.clone(),
         };
+        let mut saved = self.save_local(template, &block, pool_share);
         let mut staged_keys = Vec::new();
-        let saved = self.save_local(template, &block, |objects| {
-            let keys = objects.iter().map(|object| object.key);
+        if let Ok((_, keys)) = &mut saved {
             if let Ok(mut node) = node.try_lock() {
-                node.wake_waiting_keys(keys);
+                node.wake_waiting_keys(std::mem::take(keys));
             } else {
-                staged_keys.extend(keys);
+                staged_keys = std::mem::take(keys);
             }
-        });
+        }
         // A busy pool sequencer must not delay submission to Grin.
         let native = process_native(chain, block);
         if !staged_keys.is_empty() {
@@ -268,7 +218,15 @@ impl Solutions {
         if let Err(error) = &saved {
             log::error!("could not journal native solution {solution}: {error}");
         }
-        let native = native.map_err(|error| Error::NativeUnavailable(error.to_string()))?;
+        let native = native.map_err(|error| {
+            if saved.is_ok() {
+                node.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .heads_wake
+                    .notify_waiters();
+            }
+            Error::NativeUnavailable(error.to_string())
+        })?;
         submitted.native_accepted = native != NativeSubmission::Rejected;
         let block_found = native == NativeSubmission::Accepted;
         if block_found {
@@ -289,22 +247,28 @@ impl Solutions {
                     log::warn!(
                         "native solution {solution} accepted; pool accounting failed: {error}"
                     );
+                    if saved.is_ok() {
+                        node.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .heads_wake
+                            .notify_waiters();
+                    }
                     return Ok((submitted, block_found));
                 }
             }
         }
         if saved.is_ok() {
-            if let Err(error) = self.done(id) {
+            if let Err(error) = self.finish_solution(id) {
                 log::error!("could not clear native solution {solution} from the journal: {error}");
+                node.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .heads_wake
+                    .notify_waiters();
             }
         }
         Ok((submitted, block_found))
     }
-    pub(crate) fn replay_with(
-        &self,
-        node: &Arc<Mutex<Node>>,
-        mut between_accounts: impl FnMut() -> Result<()>,
-    ) -> Result<()> {
+    pub(crate) fn replay_solutions(&self, node: &Arc<Mutex<Node>>) -> Result<()> {
         let (chain, cancel) = {
             let node = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
             (node.chain.clone(), node.cancel.clone())
@@ -313,12 +277,12 @@ impl Solutions {
         let mut accepted = Vec::new();
         // Pool accounting can wait on recovery or on missing share objects.
         // Give each saved block its native submission before entering that path.
-        for id in self.pending()? {
+        for id in self.pending_solutions()? {
             if cancel.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
             match self.relay_saved(&chain, id) {
-                Ok(Some(header)) => accepted.push((id, header)),
+                Ok(Some((header, native_only))) => accepted.push((id, header, native_only)),
                 Ok(None) => {}
                 Err(error @ Error::NativeUnavailable(_)) => {
                     pending_error.get_or_insert(error);
@@ -326,19 +290,16 @@ impl Solutions {
                 Err(error) => return Err(error),
             }
         }
-        for (index, (id, header)) in accepted.into_iter().enumerate() {
-            if index != 0 {
-                between_accounts()?;
-            }
+        for (id, header, native_only) in accepted {
             if cancel.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
             // Local materialization errors leave the journal entry for replay.
-            let accounting = match self.accounting_objects(node, &chain, id, &header) {
+            let accounting = match self.accounting_objects(id, &header, native_only) {
                 Ok(None) => {
                     // Native acceptance completes a winner that never met the
                     // pool target. Retrying pool accounting cannot credit it.
-                    self.done(id)?;
+                    self.finish_solution(id)?;
                     continue;
                 }
                 Ok(Some(objects)) => account(node, id, objects),
@@ -354,9 +315,9 @@ impl Solutions {
                         "saved solution {} pool accounting rejected: {reason}",
                         crate::objects::hex(&id)
                     );
-                    self.done(id)?;
+                    self.finish_solution(id)?;
                 }
-                Ok(()) | Err(Error::Expired) => self.done(id)?,
+                Ok(()) | Err(Error::Expired) => self.finish_solution(id)?,
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(Error::View) => {
                     let parent_height = header.height.saturating_sub(1);
@@ -366,7 +327,7 @@ impl Solutions {
                     if parent_height <= view.head.height {
                         match view.body_header(parent_height) {
                             Ok(anchor) if native::hash_bytes(anchor.hash()) != parent_hash => {
-                                self.done(id)?;
+                                self.finish_solution(id)?;
                                 continue;
                             }
                             Ok(_) => {}
@@ -385,19 +346,22 @@ impl Solutions {
         }
         pending_error.map_or(Ok(()), Err)
     }
-    fn relay_saved(&self, chain: &grin_chain::Chain, id: Id) -> Result<Option<BlockHeader>> {
-        let bytes = self.store.solution(id)?;
-        let Some(bytes) = bytes else {
+    fn relay_saved(
+        &self,
+        chain: &grin_chain::Chain,
+        id: Id,
+    ) -> Result<Option<(BlockHeader, bool)>> {
+        let Some(intent) = self.solution(id)? else {
             return Ok(None);
         };
-        let block: Block = match native::parse(&bytes) {
+        let block: Block = match native::parse(&intent.bytes) {
             Ok(block) => block,
             Err(Error::Invalid(reason)) => {
                 log::error!(
                     "saved solution {} decode rejected: {reason}",
                     crate::objects::hex(&id)
                 );
-                self.done(id)?;
+                self.finish_solution(id)?;
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -407,7 +371,7 @@ impl Solutions {
                 "saved solution {} rejected: identity mismatch",
                 crate::objects::hex(&id)
             );
-            self.done(id)?;
+            self.finish_solution(id)?;
             return Ok(None);
         }
         let header = block.header.clone();
@@ -419,7 +383,7 @@ impl Solutions {
             Err(error) => Err(error),
         };
         match submission {
-            Ok(true) => return Ok(Some(header)),
+            Ok(true) => return Ok(Some((header, intent.native_only))),
             Ok(false) => {}
             Err(grin_chain::Error::Orphan)
                 if header.height.saturating_sub(1)
@@ -429,37 +393,32 @@ impl Solutions {
                         .height => {}
             Err(error) => return Err(Error::NativeUnavailable(error.to_string())),
         }
-        self.done(id)?;
+        self.finish_solution(id)?;
         Ok(None)
     }
     fn accounting_objects(
         &self,
-        node: &Arc<Mutex<Node>>,
-        chain: &grin_chain::Chain,
         id: Id,
-        header: &grin_core::core::BlockHeader,
+        header: &BlockHeader,
+        native_only: bool,
     ) -> Result<Option<Vec<Object>>> {
-        let source = node
-            .lock()
-            .map_err(|_| Error::Invalid("node poisoned"))?
-            .store
-            .snapshot()?;
+        let source = self.snapshot()?;
         let core = Key::new(Kind::Core, id);
+        // Verify the stored digest and decode the Core once for identity and accounting.
         let bytes = source.read(core)?;
         let decoded: codec::Core = codec::decode(&bytes)?;
-        let job = &decoded.job;
-        // Only a job bound to this accepted native header can establish the
-        // terminal below-target case. Other semantic failures go to accounting.
-        if header.pow.to_difficulty(header.height).to_num() < job.difficulty
-            && decoded.header.0 == native::native_bytes(header)?
-        {
-            let parent = chain
-                .get_previous_header(header)
-                .map_err(|error| Error::NativeUnavailable(error.to_string()))?;
-            if below_pool_target(&decoded, header, &parent)? {
-                return Ok(None);
-            }
+        if decoded.work_id() != id {
+            return Err(Error::Invalid("object identity"));
         }
+        if native_only {
+            if decoded.header.0 != native::native_bytes(header)?
+                || header.pow.to_difficulty(header.height).to_num() >= decoded.job.difficulty
+            {
+                return Err(Error::Invalid("native-only solution intent"));
+            }
+            return Ok(None);
+        }
+        let job = &decoded.job;
         let mut objects = vec![Object { key: core, bytes }];
         for key in [
             Key::new(Kind::Finder, job.finder_reward),
@@ -473,72 +432,40 @@ impl Solutions {
         Ok(Some(objects))
     }
 }
-fn below_pool_target(
-    core: &codec::Core,
-    header: &BlockHeader,
-    parent: &BlockHeader,
-) -> Result<bool> {
-    let job = &core.job;
-    if header.pow.to_difficulty(header.height).to_num() >= job.difficulty {
-        return Ok(false);
-    }
-    let Ok(account) = native::public_key(job.account) else {
-        return Ok(false);
-    };
-    let job_id = codec::id(job)?;
-    if !native::signature_valid(core.signature, job_id, &account) {
-        return Ok(false);
-    }
-    match native::verify_header_binding(
-        header,
-        parent,
-        job_id,
-        &core.signature,
-        core.bind_nonce,
-        &core.binding_path.0,
-    ) {
-        Ok(_) => Ok(true),
-        Err(Error::CandidateRejected(_)) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-fn signed_core(template: &Template, header: &BlockHeader) -> Result<codec::Core> {
-    Ok(codec::Core {
+fn core_object(template: &Template, header: &BlockHeader) -> Result<Object> {
+    let core = codec::Core {
         header: codec::Blob(native::native_bytes(header)?),
         job: template.job.clone(),
         signature: template.job_signature,
         bind_nonce: template.bind_nonce,
         binding_path: codec::List(template.binding_path.clone()),
+    };
+    Ok(Object {
+        key: Key::new(Kind::Core, core.work_id()),
+        bytes: codec::encode(&core)?.into(),
     })
 }
 
-fn core_object(core: &codec::Core) -> Result<Object> {
-    Object::new(Key::new(Kind::Core, core.work_id()), codec::encode(core)?)
-}
-
-fn share_objects(template: &Template, header: &BlockHeader, core: Object) -> Vec<Object> {
-    let mut objects: Vec<_> = template.share_material(header).cloned().collect();
-    objects.push(core);
-    objects
-}
-
 pub(crate) fn material(template: &Template, header: &BlockHeader) -> Result<Vec<Object>> {
-    let core = core_object(&signed_core(template, header)?)?;
-    Ok(share_objects(template, header, core))
+    let mut objects: Vec<_> = template.share_material(header).cloned().collect();
+    objects.push(core_object(template, header)?);
+    Ok(objects)
 }
 
 fn account(node: &Arc<Mutex<Node>>, id: Id, objects: Vec<Object>) -> Result<()> {
+    use crate::consensus::EvaluationProgress;
+
     let critical = node
         .lock()
         .map_err(|_| Error::Invalid("node poisoned"))?
         .critical
         .clone();
+    let mut objects = Some(objects);
     loop {
-        let _critical = critical
+        let critical_guard = critical
             .lock()
             .map_err(|_| Error::Invalid("critical validation poisoned"))?;
-        let turn = {
+        let recovery = {
             let mut guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
             guard.ensure_view()?;
             match guard.parent() {
@@ -549,42 +476,46 @@ fn account(node: &Arc<Mutex<Node>>, id: Id, objects: Vec<Object>) -> Result<()> 
                 Err(error) => return Err(error),
             }
         };
-        let Some(turn) = turn else {
-            return account_inner(node, id, objects);
-        };
-        let (turn, outcome) = turn.run();
-        let progressed = turn.progressed(&outcome);
-        let mut guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
-        guard.finish_turn(turn, outcome)?;
-        if !progressed && guard.parent().is_err() {
-            return Err(Error::View);
+        if let Some(turn) = recovery {
+            let (turn, outcome) = turn.run();
+            let progressed = turn.progressed(&outcome);
+            let mut guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+            guard.finish_turn(turn, outcome)?;
+            if !progressed && guard.parent().is_err() {
+                return Err(Error::View);
+            }
+            continue;
         }
-    }
-}
-fn account_inner(node: &Arc<Mutex<Node>>, id: Id, objects: Vec<Object>) -> Result<()> {
-    let stage = {
-        let mut guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
-        guard.ensure_view()?;
-        guard
-            .prepare_staging(objects, crate::node::StageOrigin::Local)?
-            .ok_or(Error::Cancelled)?
-    };
-    let checked = stage.run()?;
-    node.lock()
-        .map_err(|_| Error::Invalid("node poisoned"))?
-        .finish_stage(checked)?;
-    loop {
+
+        if let Some(objects) = objects.take() {
+            let stage = node
+                .lock()
+                .map_err(|_| Error::Invalid("node poisoned"))?
+                .prepare_staging(objects, crate::node::StageOrigin::Local)?
+                .ok_or(Error::Cancelled)?;
+            let checked = stage.run()?;
+            node.lock()
+                .map_err(|_| Error::Invalid("node poisoned"))?
+                .finish_stage(checked)?;
+        }
+
         let turn = {
             let mut guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
-            guard.ensure_view()?;
-            if guard.cancel.load(std::sync::atomic::Ordering::Acquire) {
+            if guard.cancel.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
-            guard.take_local_turn(id)?
+            match guard.take_local_turn(id)? {
+                Some(turn) => Ok(turn),
+                None => Err(guard.turn_completion(id).ok_or(Error::View)?),
+            }
         };
-        let Some(turn) = turn else {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            continue;
+        let turn = match turn {
+            Ok(turn) => turn,
+            Err(completion) => {
+                drop(critical_guard);
+                completion.wait();
+                continue;
+            }
         };
         let (turn, outcome) = turn.run();
         match node
@@ -592,13 +523,12 @@ fn account_inner(node: &Arc<Mutex<Node>>, id: Id, objects: Vec<Object>) -> Resul
             .map_err(|_| Error::Invalid("node poisoned"))?
             .finish_turn(turn, outcome)?
         {
-            crate::consensus::EvaluationProgress::Known
-            | crate::consensus::EvaluationProgress::Ready(_) => return Ok(()),
-            crate::consensus::EvaluationProgress::Pending => std::thread::yield_now(),
-            crate::consensus::EvaluationProgress::Missing(key) => {
-                return Err(Error::Unavailable(key))
-            }
+            EvaluationProgress::Known | EvaluationProgress::Ready(_) => return Ok(()),
+            EvaluationProgress::Pending => {}
+            EvaluationProgress::Missing(key) => return Err(Error::Unavailable(key)),
         }
+        drop(critical_guard);
+        std::thread::yield_now();
     }
 }
 

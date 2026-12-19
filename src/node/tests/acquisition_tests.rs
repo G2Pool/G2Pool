@@ -81,7 +81,12 @@ fn authenticated_acquisition_completes_offline_after_last_dependency_arrives() {
     assert!(target.prepare_acquisition_continuation().unwrap().is_none());
 
     let request = target
-        .reserve_download(tip, "127.0.0.1:3417".parse().unwrap(), vec![finder.key])
+        .reserve_download(
+            tip,
+            "127.0.0.1:3417".parse().unwrap(),
+            vec![finder.key],
+            &crate::network::download::Cooldowns::default(),
+        )
         .unwrap()
         .unwrap();
     let staged = target
@@ -163,7 +168,12 @@ fn fresh_hints_evict_lower_ranked_tasks_before_authenticated_acquisitions() {
     assert_eq!(inventory.kind, Kind::Inventory);
 
     let (_, download) = target
-        .request_missing(tip, "192.0.2.1:3417".parse().unwrap(), inventory)
+        .request_missing(
+            tip,
+            "192.0.2.1:3417".parse().unwrap(),
+            inventory,
+            &crate::network::download::Cooldowns::default(),
+        )
         .unwrap()
         .unwrap();
     target.check_download(tip, &download).unwrap();
@@ -229,7 +239,15 @@ fn expired_download_cannot_restart_or_attach_to_a_replaced_acquisition() {
         EvaluationProgress::Missing(missing) if missing == key
     ));
     let address = "127.0.0.1:3417".parse().unwrap();
-    let (_, request) = target.request_missing(tip, address, key).unwrap().unwrap();
+    let (_, request) = target
+        .request_missing(
+            tip,
+            address,
+            key,
+            &crate::network::download::Cooldowns::default(),
+        )
+        .unwrap()
+        .unwrap();
     target
         .store
         .stage_checked(&[Object::new(key, source.store.read(key).unwrap()).unwrap()])
@@ -237,7 +255,12 @@ fn expired_download_cannot_restart_or_attach_to_a_replaced_acquisition() {
     let resumed = target.start_turn(tip, false, None).unwrap().unwrap();
     let alternate = "127.0.0.2:3417".parse().unwrap();
     assert!(target
-        .request_missing(tip, alternate, key)
+        .request_missing(
+            tip,
+            alternate,
+            key,
+            &crate::network::download::Cooldowns::default()
+        )
         .unwrap()
         .is_none());
     target.check_download(tip, &request).unwrap();
@@ -270,7 +293,12 @@ fn expired_download_cannot_restart_or_attach_to_a_replaced_acquisition() {
     acquire(&source, &mut target, tip);
     assert!(target.published.read().unwrap().heads.contains(&tip));
     assert!(matches!(
-        target.reserve_download(tip, address, vec![missing]),
+        target.reserve_download(
+            tip,
+            address,
+            vec![missing],
+            &crate::network::download::Cooldowns::default()
+        ),
         Err(Error::Cancelled)
     ));
     assert!(target.active_acquisition_pins().is_empty());
@@ -313,7 +341,12 @@ fn stalled_headers_cannot_fence_local_accounting_or_recovery() {
     }
     let address = "127.0.0.1:3417".parse().unwrap();
     let request = node
-        .reserve_download(stalled[0], address, vec![Key::new(Kind::Core, [1; 32])])
+        .reserve_download(
+            stalled[0],
+            address,
+            vec![Key::new(Kind::Core, [1; 32])],
+            &crate::network::download::Cooldowns::default(),
+        )
         .unwrap()
         .unwrap();
     // All slots are held by authenticated headers. Local accounting can
@@ -323,7 +356,7 @@ fn stalled_headers_cannot_fence_local_accounting_or_recovery() {
 
     let _first = node.peer_work.acquire().unwrap();
     let _second = node.peer_work.acquire().unwrap();
-    let solutions = crate::mining::submission::Solutions::new(&node.store);
+    let solutions = node.store.clone();
     let chain = node.chain.clone();
     let node = Arc::new(std::sync::Mutex::new(node));
     let result = solutions
@@ -398,7 +431,12 @@ fn publication_releases_satisfied_acquisitions_and_preserves_competing_work() {
     }
     let missing = target.indexed_dependency(ancestor).unwrap();
     let request = target
-        .reserve_download(ancestor, "127.0.0.1:3417".parse().unwrap(), vec![missing])
+        .reserve_download(
+            ancestor,
+            "127.0.0.1:3417".parse().unwrap(),
+            vec![missing],
+            &crate::network::download::Cooldowns::default(),
+        )
         .unwrap()
         .unwrap();
     let running = target.take_local_turn(intermediate).unwrap().unwrap().run();

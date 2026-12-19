@@ -19,6 +19,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{atomic::AtomicBool, Arc, Mutex, RwLock},
+    time::Instant,
 };
 
 #[derive(Clone, Default)]
@@ -29,7 +30,6 @@ pub(crate) struct Published {
     pub recovering: bool,
     pub payout_estimate: Option<crate::status::payout::Estimate>,
     pub wallet_catalogue_history: Option<(Point, Arc<crate::wallet::CatalogueHistory>)>,
-    pub continuation: Option<Continuation>,
 }
 impl Published {
     pub(crate) fn selects(&self, revision: &Revision) -> bool {
@@ -40,27 +40,6 @@ impl Published {
         self.revision.as_ref().is_some_and(|revision| {
             revision.anchor.height == height && revision.anchor.hash == hash
         })
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct Continuation {
-    branch: Arc<Ledger>,
-    window: usize,
-    low: u64,
-}
-
-impl Continuation {
-    pub(crate) fn keys(&self, parents: &[Id]) -> Vec<Key> {
-        self.branch
-            .continuation(
-                parents,
-                crate::network::CONTINUATION_CORES,
-                self.window,
-                self.low,
-            )
-            .map(|id| Key::new(Kind::Core, id))
-            .collect()
     }
 }
 
@@ -76,7 +55,6 @@ pub struct Node {
     pub chain: Arc<Chain>,
     pub(crate) native_sync: Arc<grin_chain::SyncState>,
     pub peers: crate::network::peers::SharedBook,
-    pub(crate) transport: Option<crate::network::transport::Handle>,
     pub(crate) downloads: Arc<Mutex<crate::network::download::Downloads>>,
     pub profile: Profile,
     pub store: Store,
@@ -84,7 +62,6 @@ pub struct Node {
     pub cancel: Arc<AtomicBool>,
     pub(crate) peer_work: crate::limits::PeerWork,
     pub(crate) critical: Arc<Mutex<()>>,
-    pub(crate) native_submissions: Option<std::sync::mpsc::SyncSender<grin_core::core::Block>>,
     best: Option<Id>,
     validated: BTreeSet<Id>,
     retained_scores: BTreeMap<Id, ForkScore>,
@@ -93,6 +70,7 @@ pub struct Node {
     staged_cores: Option<Arc<crate::native::VerifiedCores>>,
     pub(crate) candidate_checks: Arc<crate::native::CandidateChecks>,
     validation_anchor: Option<Anchor>,
+    reorg_epoch: u64,
     pending_heads: VecDeque<(Id, Id)>,
 }
 type ForkRank = (u128, Reverse<Id>);
@@ -224,7 +202,6 @@ impl Node {
             published: Arc::new(RwLock::new(Published::default())),
             heads_wake: Arc::default(),
             peers: Arc::new(RwLock::new(peers)),
-            transport: None,
             downloads: Arc::new(Mutex::new(crate::network::download::Downloads::default())),
             chain,
             native_sync,
@@ -234,7 +211,6 @@ impl Node {
             cancel: Arc::new(AtomicBool::new(false)),
             peer_work: crate::limits::PeerWork::new(),
             critical: Arc::new(Mutex::new(())),
-            native_submissions: None,
             best: None,
             validated: BTreeSet::new(),
             retained_scores: BTreeMap::new(),
@@ -243,6 +219,7 @@ impl Node {
             staged_cores: None,
             candidate_checks: Arc::default(),
             validation_anchor: None,
+            reorg_epoch: 0,
             pending_heads: VecDeque::new(),
         };
         let chain = node.chain.clone();
@@ -278,15 +255,6 @@ impl Node {
             None => vec![],
         };
         let recovering = self.best.is_none() && !stored.is_empty();
-        let continuation = revision.as_ref().and_then(|revision| {
-            let tip = revision.tip.filter(|tip| Some(*tip) == self.best)?;
-            let branch = self.verified_facts(&revision.anchor)?.shared_branch()?;
-            (branch.frames.front()?.id() == tip).then(|| Continuation {
-                branch,
-                window: self.profile.receipt_window(),
-                low: self.profile.finance_low(revision.anchor.height),
-            })
-        });
         let account = self.store.wallet_account()?;
         let payout_estimate = match (revision.as_ref(), self.warm.as_ref(), self.best, account) {
             (Some(revision), Some((anchor, facts)), Some(tip), Some(account))
@@ -322,9 +290,13 @@ impl Node {
             || published.revision != revision
             || published.validation_anchor != self.validation_anchor
             || published.recovering != recovering;
-        if let Some(frame) = continuation
+        if let Some(frame) = revision
             .as_ref()
-            .and_then(|continuation| continuation.branch.frames.front())
+            .and_then(|revision| {
+                let tip = revision.tip.filter(|tip| Some(*tip) == self.best)?;
+                let branch = self.verified_facts(&revision.anchor)?.branch()?;
+                branch.frames.front().filter(|frame| frame.id() == tip)
+            })
             .filter(|frame| {
                 published
                     .revision
@@ -351,7 +323,6 @@ impl Node {
             recovering,
             payout_estimate,
             wallet_catalogue_history,
-            continuation,
         };
         drop(published);
         if heads_changed {
@@ -369,6 +340,19 @@ impl Node {
     }
     pub(crate) fn selected_tip(&self) -> Option<Id> {
         self.best
+    }
+    pub(crate) fn reorg_epoch(&self) -> u64 {
+        self.reorg_epoch
+    }
+    pub(crate) fn next_acquisition_retry(&self) -> Option<Instant> {
+        self.tasks
+            .values()
+            .filter(|task| !task.critical && !task.in_flight)
+            .filter_map(|task| task.native_retry_at)
+            .min()
+    }
+    pub(crate) fn has_pending_heads(&self) -> bool {
+        !self.pending_heads.is_empty()
     }
     pub fn parent(&self) -> Result<Parent> {
         let revision = self.revision()?;
@@ -428,50 +412,6 @@ impl Node {
                 })
     }
 
-    fn can_continue_from(&self, parent: Id) -> bool {
-        self.knows_retained_head(parent)
-            || self.warm.as_ref().is_some_and(|(_, facts)| {
-                facts
-                    .branch()
-                    .is_some_and(|branch| branch.contains_ancestor(&parent))
-            })
-    }
-
-    pub(crate) fn continuation_parents(&self, selected: Id) -> Vec<Id> {
-        const RECENT_PARENTS: usize = 8;
-        let mut seen = BTreeSet::new();
-        let mut parents = Vec::new();
-        let mut add = |id| {
-            if seen.insert(id) && parents.len() < crate::network::CONTINUATION_PARENTS {
-                parents.push(id);
-            }
-        };
-        add(selected);
-        self.validated.iter().copied().for_each(&mut add);
-        self.retained_scores
-            .keys()
-            .copied()
-            .filter(|&tip| self.defers_head(tip))
-            .for_each(&mut add);
-        if let Some(branch) = self.warm.as_ref().and_then(|(_, facts)| facts.branch()) {
-            for frame in branch.frames.iter().take(RECENT_PARENTS) {
-                add(frame.id());
-            }
-            let mut index = RECENT_PARENTS;
-            while let Some(frame) = branch.frames.get(index) {
-                add(frame.id());
-                index *= 2;
-            }
-            if let Some(frame) = branch.frames.back() {
-                add(frame.id());
-            }
-            if let Some(boundary) = branch.boundary {
-                add(boundary);
-            }
-        }
-        parents
-    }
-
     fn score_candidate(
         &self,
         tip: Id,
@@ -518,8 +458,7 @@ impl Node {
             .iter()
             .filter_map(|head| {
                 (head.tip != result.tip
-                    && ((choose && result.primary.contains(&head.tip))
-                        || Some(head.tip) == origin))
+                    && ((choose && result.primary.contains(&head.tip)) || Some(head.tip) == origin))
                     .then_some(head.tip)
             })
             .collect();
@@ -638,6 +577,9 @@ impl Node {
         }
         if !extends_previous {
             self.retained_scores.clear();
+            if self.validation_anchor.is_some() {
+                self.reorg_epoch = self.reorg_epoch.saturating_add(1);
+            }
         }
         if keep_warm {
             self.warm.as_mut().unwrap().0 = view.head.clone();
@@ -648,6 +590,9 @@ impl Node {
         self.validated.clear();
         self.validation_anchor = Some(view.head.clone());
         self.pending_heads = heads.into_iter().map(|head| (head.tip, head.tip)).collect();
+        if !self.tasks.is_empty() {
+            self.acquisition_wake.notify_one();
+        }
         self.publish_snapshot()
     }
 

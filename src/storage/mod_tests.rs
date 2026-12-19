@@ -338,7 +338,7 @@ fn solution_closure_and_headroom_are_atomic() {
         .save_solution(id, b"winner", &[], &BTreeSet::new())
         .unwrap());
     assert_eq!(
-        store.solution(id).unwrap().as_deref(),
+        store.solution(id).unwrap().map(|intent| intent.bytes).as_deref(),
         Some(b"winner".as_slice())
     );
     assert_eq!(store.collect(&BTreeSet::new(), 1000).unwrap(), 0);
