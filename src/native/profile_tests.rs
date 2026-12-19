@@ -1,6 +1,75 @@
 use super::*;
 
 #[test]
+fn pool_id_commits_to_consensus_inputs() {
+    use crate::pool::{BootstrapPeers, Pool};
+    use global::ChainTypes;
+
+    let mut pool: Pool = serde_json::from_value(serde_json::json!({
+        "name": "synthetic",
+        "key": "01".repeat(32),
+    }))
+    .unwrap();
+    let profile_for = |pool: &Pool| Profile::new([2; 32], ChainTypes::Mainnet, pool);
+    let profile = profile_for(&pool);
+    let pool_id = profile.pool_id;
+    let pool_key = pool.key();
+    let derive = |profile: &Profile| profile.derive_pool_id(pool_key, CONSENSUS_VERSION);
+
+    assert_eq!(profile_for(&pool).pool_id, pool_id);
+    assert_eq!(derive(&profile), pool_id);
+    assert_eq!(
+        crate::objects::hex(&pool_id),
+        "080f3fd256ddd3006291e718ae5bc3c631d4ca34ebae198e29ba52781aa89264"
+    );
+    assert_ne!(
+        profile.derive_pool_id(pool_key, CONSENSUS_VERSION + 1),
+        pool_id
+    );
+    assert_ne!(profile.derive_pool_id([2; 32], CONSENSUS_VERSION), pool_id);
+
+    type ProfileChange = (&'static str, fn(&mut Profile));
+    let changes: &[ProfileChange] = &[
+        ("genesis", |p| p.genesis = [3; 32]),
+        ("network", |p| p.network = ChainTypes::Testnet),
+        ("subsidy", |p| p.subsidy += 1),
+        ("finder_floor", |p| p.finder_floor += 1),
+        ("unit_budget", |p| p.unit_budget -= 1),
+        ("share_divisor", |p| p.share_divisor += 1),
+        ("share_target_seconds", |p| p.share_target_seconds += 1),
+        ("retarget_receipts", |p| p.retarget_receipts += 1),
+        ("payout_receipts", |p| p.payout_receipts -= 1),
+        ("lifetime", |p| p.lifetime -= 1),
+        ("uncle_depth", |p| p.uncle_depth -= 1),
+        ("max_uncles", |p| p.max_uncles -= 1),
+        ("future_seconds", |p| p.future_seconds += 1),
+        ("edge_bits", |p| p.edge_bits += 1),
+        ("proof_size", |p| p.proof_size += 1),
+    ];
+    for (field, change) in changes {
+        let mut changed = profile.clone();
+        change(&mut changed);
+        assert_ne!(derive(&changed), pool_id, "{field}");
+    }
+
+    pool.name = "renamed".into();
+    assert_eq!(profile_for(&pool).pool_id, pool_id);
+    pool.bootstrap_peers = Some(BootstrapPeers {
+        mainnet: vec!["9.9.9.9:3417".parse().unwrap()],
+        testnet: vec![],
+    });
+    assert_eq!(profile_for(&pool).pool_id, pool_id);
+    assert_eq!(
+        derive(&Profile {
+            fixture_score_receipts: Some(5),
+            fixture_maturity: Some(12),
+            ..profile
+        }),
+        pool_id
+    );
+}
+
+#[test]
 fn live_payout_history_fits_a_fresh_native_snapshot_at_every_archive_phase() {
     for network in [
         global::ChainTypes::Mainnet,
@@ -166,6 +235,8 @@ fn retarget_receipt_budget_preserves_uncle_placement_and_work() {
                 },
                 header: BlockHeader::default(),
                 native_target: difficulty,
+                binding_job: [0; 32],
+                bind_nonce: 0,
             }),
         );
     };
@@ -310,6 +381,8 @@ fn retarget_restarts_after_native_progress_without_a_share() {
                 id,
                 job,
                 native_target: difficulty,
+                binding_job: [0; 32],
+                bind_nonce: 0,
                 header: Default::default(),
             }),
         )
@@ -396,28 +469,38 @@ fn retarget_restarts_after_native_progress_without_a_share() {
 }
 
 #[test]
-fn base_allocation_fits_the_mainnet_subsidy_and_reservation() {
-    let profile = Profile::new(
-        [1; 32],
+fn base_allocation_fits_each_profiles_subsidy_and_reservation() {
+    for network in [
         global::ChainTypes::Mainnet,
-        &crate::pool::Pool::alpha(),
-    );
-    let units = profile.payout_units().unwrap();
-    let unit = profile.payout_unit();
-    let allocated = u64::from(units) * unit;
-    assert_eq!(units, 597);
-    assert_eq!(unit, 100_502_512);
-    assert!(allocated <= profile.subsidy - profile.finder_floor);
-    assert!(profile.subsidy - profile.finder_floor - allocated < unit);
-    assert!(
-        u64::from(units) * PAYOUT_OUTPUT_WEIGHT + PAYOUT_OVERHEAD_WEIGHT
-            <= profile.payout_weight_reservation()
-    );
+        global::ChainTypes::Testnet,
+        global::ChainTypes::AutomatedTesting,
+        global::ChainTypes::UserTesting,
+    ] {
+        let profile = Profile::new([1; 32], network, &crate::pool::Pool::alpha());
+        let units = profile.payout_units().unwrap();
+        let unit = profile.payout_unit();
+        let allocated = u64::from(units) * unit;
+        assert_eq!(units, profile.unit_budget);
+        assert!(usize::from(profile.coupon_rows()) <= MAX_COUPON_ROWS);
+        if matches!(
+            network,
+            global::ChainTypes::Mainnet | global::ChainTypes::Testnet
+        ) {
+            assert_eq!(units, 511);
+            assert_eq!(unit, 117_416_829);
+        }
+        assert!(allocated <= profile.subsidy - profile.finder_floor);
+        assert!(profile.subsidy - profile.finder_floor - allocated < unit);
+        assert!(
+            u64::from(units) * PAYOUT_OUTPUT_WEIGHT + PAYOUT_OVERHEAD_WEIGHT
+                <= profile.payout_weight_reservation()
+        );
+    }
 }
 
 #[test]
 fn maximum_payout_fits_grin_compact_relay_with_a_full_block() {
-    use grin_core::core::{CompactBlock, Inputs};
+    use grin_core::core::{CompactBlock, FeeFields, Inputs};
     use grin_core::libtx::{reward, ProofBuilder};
 
     global::set_local_chain_type(global::ChainTypes::Mainnet);
@@ -429,7 +512,8 @@ fn maximum_payout_fits_grin_compact_relay_with_a_full_block() {
     let (keys, path) = crate::node::tests::native_reward_key(92_001);
     let (output, kernel) =
         reward::output(&keys, &ProofBuilder::new(&keys), &path, 0, false).unwrap();
-    let compact_bytes = |pairs: u64| {
+    let pairs = u64::from(profile.unit_budget) + 1;
+    let compact_bytes = {
         // This fixture measures serialization. Copy one genuine proof and
         // signature at the right widths, and vary the encoded commitments.
         let mut outputs = Vec::new();
@@ -443,7 +527,14 @@ fn maximum_payout_fits_grin_compact_relay_with_a_full_block() {
             outputs.push(output);
             kernels.push(kernel);
         }
-        let plain = (consensus::MAX_BLOCK_WEIGHT - PAYOUT_OUTPUT_WEIGHT * pairs)
+        for index in pairs..pairs + BINDING_KERNEL_COUNT {
+            let mut kernel = kernel;
+            kernel.excess.0[1..9].copy_from_slice(&index.to_be_bytes());
+            kernels.push(kernel);
+        }
+        let plain = (consensus::MAX_BLOCK_WEIGHT
+            - PAYOUT_OUTPUT_WEIGHT * pairs
+            - BINDING_KERNEL_COUNT * consensus::KERNEL_WEIGHT)
             / consensus::KERNEL_WEIGHT;
         kernels.extend((1..=plain).map(|fee| TxKernel {
             features: KernelFeatures::Plain {
@@ -461,10 +552,8 @@ fn maximum_payout_fits_grin_compact_relay_with_a_full_block() {
             .unwrap()
             .len() as u64
     };
-    let pairs = u64::from(profile.unit_budget) + 1;
     assert_eq!(COMPACT_BLOCK_LIMIT, 539_212);
-    assert_eq!(compact_bytes(pairs), 539_111);
-    assert!(compact_bytes(pairs + 1) > COMPACT_BLOCK_LIMIT);
+    assert!(compact_bytes <= COMPACT_BLOCK_LIMIT);
 }
 
 #[test]
@@ -475,7 +564,7 @@ fn denomination_rows_cover_the_fixed_budget() {
         global::ChainTypes::Mainnet,
         &crate::pool::Pool::alpha(),
     );
-    for (precision, rows) in [(3, 2), (4, 3), (597, 10)] {
+    for (precision, rows) in [(3, 2), (4, 3), (511, 9)] {
         profile.unit_budget = precision;
         assert_eq!(profile.coupon_rows(), rows);
         for row in 0..rows {

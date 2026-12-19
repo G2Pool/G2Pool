@@ -1,11 +1,11 @@
 use super::*;
 
 #[test]
-fn fresh_catalogue_covers_every_unit_bit_for_non_binary_precision() {
+fn fresh_catalogue_covers_every_public_unit_bit() {
     let (node, signer, _payments, _dir) = crate::node::tests::setup();
     let mut view = node.view().unwrap();
     view.profile.network = grin_core::global::ChainTypes::Mainnet;
-    view.profile.unit_budget = 597;
+    view.profile.unit_budget = 511;
     let draft = signer.plan_catalogue(&node.store, &view, None).unwrap();
     let CatalogueWork::Generate(generation) = draft.work else {
         panic!("fresh wallet must generate a catalogue");
@@ -15,11 +15,10 @@ fn fresh_catalogue_covers_every_unit_bit_for_non_binary_precision() {
         replacements,
         ..
     } = *generation;
-    // The 597-unit allocation requires bit 9.
     assert_eq!(inventory.epoch, view.head);
     assert!(inventory.pages.iter().all(|page| *page == [0; 32]));
     let expected: Vec<_> = (0..COUPON_LEAVES_PER_ROW)
-        .flat_map(|page| (0..10).map(move |row| (page, row)))
+        .flat_map(|page| (0..9).map(move |row| (page, row)))
         .map(|(page, row)| (page, row, view.profile.payout_unit() * (1 << row)))
         .collect();
     assert_eq!(replacements, expected);

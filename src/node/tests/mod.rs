@@ -7,7 +7,7 @@ use crate::{
     wallet::Signer,
 };
 use grin_core::{
-    core::{hash::Hashed, Block, BlockHeader, Transaction},
+    core::{hash::Hashed, Block, BlockHeader, Transaction, TransactionBody, TxKernel},
     global::{self, ChainTypes},
     libtx::{reward, ProofBuilder},
     pow::{self, Difficulty},
@@ -126,7 +126,7 @@ pub(crate) fn prepare_template(
     crate::mining::WalletPreparation::new(node, wallet.account())?
         .run(wallet, payments)?
         .resume(node)?
-        .run(wallet, payments, |_, _| Ok(transaction))?
+        .run(wallet, payments, |_, _, _| Ok(transaction))?
         .finish(node)
 }
 
@@ -217,44 +217,83 @@ fn template_with_transaction(
 ) -> Template {
     let mut template = prepare_template(node, wallet, payments, transaction).unwrap();
     if let Some(timestamp) = timestamp {
-        template.job.timestamp = timestamp;
-        template.block.header.timestamp = chrono::DateTime::from_timestamp(timestamp, 0).unwrap();
-        rebind_template(node, wallet, &mut template);
+        rebind_template(node, wallet, &mut template, |template| {
+            template.job.timestamp = timestamp;
+            template.block.header.timestamp =
+                chrono::DateTime::from_timestamp(timestamp, 0).unwrap();
+        });
     }
     template
 }
 
-pub(crate) fn rebind_template(node: &Node, wallet: &Signer, template: &mut Template) {
-    use grin_keychain::BlindingFactor;
+pub(crate) fn grind_test_binding(
+    binding: &crate::native::Binding,
+    other_kernels: &[TxKernel],
+) -> (u32, [TxKernel; 2]) {
+    let e2 = binding.negative().unwrap();
+    let smallest = other_kernels
+        .iter()
+        .map(Hashed::hash)
+        .fold(e2.hash(), std::cmp::min);
+    let (nonce, e1) = (0u32..)
+        .find_map(|nonce| {
+            let kernel = binding.positive(nonce).unwrap();
+            (kernel.hash() < smallest).then_some((nonce, kernel))
+        })
+        .unwrap();
+    (nonce, [e1, e2])
+}
 
+pub(crate) fn sign_test_binding(
+    wallet: &Signer,
+    job: &Job,
+    other_kernels: &[TxKernel],
+) -> (Sig, u32, [TxKernel; 2]) {
+    let signature = wallet.sign_job(job).unwrap();
+    let binding = crate::native::Binding::new(&encode(job).unwrap(), &signature).unwrap();
+    let (nonce, pair) = grind_test_binding(&binding, other_kernels);
+    (signature, nonce, pair)
+}
+
+pub(crate) fn rebind_template(
+    node: &Node,
+    wallet: &Signer,
+    template: &mut Template,
+    change: impl FnOnce(&mut Template),
+) {
+    let old = crate::native::Binding::new(&encode(&template.job).unwrap(), &template.job_signature)
+        .unwrap();
+    let old = [
+        old.positive(template.bind_nonce).unwrap(),
+        old.negative().unwrap(),
+    ];
+    change(template);
+    let mut kernels: Vec<_> = template
+        .block
+        .kernels()
+        .iter()
+        .copied()
+        .filter(|kernel| !old.contains(kernel))
+        .collect();
+    let (signature, nonce, binding) = sign_test_binding(wallet, &template.job, &kernels);
+    template.job_signature = signature;
+    template.bind_nonce = nonce;
+    kernels.extend(binding);
     let view = node.view().unwrap();
     let parent = view.anchor(&template.job.anchor).unwrap();
-    let transaction_offset = BlindingFactor::from_slice(&template.job.tx_offset);
-    let old = crate::native::binding_kernel(
-        &template.block.header.total_kernel_offset,
-        &parent.total_kernel_offset,
-        &transaction_offset,
-    )
-    .unwrap();
-    template.job_signature = wallet.sign_job(&template.job).unwrap();
-    let offset = BlindingFactor::from_slice(&template.job.offset(&template.job_signature).unwrap());
-    let binding = crate::native::binding_kernel(
-        &offset,
-        &parent.total_kernel_offset,
-        &transaction_offset,
-    )
-    .unwrap();
-    let mut kernels: Vec<_> = template.block.kernels().to_vec();
-    kernels[template.block.kernels().binary_search(&old).unwrap()] = binding;
-    template.block.body = grin_core::core::TransactionBody::init(
+    let peaks = view.parent_peaks(&parent).unwrap();
+    kernels.sort_unstable();
+    template.block.body = TransactionBody::init(
         template.block.inputs(),
         template.block.outputs(),
         &kernels,
-        false,
+        true,
     )
     .unwrap();
-    template.block.header.total_kernel_offset = offset;
-    view.finish_template(&mut template.block).unwrap();
+    let (root, size, path) = crate::native::kernel_first_leaf_proof(&peaks, &kernels).unwrap();
+    template.block.header.kernel_root = root;
+    template.block.header.kernel_mmr_size = size;
+    template.binding_path = path;
 }
 
 fn mine_template_header(template: &mut Template, target: u64) {

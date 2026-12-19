@@ -97,7 +97,7 @@ Set your miner's Stratum `login` to a rig name such as `rig1` or `g1-mini`. Conn
 
 ### What to expect from payouts
 
-- **Discrete chunks (~0.10 GRIN):** G2Pool divides each 60 GRIN block into 597 fixed units (~0.1005 GRIN each) and uses unbiased randomized rounding. If your hashrate earns less than 1 unit per block, you will earn `0` on some winning blocks and ~0.10 GRIN on others so your average payout matches your exact share of work over time.
+- **Discrete chunks (~0.1174 GRIN):** G2Pool divides each 60 GRIN block into 511 fixed units and uses unbiased randomized rounding. If your hashrate earns less than 1 unit per block, you will earn `0` on some winning blocks and ~0.1174 GRIN on others so your average payout matches your exact share of work over time.
 - **24-hour coinbase maturity:** Every winning block pays directly into your embedded Grin wallet as coinbase outputs. Grin requires coinbase outputs to wait **1,440 blocks** (about 24 hours) before moving from **Immature** to **Spendable**.
 - **Transaction fees and forfeitures:** If *your* node finds a Grin block, you receive your own pool share plus all Grin transaction fees in the block in one coinbase output. If `Next payout` on the `Pool` tab ever shows a forfeited amount, one of your coupon rows was exhausted or invalid and would go to the block finder until your node refreshes your catalogue.
 
@@ -191,7 +191,7 @@ By default, every node joins G2Pool's built-in Alpha pool. To run a private pool
 }
 ```
 
-Copy that file to every host in your custom pool and start each node with `--pool-file /path/to/pool.json` (or place it at `<data-dir>/pool.json`). Nodes sharing the same pool key and Grin network form one sharechain; add `--pool-seed <host:port>` if you did not list bootstrap peers in the file.
+Copy that file to every host in your custom pool and start each node with `--pool-file /path/to/pool.json` (or place it at `<data-dir>/pool.json`). Nodes must use the same pool key, Grin network, and compatible G2Pool consensus version and parameters to form one sharechain; pool names and bootstrap peer lists do not affect sharechain identity. Add `--pool-seed <host:port>` if you did not list bootstrap peers in the file.
 
 ## 6. Headless status and troubleshooting
 

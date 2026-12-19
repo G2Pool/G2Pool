@@ -177,6 +177,8 @@ impl<S: Source> Validator<'_, '_, S> {
             CouponVerdict::WrongAmount
         } else if !output.is_coinbase() || !kernel.is_coinbase() {
             CouponVerdict::WrongFeatures
+        } else if !native::kernel_passes_floor(kernel) {
+            CouponVerdict::InvalidKernel
         } else if !native::output_proof_valid(output) {
             CouponVerdict::InvalidProof
         } else {

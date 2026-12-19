@@ -1,5 +1,4 @@
 use crate::{
-    codec::{hash, Id},
     network::seeds::{self, Seed},
     objects::{hex, unhex},
     secure_file, Result,
@@ -38,11 +37,8 @@ impl Pool {
             bootstrap_peers: None,
         }
     }
-    pub fn id(&self, genesis: Id) -> Id {
-        let mut input = Vec::with_capacity(64);
-        input.extend(self.key);
-        input.extend(genesis);
-        hash("POOL_ID", &input)
+    pub(crate) fn key(&self) -> [u8; 32] {
+        self.key
     }
     pub fn peers(&self, network: ChainTypes) -> Vec<Seed> {
         if let Some(peers) = &self.bootstrap_peers {
