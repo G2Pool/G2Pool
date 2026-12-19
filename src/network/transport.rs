@@ -251,10 +251,8 @@ impl Drop for Pending<'_> {
 
 impl Connection {
     async fn request(&self, message: Message) -> Result<Packet> {
+        message.validate_request()?;
         let ceiling = message.response_ceiling()?;
-        if message.request_size()? > CONTROL {
-            return Err(Error::Capacity("pool request frame"));
-        }
         let bulk = message.is_bulk();
         let id = self.next_request.fetch_add(1, Ordering::Relaxed);
         let (reply, receive) = oneshot::channel();
@@ -864,9 +862,7 @@ impl Handle {
             match kind {
                 BULK_RESP | CONTROL_RESP => {
                     if let Some(flight) = guard(&peer.pending).active.remove(&id) {
-                        if !flight.request.accepts_tag(payload[0])
-                            || message.validate_reply(&flight.request).is_err()
-                        {
+                        if message.validate_reply(&flight.request).is_err() {
                             let _ = flight.reply.send(Err(Error::Invalid("pool response")));
                             return Err(Error::Invalid("pool response"));
                         }

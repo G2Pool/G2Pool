@@ -580,7 +580,7 @@ fn head_notification(
     let compact = (|| {
         let tip = *heads.first().ok_or(Error::Invalid("empty pushed heads"))?;
         let mut remaining = transport::CONTROL
-            .checked_sub(2 + 32 * heads.len() + 3 * wire::OBJECT_HEADER_BYTES)
+            .checked_sub(wire::share_push_overhead(heads.len()))
             .ok_or(Error::Capacity("share push frame"))?;
         let mut load = |kind, id| -> Result<Object> {
             let key = Key::new(kind, id);
@@ -604,7 +604,7 @@ fn head_notification(
             finder,
             reward_append,
         };
-        message.request_size()?;
+        message.validate_request()?;
         Ok(message)
     })();
     compact.unwrap_or(Message::Notice(heads))

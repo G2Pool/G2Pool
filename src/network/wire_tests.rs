@@ -1,7 +1,10 @@
 use super::*;
 use crate::codec::Job;
 
-pub(in crate::network) fn share_push_fixture(hidden_outputs: usize, finder_padding: usize) -> Message {
+pub(in crate::network) fn share_push_fixture(
+    hidden_outputs: usize,
+    finder_padding: usize,
+) -> Message {
     use crate::codec::{encode, Anchor, Blob, List, Reward, RewardAppend};
 
     let finder = Object::content(&Reward {
@@ -52,76 +55,141 @@ pub(in crate::network) fn share_push_fixture(hidden_outputs: usize, finder_paddi
 }
 
 pub(in crate::network) fn largest_share_push() -> Message {
-    let hidden_outputs = 111;
-    let base = share_push_fixture(hidden_outputs, 0).encode().unwrap().len();
+    let hidden_outputs = 116;
+    let base = share_push_fixture(hidden_outputs, 0)
+        .encode()
+        .unwrap()
+        .len();
     share_push_fixture(hidden_outputs, super::super::transport::CONTROL - base)
 }
 
 #[test]
-fn share_push_round_trips_as_a_control_request_with_an_ack() {
+fn continuation_validates_locators() {
+    let parents = vec![[1; 32], [2; 32]];
+    let request = Message::GetContinuation(parents.clone());
+    let bytes = request.encode().unwrap();
+    assert_eq!(&bytes[..2], &[5, 2]);
+    assert!(matches!(
+        Message::decode(&bytes).unwrap(),
+        Message::GetContinuation(got) if got == parents
+    ));
+    for parents in [
+        vec![],
+        vec![[1; 32], [1; 32]],
+        (0..=CONTINUATION_PARENTS).map(|n| [n as u8; 32]).collect(),
+    ] {
+        let mut bytes = vec![5, parents.len() as u8];
+        bytes.extend(parents.iter().flatten());
+        assert!(Message::decode(&bytes).is_err());
+        let request = Message::GetContinuation(parents);
+        assert!(request.validate_request().is_err());
+        assert!(request.encode().is_err());
+    }
+}
+
+#[test]
+fn share_push_round_trips_up_to_the_control_limit() {
     let message = share_push_fixture(0, 16);
     let bytes = message.encode().unwrap();
     assert_eq!(bytes[0], 11);
     assert!(!message.is_bulk());
-    assert_eq!(message.request_size().unwrap(), bytes.len());
+    message.validate_request().unwrap();
     let decoded = Message::decode(&bytes).unwrap();
-    assert!(matches!(decoded, Message::SharePush { .. }));
     assert_eq!(decoded.encode().unwrap(), bytes);
-    assert!(message.accepts_tag(Message::Ack.encode().unwrap()[0]));
     Message::Ack.validate_reply(&message).unwrap();
-}
-
-#[test]
-fn share_push_rejects_invalid_tip_lists_keys_and_oversized_frames() {
-    let message = share_push_fixture(0, 16);
-    let Message::SharePush { core, finder, .. } = &message else {
-        unreachable!();
-    };
-    let bytes = message.encode().unwrap();
-    let core_offset = 2 + 32;
-    let finder_offset = core_offset + OBJECT_HEADER_BYTES + core.bytes.len();
-    let append_offset = finder_offset + OBJECT_HEADER_BYTES + finder.bytes.len();
-    for (offset, value) in [
-        (1, 0),
-        (1, (MAX_TIPS + 1) as u8),
-        (2, bytes[2] ^ 1),
-        (core_offset, Kind::Finder as u8),
-        (finder_offset, Kind::RewardAppend as u8),
-        (append_offset, Kind::Finder as u8),
-    ] {
-        let mut invalid = bytes.clone();
-        invalid[offset] = value;
-        assert!(Message::decode(&invalid).is_err(), "byte {offset}");
-    }
+    assert!(Message::Tips(vec![]).validate_reply(&message).is_err());
 
     let limit = super::super::transport::CONTROL;
-    let bytes = largest_share_push().encode().unwrap();
+    let mut largest = largest_share_push();
+    let mut bytes = largest.encode().unwrap();
     assert_eq!(bytes.len(), limit);
     assert!(matches!(
         Message::decode(&bytes),
         Ok(Message::SharePush { .. })
     ));
+    let Message::SharePush { reward_append, .. } = &mut largest else {
+        unreachable!()
+    };
+    let mut oversized_append = reward_append.bytes.to_vec();
+    oversized_append.push(0);
+    reward_append.bytes = oversized_append.into();
+    assert!(largest.validate_request().is_err());
+    assert!(largest.encode().is_err());
+    bytes.push(0);
+    assert!(Message::decode(&bytes).is_err());
+}
 
-    // Construct the oversized frame directly so the receiver is tested even
-    // when the sender rejects it before encoding.
+#[test]
+fn share_push_rejects_invalid_framing_and_mismatched_keys() {
+    let message = share_push_fixture(0, 16);
     let Message::SharePush {
-        tips,
         core,
         finder,
         reward_append,
-    } = share_push_fixture(128, 0)
+        ..
+    } = &message
     else {
         unreachable!();
     };
-    let mut oversized = vec![11, tips.len() as u8];
-    oversized.extend(tips.iter().flatten());
-    for object in [&core, &finder, &reward_append] {
-        oversized.extend(key_bytes(object.key));
-        oversized.extend((object.bytes.len() as u32).to_be_bytes());
-        oversized.extend(object.bytes.iter());
+    let bytes = message.encode().unwrap();
+    let core_offset = 2 + 32;
+    let finder_offset = core_offset + OBJECT_LENGTH_BYTES + core.bytes.len();
+    for (offset, value) in [(1, 0), (1, (MAX_TIPS + 1) as u8), (2, bytes[2] ^ 1)] {
+        let mut invalid = bytes.clone();
+        invalid[offset] = value;
+        assert!(Message::decode(&invalid).is_err(), "byte {offset}");
     }
-    assert!(oversized.len() > limit);
-    assert!(Message::decode(&oversized).is_err());
+    for (offset, kind) in [(core_offset, Kind::Core), (finder_offset, Kind::Finder)] {
+        let mut invalid = bytes.clone();
+        invalid[offset..offset + 4].copy_from_slice(&((kind.ceiling() + 1) as u32).to_be_bytes());
+        assert!(Message::decode(&invalid).is_err());
+    }
+    let mut invalid = bytes.clone();
+    invalid[core_offset..core_offset + 4]
+        .copy_from_slice(&((core.bytes.len() + 1) as u32).to_be_bytes());
+    assert!(Message::decode(&invalid).is_err());
+    assert!(Message::decode(&bytes[..finder_offset + 3]).is_err());
+
+    for kind in [Kind::Core, Kind::Finder, Kind::RewardAppend] {
+        let mut bad = share_push_fixture(0, 16);
+        let Message::SharePush {
+            core,
+            finder,
+            reward_append,
+            ..
+        } = &mut bad
+        else {
+            unreachable!()
+        };
+        let object = match kind {
+            Kind::Core => core,
+            Kind::Finder => finder,
+            Kind::RewardAppend => reward_append,
+            _ => unreachable!(),
+        };
+        object.key.id[0] ^= 1;
+        assert!(bad.validate_request().is_err());
+        assert!(bad.encode().is_err());
+    }
+
+    // Payload identity verification stays in peer staging, not the socket reader.
+    let mut mutated = bytes;
+    let finder_payload = finder_offset + OBJECT_LENGTH_BYTES;
+    let append_offset = finder_payload + finder.bytes.len();
+    mutated[finder_payload + 4] ^= 1;
+    mutated[append_offset] ^= 1;
+    let Message::SharePush {
+        finder: got_finder,
+        reward_append: got_append,
+        ..
+    } = Message::decode(&mutated).unwrap()
+    else {
+        panic!("expected share push")
+    };
+    for (got, sent) in [(&got_finder, finder), (&got_append, reward_append)] {
+        assert_eq!(got.key, sent.key);
+        assert!(Key::checked(got.key.kind, got.key.id, &got.bytes).is_err());
+    }
 }
 
 #[test]
@@ -237,9 +305,11 @@ fn lineage_reply_accepts_only_a_linked_prefix_from_the_requested_core() {
         Message::Tips(vec![grandchild.key.id]),
     ] {
         let bytes = reply.encode().unwrap();
-        assert!(request.accepts_tag(bytes[0]));
         assert!(bytes.len() <= request.response_ceiling().unwrap());
-        Message::decode(&bytes).unwrap().validate_reply(&request).unwrap();
+        Message::decode(&bytes)
+            .unwrap()
+            .validate_reply(&request)
+            .unwrap();
     }
     for reply in [
         reply(vec![grandchild.clone()], vec![]),
@@ -271,7 +341,6 @@ fn lineage_reply_accepts_only_a_linked_prefix_from_the_requested_core() {
     let request = Message::GetLineage(ancestry[0].key.id);
     let batch = super::super::serve_lineage(&StoredCores(&ancestry), ancestry[0].key.id).unwrap();
     let bytes = batch.encode().unwrap();
-    assert!(request.accepts_tag(bytes[0]));
     assert_eq!(
         bytes,
         reply(ancestry[..LINEAGE_CORES].to_vec(), vec![])
@@ -283,7 +352,9 @@ fn lineage_reply_accepts_only_a_linked_prefix_from_the_requested_core() {
         .unwrap()
         .validate_reply(&request)
         .unwrap();
-    assert!(reply(ancestry.clone(), vec![]).validate_reply(&request).is_err());
+    assert!(reply(ancestry.clone(), vec![])
+        .validate_reply(&request)
+        .is_err());
     let root = ancestry.len() - 1;
     let request = Message::GetContinuation(vec![ancestry[root].key.id]);
     let first = root - CONTINUATION_CORES;
@@ -344,10 +415,11 @@ fn deterministic_wire_fuzz_never_panics_or_accepts_trailing_bytes() {
 }
 
 #[test]
-fn request_size_matches_wire_encoding_for_all_request_variants() {
+fn validate_request_checks_roles_and_list_bounds() {
     for message in [
         Message::Heads,
         Message::Peers(1234),
+        Message::Peers(0),
         Message::Notice(vec![[1; 32]; MAX_TIPS]),
         Message::GetLineage([1; 32]),
         Message::GetContinuation((0..CONTINUATION_PARENTS).map(|n| [n as u8; 32]).collect()),
@@ -356,10 +428,77 @@ fn request_size_matches_wire_encoding_for_all_request_variants() {
                 .map(|n| Key::new(Kind::CouponPage, [n as u8; 32]))
                 .collect(),
         ),
+        share_push_fixture(0, 16),
     ] {
-        assert_eq!(
-            message.request_size().unwrap(),
-            message.encode().unwrap().len()
-        );
+        message.validate_request().unwrap();
+        Message::decode(&message.encode().unwrap())
+            .unwrap()
+            .validate_request()
+            .unwrap();
+    }
+    let key = Key::new(Kind::CouponPage, [0; 32]);
+    for message in [
+        Message::Tips(vec![]),
+        Message::Addresses(vec![]),
+        Message::Ack,
+        Message::Busy,
+        Message::Reply {
+            objects: vec![],
+            missing: vec![],
+            deferred: vec![],
+        },
+        Message::Notice(vec![[1; 32]; MAX_TIPS + 1]),
+        Message::Get(
+            (0..=REQUEST_KEYS)
+                .map(|n| Key::new(Kind::CouponPage, [n as u8; 32]))
+                .collect(),
+        ),
+        Message::Get(vec![key, key]),
+    ] {
+        assert!(message.validate_request().is_err());
+    }
+}
+
+#[test]
+fn addresses_use_canonical_binary_entries() {
+    use std::net::SocketAddrV6;
+
+    let ipv4: SocketAddr = "192.0.2.1:3417".parse().unwrap();
+    let ipv6: SocketAddr = "[2001:db8::1]:3417".parse().unwrap();
+    let mapped: SocketAddr = "[::ffff:192.0.2.1]:3417".parse().unwrap();
+    let scoped = SocketAddrV6::new("2001:db8::1".parse().unwrap(), 3417, 1, 2).into();
+    let bytes = Message::Addresses(vec![ipv4, ipv6]).encode().unwrap();
+    assert_eq!(
+        bytes,
+        Message::Addresses(vec![mapped, scoped]).encode().unwrap()
+    );
+    let decoded = Message::decode(&bytes).unwrap();
+    assert!(matches!(&decoded, Message::Addresses(addresses) if *addresses == [ipv4, ipv6]));
+    decoded.validate_reply(&Message::Peers(0)).unwrap();
+    let ceiling = Message::Peers(0).response_ceiling().unwrap();
+    assert_eq!(
+        Message::Addresses(vec![ipv6; MAX_PEER_ADDRESSES])
+            .encode()
+            .unwrap()
+            .len(),
+        ceiling
+    );
+
+    let mut mapped_wire = vec![7, 1, 6];
+    mapped_wire.extend("::ffff:192.0.2.1".parse::<Ipv6Addr>().unwrap().octets());
+    mapped_wire.extend([0, 1]);
+    for invalid in [
+        mapped_wire,
+        vec![7, 1, 5, 192, 0, 2, 1, 0, 1],
+        vec![7, 1, 4, 192, 0, 2, 1, 0],
+        vec![7, 1, 4, 192, 0, 2, 1, 0, 0],
+        vec![7, (MAX_PEER_ADDRESSES + 1) as u8],
+    ] {
+        assert!(Message::decode(&invalid).is_err());
+    }
+    for address in ["192.0.2.1:0", "[2001:db8::1]:0"] {
+        assert!(Message::Addresses(vec![address.parse().unwrap()])
+            .encode()
+            .is_err());
     }
 }

@@ -4,7 +4,10 @@ use crate::{
     storage::Object,
     Error, Result,
 };
-use std::{collections::BTreeSet, net::SocketAddr};
+use std::{
+    collections::BTreeSet,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+};
 pub(super) const FRAME: usize = 16 * 1024 * 1024;
 pub(super) const REPLY_HEADER_BYTES: usize = 4;
 const KEY_BYTES: usize = 33;
@@ -82,6 +85,10 @@ fn key_bytes(key: Key) -> [u8; KEY_BYTES] {
     bytes
 }
 
+pub(super) fn share_push_overhead(tips: usize) -> usize {
+    2 + tips * 32 + 2 * OBJECT_LENGTH_BYTES
+}
+
 fn share_push_size(tips: &[Id], core: &Object, finder: &Object, append: &Object) -> Result<usize> {
     if !(1..=MAX_TIPS).contains(&tips.len())
         || core.key != Key::new(Kind::Core, tips[0])
@@ -90,15 +97,22 @@ fn share_push_size(tips: &[Id], core: &Object, finder: &Object, append: &Object)
     {
         return Err(Error::Invalid("share push keys or tips"));
     }
-    let mut size = 2 + tips.len() * 32;
+    let mut size = share_push_overhead(tips.len());
     for object in [core, finder, append] {
         if object.bytes.len() > object.key.kind.ceiling() {
             return Err(Error::Invalid("object frame ceiling"));
         }
-        size += OBJECT_HEADER_BYTES + object.bytes.len();
+        size += object.bytes.len();
     }
     if size > super::transport::CONTROL {
         return Err(Error::Capacity("share push frame"));
+    }
+    let decoded: Core = decode(&core.bytes)?;
+    if decoded.work_id() != tips[0]
+        || finder.key != Key::new(Kind::Finder, decoded.job.finder_reward)
+        || append.key != Key::new(Kind::RewardAppend, decoded.job.reward_append)
+    {
+        return Err(Error::Invalid("share push keys"));
     }
     Ok(size)
 }
@@ -222,6 +236,13 @@ impl<'a> Reader<'a> {
             bytes: self.take(size)?.into(),
         })
     }
+    fn sized_payload(&mut self, kind: Kind) -> Result<&'a [u8]> {
+        let size = u32::from_be_bytes(self.take(OBJECT_LENGTH_BYTES)?.try_into().unwrap()) as usize;
+        if size > kind.ceiling() {
+            return Err(Error::Invalid("object frame ceiling"));
+        }
+        self.take(size)
+    }
 }
 impl Message {
     pub(super) fn reply_frame(&self) -> Result<Option<ReplyFrame<'_>>> {
@@ -254,12 +275,21 @@ impl Message {
                 }
                 out.extend([7, addresses.len() as u8]);
                 for address in addresses {
-                    let text = address.to_string();
-                    if text.len() > 64 {
-                        return Err(Error::Invalid("peer address"));
+                    let address = super::normalize(*address);
+                    if address.port() == 0 {
+                        return Err(Error::Invalid("peer address port"));
                     }
-                    out.push(text.len() as u8);
-                    out.extend(text.as_bytes());
+                    match address.ip() {
+                        IpAddr::V4(ip) => {
+                            out.push(4);
+                            out.extend(ip.octets());
+                        }
+                        IpAddr::V6(ip) => {
+                            out.push(6);
+                            out.extend(ip.octets());
+                        }
+                    }
+                    out.extend(address.port().to_be_bytes());
                 }
             }
             Self::Tips(ids) | Self::Notice(ids) => {
@@ -275,12 +305,7 @@ impl Message {
                 }
             }
             Self::Get(keys) => {
-                if keys.iter().copied().collect::<BTreeSet<_>>().len() != keys.len() {
-                    return Err(Error::Invalid("duplicate request key"));
-                }
-                if keys.len() > REQUEST_KEYS {
-                    return Err(Error::Capacity("key list"));
-                }
+                check_request_keys(keys)?;
                 out.extend([2, keys.len() as u8]);
                 for key in keys {
                     out.extend(key_bytes(*key));
@@ -292,7 +317,7 @@ impl Message {
             }
             Self::GetContinuation(parents) => {
                 check_continuation_parents(parents)?;
-                out.extend([11, parents.len() as u8]);
+                out.extend([5, parents.len() as u8]);
                 for id in parents {
                     out.extend(id);
                 }
@@ -308,11 +333,11 @@ impl Message {
                 for tip in tips {
                     out.extend(tip);
                 }
-                for object in [core, finder, reward_append] {
-                    out.extend(key_bytes(object.key));
+                for object in [core, finder] {
                     out.extend((object.bytes.len() as u32).to_be_bytes());
                     out.extend_from_slice(&object.bytes);
                 }
+                out.extend_from_slice(&reward_append.bytes);
             }
             Self::Reply { .. } => unreachable!("reply encoded above"),
             Self::Ack => out.push(9),
@@ -339,18 +364,22 @@ impl Message {
                 }
                 let mut addresses = Vec::new();
                 for _ in 0..count {
-                    let len = r.byte()? as usize;
-                    if len > 64 {
-                        return Err(Error::Invalid("peer address length"));
+                    let ip = match r.byte()? {
+                        4 => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(r.take(4)?).unwrap())),
+                        6 => {
+                            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(r.take(16)?).unwrap());
+                            if ip.to_ipv4_mapped().is_some() {
+                                return Err(Error::Invalid("mapped IPv6 peer address"));
+                            }
+                            IpAddr::V6(ip)
+                        }
+                        _ => return Err(Error::Invalid("peer address family")),
+                    };
+                    let port = u16::from_be_bytes(r.take(2)?.try_into().unwrap());
+                    if port == 0 {
+                        return Err(Error::Invalid("peer address port"));
                     }
-                    let text = std::str::from_utf8(r.take(len)?)
-                        .map_err(|_| Error::Invalid("peer address text"))?;
-                    let address: SocketAddr =
-                        text.parse().map_err(|_| Error::Invalid("peer address"))?;
-                    if address.to_string() != text {
-                        return Err(Error::Invalid("peer address alias"));
-                    }
-                    addresses.push(address);
+                    addresses.push(SocketAddr::new(ip, port));
                 }
                 Self::Addresses(addresses)
             }
@@ -378,9 +407,7 @@ impl Message {
                 for _ in 0..n {
                     keys.push(r.key()?);
                 }
-                if keys.iter().copied().collect::<BTreeSet<_>>().len() != keys.len() {
-                    return Err(Error::Invalid("duplicate request key"));
-                }
+                check_request_keys(&keys)?;
                 Self::Get(keys)
             }
             3 => {
@@ -404,34 +431,50 @@ impl Message {
                 }
             }
             4 => Self::GetLineage(r.id()?),
+            5 => {
+                let count = usize::from(r.byte()?);
+                if !(1..=CONTINUATION_PARENTS).contains(&count) {
+                    return Err(Error::Invalid("continuation locator count"));
+                }
+                let parents = (0..count).map(|_| r.id()).collect::<Result<Vec<_>>>()?;
+                check_continuation_parents(&parents)?;
+                Self::GetContinuation(parents)
+            }
             9 => Self::Ack,
             10 => Self::Busy,
             11 => {
+                if bytes.len() > super::transport::CONTROL {
+                    return Err(Error::Invalid("share push frame"));
+                }
                 let count = usize::from(r.byte()?);
-                // The legacy bulk locator uses the same tag but has no
-                // object fields. The codec also checks the stream role.
-                if bytes.len() == 2 + count * 32 {
-                    if !(1..=CONTINUATION_PARENTS).contains(&count) {
-                        return Err(Error::Invalid("continuation locator count"));
-                    }
-                    let parents = (0..count).map(|_| r.id()).collect::<Result<Vec<_>>>()?;
-                    check_continuation_parents(&parents)?;
-                    Self::GetContinuation(parents)
-                } else {
-                    if !(1..=MAX_TIPS).contains(&count) || bytes.len() > super::transport::CONTROL {
-                        return Err(Error::Invalid("share push frame"));
-                    }
-                    let tips = (0..count).map(|_| r.id()).collect::<Result<Vec<_>>>()?;
-                    let core = r.object()?;
-                    let finder = r.object()?;
-                    let reward_append = r.object()?;
-                    share_push_size(&tips, &core, &finder, &reward_append)?;
-                    Self::SharePush {
-                        tips,
-                        core,
-                        finder,
-                        reward_append,
-                    }
+                if !(1..=MAX_TIPS).contains(&count) {
+                    return Err(Error::Invalid("share push tips"));
+                }
+                let tips = (0..count).map(|_| r.id()).collect::<Result<Vec<_>>>()?;
+                let core_bytes = r.sized_payload(Kind::Core)?;
+                let core: Core = decode(core_bytes)?;
+                if core.work_id() != tips[0] {
+                    return Err(Error::Invalid("pushed WorkID"));
+                }
+                let finder_bytes = r.sized_payload(Kind::Finder)?;
+                let append_len = bytes.len() - r.offset;
+                if append_len > Kind::RewardAppend.ceiling() {
+                    return Err(Error::Invalid("object frame ceiling"));
+                }
+                Self::SharePush {
+                    core: Object {
+                        key: Key::new(Kind::Core, tips[0]),
+                        bytes: core_bytes.into(),
+                    },
+                    finder: Object {
+                        key: Key::new(Kind::Finder, core.job.finder_reward),
+                        bytes: finder_bytes.into(),
+                    },
+                    reward_append: Object {
+                        key: Key::new(Kind::RewardAppend, core.job.reward_append),
+                        bytes: r.take(append_len)?.into(),
+                    },
+                    tips,
                 }
             }
             _ => return Err(Error::Invalid("message tag")),
@@ -534,32 +577,25 @@ impl Message {
             _ => Err(Error::Invalid("unexpected message role")),
         }
     }
-    /// Exact body size for the bounded request variants; no payload copy is
-    /// needed while accounting for a request retained alongside its reply.
-    pub(super) fn request_size(&self) -> Result<usize> {
+    pub(super) fn validate_request(&self) -> Result<()> {
         match self {
-            Self::Heads => Ok(1),
-            Self::Peers(_) => Ok(3),
-            Self::Notice(ids) if ids.len() <= MAX_TIPS => Ok(2 + ids.len() * 32),
+            Self::Heads | Self::Peers(_) | Self::GetLineage(_) => Ok(()),
+            Self::Notice(ids) if ids.len() <= MAX_TIPS => Ok(()),
             Self::SharePush {
                 tips,
                 core,
                 finder,
                 reward_append,
-            } => share_push_size(tips, core, finder, reward_append),
-            Self::Get(keys) if keys.len() <= REQUEST_KEYS => Ok(2 + keys.len() * 33),
-            Self::GetLineage(_) => Ok(33),
-            Self::GetContinuation(parents) => {
-                check_continuation_parents(parents)?;
-                Ok(2 + 32 * parents.len())
-            }
+            } => share_push_size(tips, core, finder, reward_append).map(|_| ()),
+            Self::Get(keys) => check_request_keys(keys),
+            Self::GetContinuation(parents) => check_continuation_parents(parents),
             _ => Err(Error::Invalid("not an RPC request")),
         }
     }
     pub(super) fn response_ceiling(&self) -> Result<usize> {
         Ok(match self {
             Self::Heads => 2 + MAX_TIPS * 32,
-            Self::Peers(_) => 2 + MAX_PEER_ADDRESSES * 65,
+            Self::Peers(_) => 2 + MAX_PEER_ADDRESSES * 19,
             Self::Notice(_) | Self::SharePush { .. } => 1,
             Self::Get(keys) => get_reply_ceiling(keys)?,
             Self::GetLineage(_) => LINEAGE_REPLY_BYTES,
@@ -569,26 +605,22 @@ impl Message {
             _ => return Err(Error::Invalid("request role")),
         })
     }
-    pub(super) fn accepts_tag(&self, tag: u8) -> bool {
-        tag == 10
-            || matches!(
-                (self, tag),
-                (Self::Heads, 1)
-                    | (Self::GetContinuation(_), 1)
-                    | (Self::Peers(_), 7)
-                    | (
-                        Self::Get(_) | Self::GetLineage(_) | Self::GetContinuation(_),
-                        3
-                    )
-                    | (Self::Notice(_) | Self::SharePush { .. }, 9)
-            )
-    }
     pub(super) fn is_bulk(&self) -> bool {
         matches!(
             self,
             Self::Get(_) | Self::GetLineage(_) | Self::GetContinuation(_)
         )
     }
+}
+
+fn check_request_keys(keys: &[Key]) -> Result<()> {
+    if keys.len() > REQUEST_KEYS {
+        return Err(Error::Capacity("key list"));
+    }
+    if keys.iter().collect::<BTreeSet<_>>().len() != keys.len() {
+        return Err(Error::Invalid("duplicate request key"));
+    }
+    Ok(())
 }
 
 fn check_continuation_parents(parents: &[Id]) -> Result<()> {

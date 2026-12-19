@@ -115,13 +115,8 @@ impl Node {
         }
         self.check_low_priority_push(core.key.id, priority)?;
         self.check_push_space()?;
-        let decoded: Core = decode(&core.bytes)?;
-        let job = decoded.job;
-        if finder.key != Key::new(Kind::Finder, job.finder_reward)
-            || reward_append.key != Key::new(Kind::RewardAppend, job.reward_append)
-        {
-            return Err(Error::Invalid("pushed reward keys"));
-        }
+        // The wire decoder derives the reward keys from the core's job.
+        // Stage::run checks their content identities alongside the core.
         self.prepare_peer_stage(vec![core, finder, reward_append], true, priority)
             .map(Some)
     }
