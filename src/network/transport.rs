@@ -387,7 +387,8 @@ impl Server {
         let mut verified = false;
         loop {
             let outcome =
-                acquire_turns_async(&mut session, peer, &self.node, stop, &self.data).await;
+                acquire_turns_async(&mut session, peer, &self.node, stop, &self.data, &self.bans)
+                    .await;
             // Request failures must close the socket, including a queue failure
             // after the sole response slot was allocated.
             if peer.pending.lock().unwrap().is_some() {

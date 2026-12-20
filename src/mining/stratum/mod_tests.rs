@@ -367,3 +367,24 @@ async fn per_connection_vardiff_and_worker_telemetry_isolate_fast_and_slow_rigs(
     fast_task.await.unwrap().unwrap();
     slow_task.await.unwrap().unwrap();
 }
+
+#[test]
+fn estimated_gps_uses_exact_bucket_span() {
+    let origin = Instant::now();
+    let mut work = [WorkBucket::default(); GPS_BUCKETS];
+    let mut recorded = 0;
+    for millis in [
+        0, 15_000, 299_000, 300_000, 301_000, 314_000, 314_500, 315_000, 900_000,
+    ] {
+        let half_seconds = millis / 500;
+        for half_second in recorded..half_seconds {
+            record_work(&mut work, half_second / 2, 1, 42);
+        }
+        recorded = half_seconds;
+        let expected = if millis == 0 { 0.0 } else { 84.0 };
+        let now = origin + Duration::from_millis(millis);
+        for window in [GPS_5M, GPS_15M] {
+            assert_eq!(estimated_gps(&work, now, origin, window), expected);
+        }
+    }
+}

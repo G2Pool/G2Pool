@@ -712,12 +712,18 @@ fn run_node(
         .map_err(|_| Error::Capacity("another node owns this data directory"))?;
     let services = service_runtime(config.network)?;
     let mut runtime = Runtime::new(shutdown);
-    let result = services.block_on(async {
+    let (result, async_result) = services.block_on(async {
         let result = run_services(config, reporting, &mut runtime, stop_rx).await;
-        result.and(runtime.finish().await)
+        (result, runtime.finish().await)
     });
     services.shutdown_timeout(Duration::from_secs(5));
-    result.and(runtime.finish_native())
+    let native_result = runtime.finish_native();
+    let service_failed = result?;
+    async_result.and(native_result)?;
+    if service_failed {
+        return Err(Error::Invalid("runtime service stopped unexpectedly"));
+    }
+    Ok(())
 }
 
 async fn run_services(
@@ -725,7 +731,7 @@ async fn run_services(
     reporting: Arc<crate::status::reporting::Reporting>,
     runtime: &mut Runtime,
     mut stop_rx: watch::Receiver<bool>,
-) -> Result<()> {
+) -> Result<bool> {
     let stop = runtime.shutdown.stop.clone();
     let handle = Handle::current();
     let pool_api = config.pool_api.map(TcpListener::bind).transpose()?;
@@ -792,7 +798,7 @@ async fn run_services(
     global::init_global_future_time_limit(native.future_time_limit);
     let channel = tokio::sync::mpsc::channel(1);
     if stop.load(Ordering::Acquire) {
-        return Ok(());
+        return Ok(false);
     }
     reporting.phase("Starting embedded Grin node");
     // Grin binds listeners on detached threads and reports failures there.
@@ -813,7 +819,7 @@ async fn run_services(
         DirectNodeClient::new(chain.clone(), transaction_pool.clone(), stop.clone());
     runtime.server = Some(grin);
     if stop.load(Ordering::Acquire) {
-        return Ok(());
+        return Ok(false);
     }
     reporting.phase("Opening pool and wallet");
     let genesis = native::hash_bytes(chain.genesis().hash());
@@ -1128,10 +1134,7 @@ async fn run_services(
         }?;
     }
     reporting.phase("Stopping runtime services");
-    if service_failed {
-        return Err(Error::Invalid("runtime service stopped unexpectedly"));
-    }
-    Ok(())
+    Ok(service_failed)
 }
 
 #[cfg(test)]

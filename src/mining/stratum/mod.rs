@@ -77,18 +77,18 @@ fn estimated_gps(
 ) -> f64 {
     let elapsed = now.duration_since(origin);
     let now_bucket = elapsed.as_secs() / BUCKET_SECS;
+    let buckets = window_secs / BUCKET_SECS;
     let graphs = work
         .iter()
-        .filter(|bucket| now_bucket.saturating_sub(bucket.index) < window_secs / BUCKET_SECS)
+        .filter(|bucket| now_bucket.saturating_sub(bucket.index) < buckets)
         .map(|bucket| bucket.graphs as f64)
         .sum::<f64>();
     if graphs == 0.0 {
         return 0.0;
     }
-    graphs
-        / elapsed
-            .as_secs_f64()
-            .clamp(BUCKET_SECS as f64, window_secs as f64)
+    let oldest = now_bucket.saturating_sub(buckets - 1);
+    let span = elapsed.as_secs_f64() - (oldest * BUCKET_SECS) as f64;
+    graphs / span.max(BUCKET_SECS as f64)
 }
 
 struct ShareTotals {

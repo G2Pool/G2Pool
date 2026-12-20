@@ -144,7 +144,7 @@ Common verified prefixes cancel out when comparing two forks, and exact ties bre
 
 To target one share every 10 seconds, G2Pool estimates the work rate from up to 2,160 recent receipts, including uncles. Sampling finishes the last primary share and its uncles together, so a sample can contain up to 2,168 receipts. The estimate uses elapsed time and cumulative work between approximately the 10th and 90th timestamp percentiles.
 
-An empty pool starts with a root job at `ceil(native_difficulty / 4096)`, floored at Grin's graph weight. When the pool has been idle for at least six Grin blocks, the starting difficulty halves for each full six-block interval, subject to the same graph-weight floor. The peer admission difficulty threshold also decays during inactivity.
+An empty pool starts with a root job at `ceil(native_difficulty / 4096)`, floored at Grin's graph weight. When the pool has been idle for at least six Grin blocks, the starting difficulty halves for each full six-block interval, subject to the same graph-weight floor.
 
 ## 9. How a G2Pool node runs end-to-end
 
@@ -153,7 +153,7 @@ A single `g2pool` binary runs four tightly integrated components together: an em
 - Your Grin seed derives both the Grin wallet keys and the G2Pool account key. The wallet pre-generates its 108-coupon catalogue and replaces used slots as needed. It renews the catalogue as its epoch ages. The wallet worker refreshes against the embedded Grin chain. With a canonical scan checkpoint and no pending transactions, it can scan just the newly added blocks. A reorganization triggers reconciliation of spent outputs and pending sends.
 - A new node validates the shares, catalogues, and coupon pages needed for branch selection and payouts using its own Grin chain. It learns candidate tips from peers and publishes jobs after the embedded Grin node synchronizes and G2Pool finishes preparing work.
 - **Sharechain identity:** Each pool's `pool_id` is derived from its consensus version, pool key, and Grin genesis hash. Peers verify `pool_id` during the TCP handshake so nodes with mismatched consensus rules, pool keys, or Grin chains cannot mix sharechains, while TCP wire framing (`G2P1`) and the local LMDB storage format remain independent.
-- Pool peers speak over framed TCP. Control frames take priority when choosing the next frame to write. A bulk frame already being written finishes first. New shares whose compact proof fits in a small control frame can be pushed directly to peers.
+- Pool peers communicate over framed TCP. They announce new tips in `Notice` frames and fetch missing objects with `Get` and `GetLineage` requests.
 - Each share refers to a specific Grin block hash. After a reorganization, G2Pool selects work against the new canonical chain and updates Stratum jobs once the new view is ready.
 - The sharechain uses a local LMDB database with a configurable size budget of 2 GiB by default. Garbage collection prunes older objects, subject to the history and references the node still needs.
 
