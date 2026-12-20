@@ -21,7 +21,10 @@ pub fn run(data: &std::path::Path) -> Result<String> {
     ctrlc::set_handler(move || signal.store(true, Ordering::Release))
         .map_err(|error| Error::Message(error.to_string()))?;
     let input = Input::new();
-    let mut value = call(data, Command::Withdraw { amount: None }, &cancelled, None)?;
+    let mut value = match call(data, Command::Withdraw { amount: None }, &cancelled, None) {
+        Err(Error::Cancelled) => return Ok("Withdrawal cancelled.".into()),
+        result => result?,
+    };
     if matches!(value, WithdrawalResult::Completed) {
         return Ok(
             "Withdrawal finalized and saved. G2Pool will retry broadcast until confirmed.".into(),
@@ -38,14 +41,20 @@ pub fn run(data: &std::path::Path) -> Result<String> {
                 Err(error) => println!("{error}"),
             }
         };
-        value = call(
+        value = match call(
             data,
             Command::Withdraw {
                 amount: Some(amount),
             },
             &cancelled,
             None,
-        )?;
+        )? {
+            WithdrawalResult::Cancelled => return Ok("Withdrawal cancelled.".into()),
+            WithdrawalResult::NoPendingWithdrawal => {
+                return Ok("No pending unsigned withdrawal to cancel.".into());
+            }
+            value => value,
+        };
     }
     let WithdrawalResult::AwaitingResponse {
         id,
@@ -128,29 +137,37 @@ fn call(
     cancelled: &AtomicBool,
     expected_id: Option<&str>,
 ) -> Result<WithdrawalResult> {
-    std::thread::scope(|scope| {
-        let (send, receive) = mpsc::sync_channel(1);
-        scope.spawn(move || {
-            let _ = send.send(control::call(data, command));
-        });
-        let response = if let Some(response) = wait(&receive, cancelled)? {
-            response?
-        } else {
-            let result = response_value(control::call(
-                data,
-                Command::CancelWithdrawal {
-                    id: expected_id.map(str::to_owned),
-                },
-            )?)?;
-            if matches!(result, WithdrawalResult::Cancelled) {
-                return Err(Error::Cancelled);
-            }
-            receive
-                .recv()
-                .map_err(|_| Error::Message("withdrawal connection stopped".into()))??
-        };
-        response_value(response)
-    })
+    let resume = matches!(command, Command::Withdraw { amount: None });
+    let (send, receive) = mpsc::sync_channel(1);
+    let path = data.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = send.send(control::call(&path, command));
+    });
+    let received = match wait(&receive, cancelled)? {
+        Some(response) if !cancelled.load(Ordering::Acquire) => return response_value(response?),
+        received => received,
+    };
+    if resume {
+        return Err(Error::Cancelled);
+    }
+    let cancel = |id| {
+        response_value(control::call(data, Command::CancelWithdrawal { id: Some(id) })?)
+    };
+    if expected_id
+        .is_some_and(|id| matches!(cancel(id.to_owned()), Ok(WithdrawalResult::Cancelled)))
+    {
+        return Err(Error::Cancelled);
+    }
+    let response = match received {
+        Some(response) => response,
+        None => receive
+            .recv()
+            .map_err(|_| Error::Message("withdrawal connection stopped".into()))?,
+    };
+    match response_value(response?)? {
+        WithdrawalResult::AwaitingResponse { id, .. } if expected_id.is_none() => cancel(id),
+        result => Ok(result),
+    }
 }
 
 fn prompt(text: &str) -> Result<()> {

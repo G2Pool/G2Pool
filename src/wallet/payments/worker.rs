@@ -94,14 +94,14 @@ fn run(
     let mut refresh_retry = Instant::now();
     let mut rebroadcast_retry = None;
     let mut last_failure = None;
-    let mut publish = |state, error: Option<String>| -> Result<()> {
+    let publish = |state, error: Option<String>, last_failure: &mut Option<String>| -> Result<()> {
         if let Some(error) = &error {
             if last_failure.as_ref() != Some(error) {
                 log::warn!("wallet service: {error}");
             }
-            last_failure = Some(error.clone());
+            *last_failure = Some(error.clone());
         } else if state == "ready" {
-            last_failure = None;
+            *last_failure = None;
         }
         *snapshot
             .write()
@@ -118,18 +118,18 @@ fn run(
         let now = Instant::now();
         let refreshed = if head.is_none() {
             if last_head.is_some() {
-                publish("refreshing", None)?;
+                publish("refreshing", None, &mut last_failure)?;
             }
             last_head = None;
             rebroadcast_retry = None;
             false
         } else if head != last_head && now >= refresh_retry {
             last_head = None;
-            publish("refreshing", None)?;
+            publish("refreshing", None, &mut last_failure)?;
             match payments.refresh(&chain) {
                 Ok(()) => true,
                 Err(error) => {
-                    publish("unavailable", Some(error.to_string()))?;
+                    publish("unavailable", Some(error.to_string()), &mut last_failure)?;
                     refresh_retry = Instant::now() + Duration::from_secs(1);
                     false
                 }
@@ -154,6 +154,7 @@ fn run(
                 publish(
                     "ready",
                     failure.map(|(error, _)| format!("transaction rebroadcast: {error}")),
+                    &mut last_failure,
                 )?;
                 last_head = head;
             }
@@ -163,6 +164,10 @@ fn run(
                 let mutating = matches!(
                     request.action,
                     WorkerAction::Offer(_) | WorkerAction::Finalize(_) | WorkerAction::Cancel(_)
+                );
+                let recheck_rebroadcast = matches!(
+                    request.action,
+                    WorkerAction::Finalize(_) | WorkerAction::Resume
                 );
                 let result = (|| {
                     if !matches!(request.action, WorkerAction::Cancel(_)) {
@@ -194,9 +199,18 @@ fn run(
                             | WithdrawalResult::Cancelled)
                     )
                 {
-                    publish("refreshing", None)?;
-                    last_head = None;
-                    rebroadcast_retry = None;
+                    if last_head.is_some() {
+                        if recheck_rebroadcast
+                            || rebroadcast_retry.is_some()
+                            || last_failure.is_some()
+                        {
+                            rebroadcast_retry = Some(Instant::now());
+                        }
+                        publish("ready", last_failure.clone(), &mut last_failure)?;
+                    } else {
+                        publish("refreshing", None, &mut last_failure)?;
+                        rebroadcast_retry = None;
+                    }
                 }
                 let _ = request.reply.send(result);
             }
