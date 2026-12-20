@@ -435,17 +435,8 @@ impl Ranking {
             }
             if let Some(id) = self.pending.front().copied() {
                 if let Some(keys) = v.state.facts.completed.get(&id).cloned() {
-                    match v.require_keys(&keys) {
-                        // A winner from a reused certificate may now be on
-                        // the canonical chain, which supplies its body.
-                        Err(Error::Unavailable(key)) if key.kind == Kind::Transaction => {
-                            self.check_candidate(v, id)?;
-                        }
-                        result => {
-                            result?;
-                            v.compact_after_check(id);
-                        }
-                    }
+                    v.require_keys(&keys)?;
+                    v.compact_after_check(id);
                 } else {
                     self.check_candidate(v, id)?;
                 }
