@@ -364,6 +364,21 @@ impl Node {
         Ok(self.best.map_or(Parent::Root, Parent::Receipt))
     }
 
+    pub(super) fn ingress_floor(&self, head: &Anchor) -> u64 {
+        let low = self.profile.work_low(head.height);
+        if self.validation_anchor.as_ref() == Some(head)
+            && self
+                .best
+                .and_then(|tip| self.retained_scores.get(&tip))
+                .and_then(|score| score.at(low))
+                .is_some_and(|((work, _), _)| work > 0)
+        {
+            low
+        } else {
+            self.profile.finance_low(head.height)
+        }
+    }
+
     fn defers_head(&self, tip: Id) -> bool {
         let (Some(best), Some((anchor, _))) = (self.best, &self.warm) else {
             return false;

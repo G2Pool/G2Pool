@@ -457,15 +457,16 @@ impl Node {
             return Ok(None);
         }
         if !critical && origin.is_none() {
-            if self.best.is_some() && !self.tasks.contains_key(&tip) {
+            if !self.tasks.contains_key(&tip) {
                 match self.store.read(Key::new(Kind::Core, tip)) {
                     Ok(bytes) => {
                         if let Ok(core) = decode::<Core>(&bytes) {
                             let anchor = core.job.anchor;
-                            let work_low = self.profile.work_low(
-                                self.validation_anchor.as_ref().ok_or(Error::View)?.height,
-                            );
-                            if anchor.height < work_low {
+                            if anchor.height
+                                < self.ingress_floor(
+                                    self.validation_anchor.as_ref().ok_or(Error::View)?,
+                                )
+                            {
                                 return Ok(None);
                             }
                         }
@@ -764,7 +765,9 @@ impl Node {
         if !current || !self.pending_heads.contains(&item) {
             return match outcome {
                 Ok(progress) => Ok(progress),
-                Err(Error::View | Error::Expired) => Ok(EvaluationProgress::Pending),
+                Err(Error::View | Error::Expired | Error::CandidateRejected(_)) => {
+                    Ok(EvaluationProgress::Pending)
+                }
                 Err(error) => Err(error),
             };
         }
@@ -800,17 +803,14 @@ impl Node {
                 if self.tasks.contains_key(&tip) {
                     return Err(Error::View);
                 }
-                if self.best.is_some() {
-                    self.pending_heads.retain(|entry| *entry != item);
-                } else if let Parent::Receipt(parent) = self.store.parent_hint(tip)? {
-                    if let Some(entry) = self.pending_heads.iter_mut().find(|entry| **entry == item)
-                    {
-                        *entry = (origin, parent);
-                    }
-                } else {
-                    self.pending_heads.retain(|entry| *entry != item);
-                    self.retire_pending_origin(origin)?;
-                }
+                self.reject_pending_head(origin, tip)?;
+            }
+            Err(Error::CandidateRejected(reason)) => {
+                log::warn!(
+                    "persisted pool head {} rejected: {reason}",
+                    crate::objects::hex(&tip)
+                );
+                self.reject_pending_head(origin, tip)?;
             }
             Err(_) => {
                 self.pending_heads.retain(|entry| *entry != item);
@@ -828,9 +828,26 @@ impl Node {
         self.publish_snapshot()?;
         match outcome {
             Ok(progress) => Ok(progress),
-            Err(Error::View | Error::Expired) => Ok(EvaluationProgress::Pending),
+            Err(Error::View | Error::Expired | Error::CandidateRejected(_)) => {
+                Ok(EvaluationProgress::Pending)
+            }
             Err(error) => Err(error),
         }
+    }
+
+    fn reject_pending_head(&mut self, origin: Id, tip: Id) -> Result<()> {
+        let item = (origin, tip);
+        if self.best.is_some() {
+            self.pending_heads.retain(|entry| *entry != item);
+        } else if let Parent::Receipt(parent) = self.store.parent_hint(tip)? {
+            if let Some(entry) = self.pending_heads.iter_mut().find(|entry| **entry == item) {
+                *entry = (origin, parent);
+            }
+        } else {
+            self.pending_heads.retain(|entry| *entry != item);
+            self.retire_pending_origin(origin)?;
+        }
+        Ok(())
     }
 
     fn retire_pending_origin(&mut self, origin: Id) -> Result<()> {

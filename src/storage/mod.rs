@@ -214,6 +214,26 @@ fn verified_bytes(key: Key, value: &[u8]) -> Result<&[u8]> {
     Ok(bytes)
 }
 
+fn verify_core(work: Id, digest: Id, bytes: &[u8]) -> Result<Core> {
+    if physical_digest(bytes) != digest {
+        return Err(Error::Invalid("stored object digest"));
+    }
+    let core: Core = decode(bytes)?;
+    if core.work_id() != work {
+        return Err(Error::Invalid("object identity"));
+    }
+    Ok(core)
+}
+
+fn verify_object(key: Key, digest: Id, bytes: &[u8]) -> Result<()> {
+    if key.kind == Kind::Core {
+        verify_core(key.id, digest, bytes)?;
+    } else if hash(key.kind.domain(), bytes) != key.id {
+        return Err(Error::Invalid("stored object digest"));
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &Path, pool_id: Id, limits: StorageLimits) -> Result<Self> {
         if limits.bytes == 0 || limits.objects == 0 || limits.heads == 0 {
@@ -638,34 +658,19 @@ impl SnapshotReader {
     ) -> Result<(Arc<[u8]>, Id)> {
         let (digest, bytes) = self.get_object(tx, key)?;
         reserve(bytes.len())?;
-        if key.kind == Kind::Core {
-            if physical_digest(bytes) != digest {
-                return Err(Error::Invalid("stored object digest"));
-            }
-            Key::checked(key.kind, key.id, bytes)?;
-        } else if hash(key.kind.domain(), bytes) != key.id {
-            return Err(Error::Invalid("stored object digest"));
-        }
+        verify_object(key, digest, bytes)?;
         Ok((Arc::from(bytes), digest))
     }
     fn parent_hint(&self, tx: &RoTxn<'_>, work: Id) -> Result<Parent> {
-        let (bytes, _) = self.read_reserving(tx, Key::new(Kind::Core, work), |_| Ok(()))?;
-        Ok(decode::<Core>(&bytes)?.job.parent)
+        let (digest, bytes) = self.get_object(tx, Key::new(Kind::Core, work))?;
+        Ok(verify_core(work, digest, bytes)?.job.parent)
     }
     fn check_present(&self, tx: &RoTxn<'_>, key: Key, expected_digest: Option<Id>) -> Result<()> {
         let (digest, bytes) = self.get_object(tx, key)?;
         if expected_digest.is_some_and(|expected| expected != digest) {
             return Err(Error::Invalid("stored object digest"));
         }
-        if key.kind == Kind::Core {
-            if physical_digest(bytes) != digest {
-                return Err(Error::Invalid("stored object digest"));
-            }
-            Key::checked(key.kind, key.id, bytes)?;
-        } else if hash(key.kind.domain(), bytes) != key.id {
-            return Err(Error::Invalid("stored object digest"));
-        }
-        Ok(())
+        verify_object(key, digest, bytes)
     }
     pub(crate) fn used_bytes(&self) -> Result<u64> {
         let tx = self.env.read_txn()?;

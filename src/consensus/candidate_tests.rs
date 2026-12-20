@@ -258,10 +258,11 @@ fn losing_share_checks_nrd_against_its_native_parent() {
 #[test]
 fn mined_template_preserves_grin_kernels_with_shared_excess() {
     use crate::node::tests::{
-        mine_winning_template, native_block, native_reward_key, prepare_template, setup,
+        mine_winning_template, native_block, native_reward_key, prepare_template, rebind_template,
+        setup,
     };
     use grin_core::{
-        core::{transaction::aggregate, FeeFields, KernelFeatures, Weighting},
+        core::{transaction::aggregate, FeeFields, Inputs, KernelFeatures, Weighting},
         libtx::{build, tx_fee, ProofBuilder},
     };
     use grin_keychain::BlindingFactor;
@@ -327,6 +328,56 @@ fn mined_template_preserves_grin_kernels_with_shared_excess() {
         native::native_bytes(&reconstructed).unwrap(),
         native::native_bytes(&template.block).unwrap()
     );
+
+    node.chain
+        .process_block(reconstructed, grin_chain::Options::MINE)
+        .unwrap();
+    let view = node.view().unwrap();
+    let mut state = EvalState::default();
+    let mut validator = Validator::bounded(
+        &node.store,
+        &view,
+        node.limits.clone(),
+        node.cancel.clone(),
+        &mut state,
+    );
+    assert!(validator.full_check(tip).unwrap().is_none());
+    let tx_key = Key::new(Kind::Transaction, template.job.transaction_only);
+    assert!(validator.dependencies().unwrap().contains(&tx_key));
+
+    let mut tx = spend(2);
+    let mut template = prepare_template(&mut node, &signer, &payments, tx.clone()).unwrap();
+    // Change only the inputs so the reconstructed body still passes the append proof.
+    tx.body = tx.body.replace_inputs(Inputs::default());
+    let wrong_tx = Object::content(&TxOnly {
+        native: Blob(native::native_bytes(&tx).unwrap()),
+    })
+    .unwrap();
+    rebind_template(&node, &signer, &mut template, |template| {
+        template
+            .material
+            .retain(|object| object.key.kind != Kind::Transaction);
+        template.job.transaction_only = wrong_tx.key.id;
+        template.material.push(wrong_tx);
+    });
+    let (tip, objects) = mine_winning_template(&mut template);
+    node.store.stage_checked(&objects).unwrap();
+    node.chain
+        .process_block(template.block, grin_chain::Options::MINE)
+        .unwrap();
+    let view = node.view().unwrap();
+    let mut state = EvalState::default();
+    let mut validator = Validator::bounded(
+        &node.store,
+        &view,
+        node.limits.clone(),
+        node.cancel.clone(),
+        &mut state,
+    );
+    assert!(matches!(
+        validator.full_check(tip),
+        Err(Error::CandidateRejected("canonical native body"))
+    ));
 }
 
 #[test]

@@ -2,9 +2,8 @@ use super::*;
 
 #[test]
 fn speculative_tip_screening_precedes_peer_work_and_acquisition_pins() {
-    let objects = 300;
     let (mut donor, signer, payments, dir) = setup_with_difficulty(Some(1_024));
-    let (stale, _) = share(&mut donor, &signer, &payments);
+    let (stale, stale_job) = share(&mut donor, &signer, &payments);
     let stale_key = Key::new(Kind::Core, stale);
     let stale_core = Object::new(stale_key, donor.store.read(stale_key).unwrap()).unwrap();
     let mut receiver = Node::start(
@@ -14,7 +13,7 @@ fn speculative_tip_screening_precedes_peer_work_and_acquisition_pins() {
             &dir.path().join("screening-receiver"),
             donor.profile.pool_id,
             StorageLimits {
-                objects,
+                objects: 300,
                 ..StorageLimits::default()
             },
         )
@@ -23,62 +22,64 @@ fn speculative_tip_screening_precedes_peer_work_and_acquisition_pins() {
         synchronized(),
     )
     .unwrap();
-    receiver.profile.extend_finance_fixture(9);
-    let peer = "192.0.2.1:3417".parse().unwrap();
-    for i in 0..8 {
+    receiver.profile.extend_finance_fixture(70);
+    let (old_incumbent, _) = share_at(
+        &mut receiver,
+        &signer,
+        &payments,
+        Some(stale_job.job.timestamp + 1),
+    );
+    for i in 0..65 {
         let block = native_block(&donor, &donor.chain.head_header().unwrap(), 82_100 + i);
         donor
             .chain
             .process_block(block, grin_chain::Options::MINE)
             .unwrap();
     }
-    share(&mut receiver, &signer, &payments);
-    assert_eq!(receiver.view().unwrap().head.height, 8);
+    let head = receiver.view().unwrap().head;
+    let low = receiver.profile.work_low(head.height);
+    assert_eq!(head.height, 65);
+    assert_eq!(receiver.profile.finance_low(head.height), 0);
+    assert!(low > 0);
+    receiver.ensure_view().unwrap();
     let (_, stale_lease) = receiver
         .request_missing(
             stale,
-            peer,
+            "192.0.2.1:3417".parse().unwrap(),
             stale_key,
             &crate::network::download::Cooldowns::default(),
         )
         .unwrap()
         .unwrap();
-    let stale_stage = receiver
-        .prepare_staging(
+    let prepare_stale = |receiver: &Node| {
+        receiver.prepare_staging(
             vec![stale_core.clone()],
             StageOrigin::Download {
                 tip: stale,
                 lease: &stale_lease,
             },
         )
-        .unwrap()
-        .unwrap()
-        .run()
-        .unwrap();
-    let block = native_block(&donor, &donor.chain.head_header().unwrap(), 82_108);
-    donor
-        .chain
-        .process_block(block, grin_chain::Options::MINE)
-        .unwrap();
-    // The core passed verification on the previous view; it is now outside
-    // the ingress horizon and should not be committed.
-    assert!(!receiver.finish_stage(stale_stage).unwrap());
-    assert!(matches!(
-        receiver.store.read(stale_key),
-        Err(Error::Unavailable(_))
-    ));
-    drop(stale_lease);
+    };
+    for incumbent in [None, Some(old_incumbent)] {
+        if incumbent.is_some() {
+            recover(&mut receiver);
+        }
+        assert_eq!(receiver.best, incumbent);
+        let staged = prepare_stale(&receiver).unwrap().unwrap().run().unwrap();
+        assert!(receiver.finish_stage(staged).unwrap());
+        assert!(matches!(
+            receiver.prepare_peer_turn(stale).unwrap(),
+            PeerTurn::Validate(_)
+        ));
+        receiver.release_abandoned();
+    }
+    let ((work, _), _) = receiver.retained_scores[&old_incumbent].at(low).unwrap();
+    assert_eq!(work, 0);
+    let staged = prepare_stale(&receiver).unwrap().unwrap().run().unwrap();
     let (incumbent, _) = share(&mut receiver, &signer, &payments);
-    assert_eq!(receiver.view().unwrap().head.height, 9);
     assert_eq!(receiver.parent().unwrap(), Parent::Receipt(incumbent));
-    assert!(matches!(
-        receiver.store.read(stale_key),
-        Err(Error::Unavailable(_))
-    ));
-    receiver
-        .store
-        .stage_checked(std::slice::from_ref(&stale_core))
-        .unwrap();
+    assert!(!receiver.finish_stage(staged).unwrap());
+    assert!(prepare_stale(&receiver).unwrap().is_none());
     assert!(matches!(
         receiver.prepare_peer_turn(stale).unwrap(),
         PeerTurn::Idle

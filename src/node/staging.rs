@@ -103,7 +103,7 @@ impl Node {
             }
             StageOrigin::Local => None,
         };
-        // Only the entry tip is screened against the current work horizon.
+        // Only the entry tip is screened against the ingress floor.
         // An active acquisition can still require older lineage cores.
         let tip_anchor = probe_tip
             .filter(|tip| !self.tasks.contains_key(tip))
@@ -115,7 +115,7 @@ impl Node {
             .and_then(|core| decode::<Core>(&core.bytes).ok())
             .map(|core| core.job.anchor.height);
         if let Some(height) = tip_anchor {
-            if height < self.profile.work_low(self.view()?.head.height) {
+            if height < self.ingress_floor(&self.view()?.head) {
                 return Ok(None);
             }
         }
@@ -162,10 +162,10 @@ impl Node {
         if let Some((head, checked_at)) = &verified.core_view {
             self.ensure_view()?;
             let view = self.view()?;
-            // A native advance during verification can move the work horizon.
+            // A native advance during verification can move the ingress floor.
             if verified
                 .tip_anchor
-                .is_some_and(|height| height < self.profile.work_low(view.head.height))
+                .is_some_and(|height| height < self.ingress_floor(&view.head))
             {
                 return Ok(false);
             }

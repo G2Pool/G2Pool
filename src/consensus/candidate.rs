@@ -104,12 +104,6 @@ impl<S: Source> Validator<'_, '_, S> {
             return Ok(None);
         }
 
-        if let Some(canonical) = self.view.canonical_candidate(&work.header)? {
-            append.check_body(&parent.header, &canonical, &outputs)?;
-            self.state.budget().check()?;
-            return Ok(None);
-        }
-
         let tx_key = Key::new(Kind::Transaction, work.job.transaction_only);
         let tx_bytes = self.read(tx_key)?;
         let tx: Transaction = TxOnly::payload(&tx_bytes)
@@ -139,6 +133,13 @@ impl<S: Source> Validator<'_, '_, S> {
         };
         append.check_body(&parent.header, &block, &outputs)?;
         self.state.budget().check()?;
+        if let Some(canonical) = self.view.canonical_candidate(&work.header)? {
+            if native::native_bytes(&block.body)? != native::native_bytes(&canonical.body)? {
+                return Err(Error::CandidateRejected("canonical native body"));
+            }
+            self.state.budget().check()?;
+            return Ok(None);
+        }
         self.view.candidate(&block)?;
         Ok(Some(block))
     }
