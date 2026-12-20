@@ -739,23 +739,31 @@ fn read_work(
     chain: &Chain,
     profile: &Profile,
     id: Id,
-) -> Result<(Job, BlockHeader, u64)> {
-    let core: Core = decode(&store.read(Key::new(Kind::Core, id))?)?;
-    let job = core.job;
-    let header = native::parse(&core.header.0)?;
-    native::check_work_proof_shape(&header, profile)?;
-    // A retained share may reference a fork. Use its own parent header to read
-    // the per-block target encoded in the two cumulative difficulties.
-    let parent = chain
-        .get_block_header(&header.prev_hash)
-        .map_err(|error| Error::NativeUnavailable(error.to_string()))?;
-    let native_target = header
-        .total_difficulty()
-        .to_num()
-        .checked_sub(parent.total_difficulty().to_num())
-        .filter(|&target| target != 0)
-        .ok_or(Error::Invalid("native target"))?;
-    Ok((job, header, native_target))
+) -> Result<Option<(Job, BlockHeader, u64)>> {
+    let work = (|| {
+        let core: Core = decode(&store.read(Key::new(Kind::Core, id))?)?;
+        let job = core.job;
+        let header = native::parse(&core.header.0)?;
+        native::check_work_proof_shape(&header, profile)?;
+        // A retained share may reference a fork. Use its own parent header to read
+        // the per-block target encoded in the two cumulative difficulties.
+        let parent = chain
+            .get_block_header(&header.prev_hash)
+            .map_err(|error| Error::NativeUnavailable(error.to_string()))?;
+        let native_target = header
+            .total_difficulty()
+            .to_num()
+            .checked_sub(parent.total_difficulty().to_num())
+            .filter(|&target| target != 0)
+            .ok_or(Error::Invalid("native target"))?;
+        Ok((job, header, native_target))
+    })();
+    match work {
+        Err(Error::Unavailable(_) | Error::NativeUnavailable(_) | Error::CandidateRejected(_)) => {
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
 }
 
 fn work_fees(
@@ -793,10 +801,9 @@ struct Share {
 
 fn share(status: &Status, id: Id) -> Result<Option<Share>> {
     let store = status.database.open()?;
-    let (job, header, native_target) = match read_work(&store, &status.chain, &status.profile, id) {
-        Ok(work) => work,
-        Err(Error::Unavailable(_)) => return Ok(None),
-        Err(error) => return Err(error),
+    let Some((job, header, native_target)) = read_work(&store, &status.chain, &status.profile, id)?
+    else {
+        return Ok(None);
     };
     let is_block = header.pow.to_difficulty(header.height).to_num() >= native_target;
     Ok(Some(Share {
@@ -840,18 +847,13 @@ struct PayoutRow {
 fn payouts(service: &Service, id: Id) -> Result<Option<Payouts>> {
     let status = &service.status;
     let store = status.database.open()?;
-    let (job, header) = match read_work(&store, &status.chain, &status.profile, id) {
-        Ok((job, header, native_target))
-            if header.pow.to_difficulty(header.height).to_num() >= native_target =>
-        {
-            (job, header)
-        }
-        Ok(_)
-        | Err(Error::Unavailable(_) | Error::NativeUnavailable(_) | Error::CandidateRejected(_)) => {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
+    let Some((job, header, native_target)) = read_work(&store, &status.chain, &status.profile, id)?
+    else {
+        return Ok(None);
     };
+    if header.pow.to_difficulty(header.height).to_num() < native_target {
+        return Ok(None);
+    }
     let Some(known_fees) = work_fees(&store, &status.chain, &job, &header, true)? else {
         return Ok(None);
     };

@@ -18,7 +18,10 @@ use crate::{
 };
 use grin_core::{
     consensus::graph_weight,
-    core::{hash::Hashed, FeeFields, KernelFeatures, Transaction},
+    core::{
+        hash::{Hash, Hashed},
+        FeeFields, KernelFeatures, Transaction,
+    },
     libtx::{build, tx_fee, ProofBuilder},
 };
 use serde_json::{json, Value};
@@ -480,12 +483,14 @@ async fn active_window_and_winning_share_report_consensus_payouts() {
     );
     server.stop().await;
 
-    // Retain only the winning core after the native block is accepted.
+    // Retain the winning core without its reward append.
     let retained = staged
         .iter()
         .find(|object| object.key.kind == Kind::Core)
         .unwrap();
     let reward_append = Key::new(Kind::RewardAppend, winner.job.reward_append);
+    let mut orphan_header = winner.block.header.clone();
+    orphan_header.prev_hash = Hash::from_vec(&[0xff; 32]);
     prior
         .chain
         .process_block(winner.block, grin_chain::Options::MINE)
@@ -493,7 +498,10 @@ async fn active_window_and_winning_share_report_consensus_payouts() {
     let mut core: Core = decode(&retained.bytes).unwrap();
     // The read API uses the header timestamp even if the retained job disagrees.
     core.job.timestamp = header_timestamp - 1;
-    let core = Object::new(retained.key, encode(&core).unwrap()).unwrap();
+    let retained = Object::new(retained.key, encode(&core).unwrap()).unwrap();
+    core.header.0 = crate::native::native_bytes(&orphan_header).unwrap();
+    let orphan = Key::new(Kind::Core, core.work_id());
+    let orphan_core = Object::new(orphan, encode(&core).unwrap()).unwrap();
     let mut pruned = Node::start(
         prior.chain.clone(),
         prior.profile.clone(),
@@ -507,7 +515,7 @@ async fn active_window_and_winning_share_report_consensus_payouts() {
         synchronized(),
     )
     .unwrap();
-    pruned.store.stage_checked(&[core]).unwrap();
+    pruned.store.stage_checked(&[retained, orphan_core]).unwrap();
     assert!(matches!(
         pruned.store.read(reward_append),
         Err(Error::Unavailable(_))
@@ -522,6 +530,10 @@ async fn active_window_and_winning_share_report_consensus_payouts() {
         .json(200);
     assert_eq!(fallback["fees"], fee);
     assert_eq!(fallback["timestamp"], header_timestamp);
+    server
+        .get(&format!("/v1/share/{}", hex(&orphan.id)))
+        .await
+        .assert_error(404);
     server
         .get(&format!("/v1/block/{}/payouts", hex(&work_id)))
         .await

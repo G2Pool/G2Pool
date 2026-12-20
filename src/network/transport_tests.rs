@@ -149,6 +149,46 @@ async fn malformed_headers_and_unmatched_or_oversized_responses_count_toward_ip_
     assert_eq!(server.bans.contains(ip), !ip.is_loopback());
 }
 
+#[tokio::test]
+async fn corrupted_reply_objects_count_toward_ip_ban() {
+    let server = TestServer::new(local_ip());
+    let ip = server.address.ip();
+    for violation in 1..=3 {
+        let key = Key::new(Kind::Core, [violation; 32]);
+        let mut socket = raw_client(&server).await;
+        expect_heads(&mut socket).await;
+        write_frame(&mut socket, RESP, &Message::Tips(vec![key.id]))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let (lane, message) = read_frame(&mut socket).await;
+                if lane == REQ {
+                    assert!(matches!(message, Message::Get(keys) if keys == [key]));
+                    break;
+                }
+                assert_eq!(lane, ONE_WAY);
+            }
+        })
+        .await
+        .unwrap();
+        let reply = Message::Reply {
+            objects: vec![crate::storage::Object {
+                key,
+                bytes: vec![0xff].into(),
+            }],
+            missing: vec![],
+            deferred: vec![],
+        };
+        write_frame(&mut socket, RESP, &reply).await.unwrap();
+        closed(&mut socket).await;
+        assert_eq!(
+            server.bans.contains(ip),
+            violation == 3 && !ip.is_loopback()
+        );
+    }
+}
+
 async fn write_header(socket: &mut TcpStream, lane: u8, len: usize) {
     socket.write_u32(len as u32).await.unwrap();
     socket.write_u8(lane).await.unwrap();

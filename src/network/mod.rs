@@ -351,6 +351,7 @@ async fn acquire_turns_async(
     node: &Arc<Mutex<Node>>,
     stop: &AtomicBool,
     serving: &Arc<Serving>,
+    bans: &bans::IpBans,
 ) -> Result<(bool, bool)> {
     let kind = serving.profile.network;
     let notice_tips = connection.notices();
@@ -479,7 +480,16 @@ async fn acquire_turns_async(
         let (lease, staged) = {
             let node = node.clone();
             let serving = serving.clone();
+            let bans = bans.clone();
             run_peer_work(kind, move || {
+                for object in &objects {
+                    if let Err(Error::Invalid(reason)) =
+                        Key::checked(object.key.kind, object.key.id, &object.bytes)
+                    {
+                        bans.record_protocol_violation(address.ip(), reason);
+                        return (lease, Err(Error::Invalid(reason)));
+                    }
+                }
                 let staged = stage_download(&node, objects, (tip, &lease), serving.store.path());
                 (lease, staged)
             })
