@@ -2,7 +2,7 @@ use crate::{
     control::{self, Command, Response, ResponseResult, ResponseValue},
     wallet::{
         format_amount,
-        payments::{parse_amount, WithdrawalResult, MAX_SLATEPACK_BYTES},
+        payments::{parse_withdrawal_amount, WithdrawalResult, MAX_SLATEPACK_BYTES},
     },
     Error, Result,
 };
@@ -21,7 +21,16 @@ pub fn run(data: &std::path::Path) -> Result<String> {
     ctrlc::set_handler(move || signal.store(true, Ordering::Release))
         .map_err(|error| Error::Message(error.to_string()))?;
     let input = Input::new();
-    let mut value = match call(data, Command::Withdraw { amount: None }, &cancelled, None) {
+    let mut value = match call(
+        data,
+        Command::Withdraw {
+            amount: None,
+            amount_includes_fee: false,
+            expected_fee: None,
+        },
+        &cancelled,
+        None,
+    ) {
         Err(Error::Cancelled) => {
             return Ok(
                 "Interrupted while checking withdrawal state. Run `g2pool wallet withdraw` again to check or resume."
@@ -35,21 +44,56 @@ pub fn run(data: &std::path::Path) -> Result<String> {
             "Withdrawal finalized and saved. G2Pool will retry broadcast until confirmed.".into(),
         );
     }
+    let mut previewed = None;
     if matches!(value, WithdrawalResult::Idle) {
-        let amount = loop {
-            prompt("Amount to withdraw (GRIN, plus transaction fee; Ctrl+C to cancel): ")?;
+        let requested = loop {
+            prompt("Amount to withdraw in GRIN (leave empty for max; Ctrl+C to cancel): ")?;
             let Some(value) = input.line(&cancelled)? else {
                 return Ok("Withdrawal cancelled.".into());
             };
-            match parse_amount(value.trim()) {
+            match parse_withdrawal_amount(&value) {
                 Ok(amount) => break amount,
                 Err(error) => println!("{error}"),
             }
         };
+        let estimate = match call(
+            data,
+            Command::EstimateWithdrawal { amount: requested },
+            &cancelled,
+            None,
+        ) {
+            Err(Error::Cancelled) => return Ok("Withdrawal cancelled.".into()),
+            result => result?,
+        };
+        let WithdrawalResult::Estimate {
+            amount,
+            fee,
+            truncated,
+        } = estimate
+        else {
+            return Err(Error::Invalid(
+                "daemon returned an invalid withdrawal estimate",
+            ));
+        };
+        let total = print_amounts(amount, fee)?;
+        if truncated {
+            println!("This transfer reaches the single-transaction weight limit. Send the rest separately.");
+        }
+        prompt("Create Slatepack offer? [y/N]: ")?;
+        let confirmed = input.line(&cancelled)?.is_some_and(|answer| {
+            let answer = answer.trim();
+            answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+        });
+        if !confirmed {
+            return Ok("Withdrawal cancelled.".into());
+        }
+        previewed = Some((amount, fee));
         value = match call(
             data,
             Command::Withdraw {
-                amount: Some(amount),
+                amount: Some(requested.unwrap_or(total)),
+                amount_includes_fee: requested.is_none(),
+                expected_fee: Some(fee),
             },
             &cancelled,
             None,
@@ -70,15 +114,9 @@ pub fn run(data: &std::path::Path) -> Result<String> {
     else {
         return Err(Error::Invalid("daemon returned an invalid Slatepack offer"));
     };
-    let total = amount
-        .checked_add(fee)
-        .ok_or(Error::Invalid("withdrawal total debit"))?;
-    println!(
-        "Amount: {}\nFee: {}\nTotal debit: {}",
-        format_amount(amount),
-        format_amount(fee),
-        format_amount(total)
-    );
+    if previewed != Some((amount, fee)) {
+        print_amounts(amount, fee)?;
+    }
     println!("\nCopy this Slatepack into your receiving wallet:\n{slatepack}\n");
     println!("Paste the reply Slatepack, ending with ENDSLATEPACK. (Ctrl+C to cancel):");
     let mut response = String::new();
@@ -127,6 +165,19 @@ pub fn run(data: &std::path::Path) -> Result<String> {
         _ => Err(Error::Invalid("daemon response to withdrawal")),
     }
 }
+fn print_amounts(amount: u64, fee: u64) -> Result<u64> {
+    let total = amount
+        .checked_add(fee)
+        .ok_or(Error::Invalid("withdrawal total debit"))?;
+    println!(
+        "Amount: {}\nFee: {}\nTotal debit: {}",
+        format_amount(amount),
+        format_amount(fee),
+        format_amount(total)
+    );
+    Ok(total)
+}
+
 fn response_value(response: Response) -> Result<WithdrawalResult> {
     match response.result {
         ResponseResult::Ok {
@@ -142,7 +193,10 @@ fn call(
     cancelled: &AtomicBool,
     expected_id: Option<&str>,
 ) -> Result<WithdrawalResult> {
-    let resume = matches!(command, Command::Withdraw { amount: None });
+    let can_detach = matches!(
+        command,
+        Command::Withdraw { amount: None, .. } | Command::EstimateWithdrawal { .. }
+    );
     let (send, receive) = mpsc::sync_channel(1);
     let path = data.to_path_buf();
     std::thread::spawn(move || {
@@ -152,7 +206,7 @@ fn call(
         Some(response) if !cancelled.load(Ordering::Acquire) => return response_value(response?),
         received => received,
     };
-    if resume {
+    if can_detach {
         return Err(Error::Cancelled);
     }
     let cancel = |id| {

@@ -129,7 +129,7 @@ Grin transfers are interactive and exchanged as copy-paste text blocks called **
 
 **From the Wallet tab (`3`) in the TUI**
 
-1. Press `w`, enter the amount in GRIN (excluding transaction fee), and press `Enter` to build the Slatepack offer.
+1. Press `w`, enter an amount in GRIN (or leave it empty for max), and press `Enter` to preview the amount, transaction fee, and total debit. Press `Enter` again to create the Slatepack offer (or `Esc` to cancel).
 2. Press `c` to copy the offer to your clipboard (if your terminal supports OSC 52) or `v` to view it on screen, then paste it into your receiving Grin wallet (for example `grin-wallet receive`).
 3. Press `p`, paste the recipient's signed Slatepack reply, and press `Ctrl+S` to finalize and broadcast.
 4. Before finalization, press `x` to cancel an unsigned offer and unlock your outputs. Any pending withdrawal is shown automatically when you reopen the Wallet tab.
@@ -140,7 +140,7 @@ Grin transfers are interactive and exchanged as copy-paste text blocks called **
 g2pool wallet withdraw
 ```
 
-Review the amount, transaction fee, and total debit shown with the offer. Copy the offer into your receiving wallet and paste back the signed reply. Press `Ctrl+C` before submitting the reply to cancel an unsigned offer and unlock its outputs. Run `g2pool wallet withdraw` again to resume after an interruption.
+Enter an amount in GRIN (or leave it empty for max) to preview the amount, transaction fee, and total debit, then confirm to create the Slatepack offer. Copy the offer into your receiving wallet and paste back the signed reply. Press `Ctrl+C` before submitting the reply to cancel an unsigned offer and unlock its outputs. Run `g2pool wallet withdraw` again to resume after an interruption.
 
 ## 5. Networking and custom pools
 

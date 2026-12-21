@@ -154,7 +154,20 @@ fn withdrawal_input_requires_explicit_actions_and_preserves_the_saved_offer() {
     assert!(panel.event(&Event::Paste("1.25".into()), None).is_none());
     assert!(matches!(
         panel.event(&plain(KeyCode::Enter), None),
-        Some(WorkerAction::Offer(1_250_000_000))
+        Some(WorkerAction::Estimate(Some(1_250_000_000)))
+    ));
+    panel.complete(Ok(WithdrawalResult::Estimate {
+        amount: 1_250_000_000,
+        fee: 7,
+        truncated: false,
+    }));
+    assert!(matches!(
+        panel.event(&plain(KeyCode::Enter), None),
+        Some(WorkerAction::Offer {
+            amount: 1_250_000_000,
+            amount_includes_fee: false,
+            expected_fee: Some(7),
+        })
     ));
     panel.complete(Ok(WithdrawalResult::AwaitingResponse {
         id: "test".into(),
