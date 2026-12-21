@@ -21,8 +21,8 @@ use std::{
 };
 pub use wire::Message;
 pub(crate) use wire::{LINEAGE_CORES, MAX_TIPS, REQUEST_KEYS};
-pub const OUTBOUND_PEERS: usize = 12;
-pub const INBOUND_PEERS: usize = 64;
+pub const OUTBOUND_PEERS: usize = 8;
+pub const INBOUND_PEERS: usize = 128;
 const HEADS_REPAIR_INTERVAL: Duration = Duration::from_secs(30);
 const HEADS_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 
@@ -84,6 +84,19 @@ impl Peer {
             pending: VecDeque::new(),
             sync_cursor: None,
             cooldowns: Default::default(),
+        }
+    }
+
+    fn idle_delay(&self, inbound: bool) -> Duration {
+        if !self.pending.is_empty() {
+            return Duration::from_millis(500);
+        }
+        let (HeadsRefresh::Scheduled(at) | HeadsRefresh::Retry(at)) = self.heads_refresh;
+        let until_refresh = at.saturating_duration_since(Instant::now());
+        if inbound {
+            until_refresh.max(Duration::from_millis(100))
+        } else {
+            until_refresh.min(Duration::from_secs(2))
         }
     }
 

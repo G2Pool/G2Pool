@@ -2,6 +2,37 @@ use super::*;
 use crate::network::OUTBOUND_PEERS;
 
 #[test]
+fn full_book_evicts_the_oldest_of_the_most_failed_unverified_routes() {
+    let mut book = Book::memory(false);
+    let address = |subnet| format!("[2001:db8:{subnet:x}::1]:3417").parse().unwrap();
+    let now = crate::unix_now_i64();
+    let seed = address(0);
+    book.seed(seed).unwrap();
+    for subnet in 1..MAX_PEERS {
+        let peer = address(subnet);
+        assert!(book.learn_from(peer, seed));
+        if subnet >= 4 {
+            book.outcome(peer, true, now);
+        }
+    }
+    for (subnet, failures, age) in [(0, 5, 0), (1, 1, 30), (2, 2, 20), (3, 2, 10), (4, 5, 0)] {
+        let peer = book.peers.get_mut(&address(subnet)).unwrap();
+        peer.failures = failures;
+        peer.heard = now - age;
+    }
+
+    let mut expected: BTreeSet<_> = book.peers.keys().copied().collect();
+    let newcomer = address(MAX_PEERS);
+    expected.remove(&address(2));
+    expected.insert(newcomer);
+    assert!(book.learn_from(newcomer, seed));
+    assert_eq!(
+        book.peers.keys().copied().collect::<BTreeSet<_>>(),
+        expected
+    );
+}
+
+#[test]
 fn bans_filter_seed_targets_and_gossip_without_persisting() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pool");

@@ -157,6 +157,8 @@ G2Pool participates in two peer-to-peer networks:
 
 You can mine behind a home router without opening any ports (your node connects outbound automatically). If you have a public IP or want to help strengthen the network by accepting inbound peers, forward TCP ports `3417` and `3418` (or `13417` and `13418` on testnet).
 
+The inbound limit defaults to 128 connections, and you can raise it on public nodes or seeds with `--pool-max-inbound 1000` or set it to `0` for outbound-only operation.
+
 To listen on both IPv4 and IPv6, pass `--pool-listen` twice on the same port:
 
 ```sh

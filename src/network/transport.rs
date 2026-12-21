@@ -11,7 +11,7 @@ use std::{
     io,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
         Arc, Mutex, RwLock,
     },
     time::Duration,
@@ -382,7 +382,12 @@ impl Server {
         }
     }
 
-    async fn synchronize(&self, peer: &Connection, stop: &AtomicBool) -> Result<()> {
+    async fn synchronize(
+        &self,
+        peer: &Connection,
+        stop: &AtomicBool,
+        last_useful: &AtomicI64,
+    ) -> Result<()> {
         let mut session = Peer::new(peer.address);
         let mut verified = false;
         loop {
@@ -414,7 +419,10 @@ impl Server {
                 verified = false;
             }
             match outcome {
-                Ok((true, _)) => continue,
+                Ok((true, _)) => {
+                    last_useful.store(crate::unix_now_i64(), Ordering::Relaxed);
+                    continue;
+                }
                 Ok((false, _)) => {}
                 Err(
                     Error::Capacity(_)
@@ -435,7 +443,7 @@ impl Server {
             }
             tokio::select! {
                 _ = peer.notice.notified() => {},
-                _ = sleep(Duration::from_millis(500)) => {},
+                _ = sleep(session.idle_delay(peer.inbound)) => {},
             }
         }
     }
@@ -461,6 +469,7 @@ pub(super) async fn run_peer(
     server: Arc<Server>,
     stop: Arc<AtomicBool>,
     open: Arc<AtomicBool>,
+    last_useful: Arc<AtomicI64>,
 ) -> Result<()> {
     let inbound = socket.is_some();
     let mut socket = match socket {
@@ -494,7 +503,7 @@ pub(super) async fn run_peer(
         result = server.gossip(&peer) => result,
         result = server.broadcast(&peer) => result,
         result = keepalive(&peer) => result,
-        result = server.synchronize(&peer, &stop) => result,
+        result = server.synchronize(&peer, &stop, &last_useful) => result,
     }
 }
 

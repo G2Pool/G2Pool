@@ -1,11 +1,12 @@
-use super::{normalize, peer_interval, peers, transport, INBOUND_PEERS, OUTBOUND_PEERS};
+use super::{normalize, peers, transport, OUTBOUND_PEERS};
 use crate::{node::Node, Error, Result};
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     io,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -21,8 +22,42 @@ struct Peer {
     address: SocketAddr,
     inbound: bool,
     open: Arc<AtomicBool>,
+    last_useful: Arc<AtomicI64>,
     started: Instant,
     task: AbortHandle,
+}
+
+struct InboundCandidate {
+    address: SocketAddr,
+    started: Instant,
+    last_useful: i64,
+}
+
+fn inbound_victim(
+    peers: impl IntoIterator<Item = InboundCandidate>,
+    max_inbound: usize,
+) -> Option<usize> {
+    let mut candidates: Vec<_> = peers.into_iter().enumerate().collect();
+    if candidates.len() <= 1 {
+        return None;
+    }
+    let mut subnet_counts = HashMap::new();
+    for (_, peer) in &candidates {
+        *subnet_counts.entry(peers::route(peer.address)).or_insert(0) += 1;
+    }
+
+    candidates.sort_unstable_by_key(|(_, peer)| (Reverse(peer.last_useful), peer.started));
+    let useful = candidates.partition_point(|(_, peer)| peer.last_useful > 0);
+    let remaining = &mut candidates[useful.min(max_inbound / 8)..];
+    remaining.sort_unstable_by_key(|(_, peer)| peer.started);
+    remaining[remaining.len() / 2..]
+        .iter()
+        .max_by_key(|(_, peer)| (subnet_counts[&peers::route(peer.address)], peer.started))
+        .map(|(index, _)| *index)
+}
+
+fn rotation_interval() -> Duration {
+    Duration::from_secs(rand::random_range(600..=900))
 }
 
 struct Network {
@@ -31,6 +66,7 @@ struct Network {
     tasks: JoinSet<Result<()>>,
     active: HashMap<Id, Peer>,
     max_inbound: usize,
+    last_eviction: Option<Instant>,
     next_rotation: Instant,
 }
 
@@ -47,8 +83,9 @@ impl Network {
             stop,
             tasks: JoinSet::new(),
             active: HashMap::new(),
-            max_inbound: max_inbound.min(INBOUND_PEERS),
-            next_rotation: Instant::now() + peer_interval(),
+            max_inbound,
+            last_eviction: None,
+            next_rotation: Instant::now() + rotation_interval(),
         })
     }
 
@@ -65,12 +102,14 @@ impl Network {
                 .attempted(address, crate::unix_now_i64());
         }
         let open = Arc::new(AtomicBool::new(true));
+        let last_useful = Arc::new(AtomicI64::new(0));
         let task = self.tasks.spawn(transport::run_peer(
             socket,
             address,
             self.server.clone(),
             self.stop.clone(),
             open.clone(),
+            last_useful.clone(),
         ));
         self.active.insert(
             task.id(),
@@ -78,6 +117,7 @@ impl Network {
                 address,
                 inbound,
                 open,
+                last_useful,
                 started: Instant::now(),
                 task,
             },
@@ -85,28 +125,57 @@ impl Network {
     }
 
     fn inbound(&mut self, socket: TcpStream, address: SocketAddr) {
+        if self.max_inbound == 0 {
+            return;
+        }
         let address = normalize(address);
         let ip = address.ip();
+        let subnet = peers::route(address);
         let inbound = || {
             self.active
                 .values()
                 .filter(|peer| peer.inbound && peer.open.load(Ordering::Acquire))
         };
-        if inbound().count() >= self.max_inbound
-            || inbound().any(|peer| peer.address == address)
+        if inbound().any(|peer| peer.address == address)
             || (!ip.is_loopback()
                 && (inbound().filter(|peer| peer.address.ip() == ip).count() >= 2
                     || inbound()
-                        .filter(|peer| peers::route(peer.address) == peers::route(address))
+                        .filter(|peer| peers::route(peer.address) == subnet)
                         .count()
                         >= 4))
         {
             return;
         }
+        if inbound().count() >= self.max_inbound {
+            let now = Instant::now();
+            if self
+                .last_eviction
+                .is_some_and(|at| now.duration_since(at) < Duration::from_secs(1))
+                || self.stop.load(Ordering::Acquire)
+                || self.server.bans.contains(ip)
+            {
+                return;
+            }
+            let active: Vec<_> = inbound().collect();
+            if active.len() >= self.max_inbound {
+                let candidates = active.iter().map(|peer| InboundCandidate {
+                    address: peer.address,
+                    started: peer.started,
+                    last_useful: peer.last_useful.load(Ordering::Relaxed),
+                });
+                let Some(index) = inbound_victim(candidates, self.max_inbound) else {
+                    return;
+                };
+                let victim = active[index];
+                victim.open.store(false, Ordering::Release);
+                victim.task.abort();
+                self.last_eviction = Some(now);
+            }
+        }
         self.spawn(address, Some(socket));
     }
 
-    fn fill(&mut self, now: Instant) {
+    fn fill(&mut self, now: Instant, just_aborted: Option<SocketAddr>) {
         for peer in self.active.values() {
             if self.server.bans.contains(peer.address.ip()) {
                 peer.task.abort();
@@ -114,26 +183,62 @@ impl Network {
         }
         let outbound = || self.active.values().filter(|peer| !peer.inbound);
         let slots = OUTBOUND_PEERS.saturating_sub(outbound().count());
-        let addresses: Vec<_> = outbound().map(|peer| peer.address).collect();
-        if slots == 0 && now >= self.next_rotation {
-            self.next_rotation = now + peer_interval();
-            if let Some(victim) = outbound().min_by_key(|peer| peer.started) {
+        let mut addresses: Vec<_> = outbound().map(|peer| peer.address).collect();
+        let unix_now = crate::unix_now_i64();
+        if slots == 0 {
+            if now < self.next_rotation {
+                return;
+            }
+            self.next_rotation = now + rotation_interval();
+            let book = self.server.peers.read().unwrap_or_else(|e| e.into_inner());
+            if book.targets(unix_now, &addresses, 1).is_empty() {
+                return;
+            }
+            let verified = self
+                .server
+                .verified_outbound
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let has_verified_non_seed = outbound().any(|peer| {
+                peer.open.load(Ordering::Acquire)
+                    && verified.contains(&peer.address)
+                    && !book.is_seed(peer.address)
+            });
+            let victim = outbound()
+                .filter(|peer| peer.open.load(Ordering::Acquire))
+                .min_by_key(|peer| {
+                    let priority = if !verified.contains(&peer.address)
+                        && now.duration_since(peer.started) >= Duration::from_secs(60)
+                    {
+                        0
+                    } else if has_verified_non_seed && book.is_seed(peer.address) {
+                        1
+                    } else {
+                        2
+                    };
+                    (priority, peer.started)
+                });
+            if let Some(victim) = victim {
                 victim.task.abort();
             }
             return;
         }
+        addresses.extend(just_aborted);
         let targets = self
             .server
             .peers
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .targets(crate::unix_now_i64(), &addresses, slots);
+            .targets(unix_now, &addresses, slots);
         for address in targets {
             self.spawn(address, None);
         }
     }
 
-    fn joined(&mut self, result: std::result::Result<(Id, Result<()>), JoinError>) -> Result<()> {
+    fn joined(
+        &mut self,
+        result: std::result::Result<(Id, Result<()>), JoinError>,
+    ) -> Result<Option<SocketAddr>> {
         let id = match &result {
             Ok((id, _)) => *id,
             Err(error) => error.id(),
@@ -142,15 +247,14 @@ impl Network {
             .active
             .remove(&id)
             .expect("joined unknown pool peer task");
+        let cancelled = matches!(&result, Err(error) if error.is_cancelled());
         if !peer.inbound {
             self.server
                 .verified_outbound
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|&address| address != peer.address);
-            if !self.stop.load(Ordering::Acquire)
-                && !matches!(&result, Err(error) if error.is_cancelled())
-            {
+            if !self.stop.load(Ordering::Acquire) && !cancelled {
                 self.server
                     .peers
                     .write()
@@ -166,7 +270,7 @@ impl Network {
             }
             _ => {}
         }
-        Ok(())
+        Ok((!peer.inbound && cancelled).then_some(peer.address))
     }
 
     async fn supervise(
@@ -181,10 +285,10 @@ impl Network {
                 biased;
                 _ = stopped(&mut shutdown) => return Ok(()),
                 joined = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
-                    self.joined(joined.expect("nonempty pool peer set"))?;
-                    self.fill(Instant::now());
+                    let just_aborted = self.joined(joined.expect("nonempty pool peer set"))?;
+                    self.fill(Instant::now(), just_aborted);
                 }
-                _ = refill.tick() => self.fill(Instant::now()),
+                _ = refill.tick() => self.fill(Instant::now(), None),
                 accepted = accepted.recv() => {
                     let Some((socket, address)) = accepted else {
                         if *shutdown.borrow() || shutdown.has_changed().is_err() {
@@ -278,7 +382,7 @@ pub(super) fn bind(address: SocketAddr) -> io::Result<std::net::TcpListener> {
     socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
-    socket.listen(128)?;
+    socket.listen(512)?;
     Ok(socket.into())
 }
 

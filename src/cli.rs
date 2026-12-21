@@ -20,6 +20,7 @@ pub(crate) fn command() -> Command {
         .arg(Arg::new("pool-seed").long("pool-seed").value_name("HOST:PORT").value_parser(clap::value_parser!(Seed)).action(clap::ArgAction::Append).help("Add a G2Pool bootstrap address or DNS name for the selected network (repeatable)"))
         .arg(Arg::new("stratum-listen").long("stratum-listen").value_name("IP:PORT").value_parser(clap::value_parser!(SocketAddr)).help("Bind address for the Stratum server (default: 127.0.0.1:3420 mainnet, 127.0.0.1:13420 testnet)"))
         .arg(Arg::new("pool-listen").long("pool-listen").value_name("IP:PORT").value_parser(clap::value_parser!(SocketAddr)).action(clap::ArgAction::Append).help("Bind address for G2Pool P2P (default: 0.0.0.0:3417 mainnet, 0.0.0.0:13417 testnet; repeatable, same port)"))
+        .arg(Arg::new("pool-max-inbound").long("pool-max-inbound").value_name("COUNT").value_parser(clap::value_parser!(usize)).help("Maximum inbound G2Pool P2P connections (default: 128)"))
         .arg(Arg::new("pool-database-gib").long("pool-database-gib").value_name("GIB").value_parser(clap::value_parser!(u32).range(1..)).help("G2Pool database budget in GiB (default: 2)"))
         .arg(Arg::new("grin-listen").long("grin-listen").value_name("IP:PORT").value_parser(clap::value_parser!(SocketAddr)).help("Bind address for embedded Grin P2P (default: 0.0.0.0:3418 mainnet, 0.0.0.0:13418 testnet)"))
         .arg(Arg::new("grin-api-listen").long("grin-api-listen").value_name("IP:PORT").value_parser(clap::value_parser!(SocketAddr)).help("Bind address for the embedded Grin Foreign HTTP API (disabled by default; owner API stays secret-protected)"))
@@ -73,6 +74,9 @@ pub(crate) fn config(matches: &ArgMatches) -> crate::Result<daemon::Config> {
     if let Some(seeds) = matches.get_many::<Seed>("pool-seed") {
         config.pool_seeds.extend(seeds.cloned());
     }
+    if let Some(&max_inbound) = matches.get_one::<usize>("pool-max-inbound") {
+        config.max_inbound = max_inbound;
+    }
     if let Some(gib) = matches.get_one::<u32>("pool-database-gib") {
         config.storage.bytes = u64::from(*gib) << 30;
     }
@@ -84,6 +88,7 @@ fn validate_daemon_options(matches: &ArgMatches) -> Result<()> {
         && [
             "stratum-listen",
             "pool-listen",
+            "pool-max-inbound",
             "pool-api-listen",
             "pool-seed",
             "pool-database-gib",

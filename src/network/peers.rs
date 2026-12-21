@@ -147,7 +147,7 @@ impl Book {
     }
     pub fn seed(&mut self, addr: SocketAddr) -> Result<()> {
         let addr = validate_seed(addr)?;
-        if self.peers.get(&addr).is_some_and(|peer| peer.seed) {
+        if self.is_seed(addr) {
             return Ok(());
         }
         if self.peers.values().filter(|peer| peer.seed).count() >= MAX_SEEDS {
@@ -189,6 +189,13 @@ impl Book {
             });
         Ok(())
     }
+
+    pub(super) fn is_seed(&self, addr: SocketAddr) -> bool {
+        self.peers
+            .get(&super::normalize(addr))
+            .is_some_and(|peer| peer.seed)
+    }
+
     fn subnet_count(&self, address: SocketAddr) -> usize {
         let subnet = route(address);
         self.peers
@@ -212,11 +219,20 @@ impl Book {
         if !learnable(addr, self.local) || self.peers.contains_key(&addr) {
             return false;
         }
-        if !self.source_has_room(origin)
-            || self.subnet_count(addr) >= MAX_ROUTES_PER_SUBNET
-            || self.peers.len() >= MAX_PEERS
-        {
+        if !self.source_has_room(origin) || self.subnet_count(addr) >= MAX_ROUTES_PER_SUBNET {
             return false;
+        }
+        if self.peers.len() >= MAX_PEERS {
+            let Some(victim) = self
+                .peers
+                .iter()
+                .filter(|(_, peer)| !peer.seed && peer.last_success == 0)
+                .max_by_key(|(_, peer)| (peer.failures, Reverse(peer.heard)))
+                .map(|(&address, _)| address)
+            else {
+                return false;
+            };
+            self.peers.remove(&victim);
         }
         self.peers.insert(
             addr,
