@@ -4,19 +4,21 @@ use super::{
 };
 use crate::status::runtime::{wallet_snapshot, WalletSnapshot};
 use crate::{Error, Result};
-use grin_core::core::{hash::Hashed, Transaction, Weighting};
+use grin_core::core::{committed::Committed, hash::Hashed, Transaction, Weighting};
 use grin_keychain::{ExtKeychain, Identifier, Keychain, SwitchCommitmentType};
-use grin_util::ToHex;
-use grin_util::{secp::key::SecretKey, ZeroingString};
+use grin_util::{
+    secp::{key::SecretKey, pedersen::Commitment},
+    ToHex, ZeroingString,
+};
 use grin_wallet_libwallet::api_impl::owner;
 use grin_wallet_libwallet::{
-    retrieve_info, retrieve_outputs, retrieve_txs, InitTxArgs, NodeClient, OutputStatus,
+    retrieve_info, retrieve_outputs, retrieve_txs, InitTxArgs, NodeClient, OutputData, OutputStatus,
     SlateState, Slatepacker, SlatepackerArgs, TxLogEntry, TxLogEntryType, WalletBackend,
     WalletInitStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -285,7 +287,12 @@ impl<C: NodeClient + 'static> Payments<C> {
                     .hash()
                     .to_hex()
                     == scanned.hash;
-            if !scanned.hash.is_empty() && !canonical {
+            let incomplete_refresh = !self.child_indices_reconciled.load(Ordering::Acquire)
+                || backend.last_confirmed_height()? != scanned.height
+                || backend.iter()?.any(|output| {
+                    output.status != OutputStatus::Spent && output.height > scanned.height
+                });
+            if (!scanned.hash.is_empty() && !canonical) || incomplete_refresh {
                 self.reconcile_reorg(backend, &tip)?;
             }
             let advance = tip.0.saturating_sub(scanned.height);
@@ -344,7 +351,7 @@ impl<C: NodeClient + 'static> Payments<C> {
         if !self.child_indices_reconciled.load(Ordering::Acquire) {
             // Keep finder allocation and cache invalidation under the same lock.
             let mut finder = self.finder.lock().unwrap_or_else(|e| e.into_inner());
-            return self.with_backend(|backend| {
+            self.with_backend(|backend| {
                 Self::require_refreshed_tip(backend, &tip)?;
                 let floors = Self::reconcile_child_indices(backend, self.mask.as_ref())?;
                 Self::require_refreshed_tip(backend, &tip)?;
@@ -357,9 +364,15 @@ impl<C: NodeClient + 'static> Payments<C> {
                 }
                 self.child_indices_reconciled.store(true, Ordering::Release);
                 Ok(())
-            });
+            })?;
         }
-        self.with_backend(|backend| Self::require_refreshed_tip(backend, &tip))
+        self.with_backend(|backend| {
+            Self::require_refreshed_tip(backend, &tip)?;
+            if incremental_start.is_none() {
+                self.confirm_sends_by_kernel(backend, &tip)?;
+            }
+            Ok(())
+        })
     }
 
     fn require_refreshed_tip(
@@ -381,13 +394,50 @@ impl<C: NodeClient + 'static> Payments<C> {
         Ok(())
     }
 
+    fn confirm_sends_by_kernel(
+        &self,
+        backend: &mut WalletBackend<C, ExtKeychain>,
+        tip: &(u64, String),
+    ) -> Result<()> {
+        // The SDK skips kernel confirmation for sends with change. Reconciliation
+        // can detach their change and clears their minimum kernel lookup height.
+        let mut client = backend.w2n_client().clone();
+        let mut confirmed = Vec::new();
+        for entry in backend.tx_log_iter()? {
+            let mut entry = entry.map_err(grin_wallet_libwallet::Error::from)?;
+            if entry.tx_type == TxLogEntryType::TxSent
+                && !entry.confirmed
+                && entry.tx_slate_state == Some(SlateState::Standard3)
+                && entry.kernel_lookup_min_height.is_none()
+                && entry.amount_credited != 0
+            {
+                let excess = entry
+                    .kernel_excess
+                    .ok_or(Error::Invalid("signed withdrawal has no kernel excess"))?;
+                if client.get_kernel(&excess, None, Some(tip.0))?.is_some() {
+                    entry.update_confirmation_ts();
+                    entry.confirmed = true;
+                    confirmed.push(entry);
+                }
+            }
+        }
+        if !confirmed.is_empty() {
+            Self::require_refreshed_tip(backend, tip)?;
+            let mut batch = backend.batch(self.mask.as_ref())?;
+            for entry in confirmed {
+                let parent = entry.parent_key_id.clone();
+                batch.save_tx_log_entry(entry, &parent)?;
+            }
+            batch.commit()?;
+        }
+        Ok(())
+    }
+
     fn reconcile_reorg(
         &self,
         backend: &mut WalletBackend<C, ExtKeychain>,
         tip: &(u64, String),
     ) -> Result<()> {
-        use grin_util::secp::pedersen::Commitment;
-
         // Recheck all confirmed sends against the canonical kernels. A confirmed
         // send may have no surviving outputs (including its change).
         let mut client = backend.w2n_client().clone();
@@ -426,21 +476,7 @@ impl<C: NodeClient + 'static> Payments<C> {
         let recorded = backend
             .iter()?
             .filter(|output| output.status != OutputStatus::Unconfirmed)
-            .map(|output| {
-                let commitment = match &output.commit {
-                    Some(hex) if hex.bytes().all(|byte| byte.is_ascii_hexdigit()) => Commitment(
-                        grin_util::from_hex(hex)
-                            .map_err(|_| Error::Invalid("invalid wallet commitment"))?
-                            .try_into()
-                            .map_err(|_| Error::Invalid("invalid wallet commitment"))?,
-                    ),
-                    Some(_) => return Err(Error::Invalid("invalid wallet commitment")),
-                    None => keychain
-                        .commit(output.value, &output.key_id, SwitchCommitmentType::Regular)
-                        .map_err(|error| Error::Message(error.to_string()))?,
-                };
-                Ok((commitment, output))
-            })
+            .map(|output| Ok((output_commitment(&keychain, &output)?, output)))
             .collect::<Result<Vec<_>>>()?;
         let canonical = client
             .get_outputs_from_node(recorded.iter().map(|(commitment, _)| *commitment).collect())?;
@@ -479,6 +515,12 @@ impl<C: NodeClient + 'static> Payments<C> {
                     output.mark_reverted();
                 } else if tx_key.as_ref().is_some_and(|key| sent.contains(key)) {
                     output.mark_spent();
+                } else {
+                    // A cancelled follow-up can overwrite the change's log ID.
+                    // Detach it to remove phantom balance and let the SDK restore
+                    // the change if the original send re-confirms.
+                    output.tx_log_entry = None;
+                    output.mark_reverted();
                 }
             }
             if old_index != output.mmr_index
@@ -595,7 +637,36 @@ impl<C: NodeClient + 'static> Payments<C> {
             Err(Error::Message(_)) if entry.tx_slate_state != Some(SlateState::Standard3) => None,
             Err(error) => return Err(error),
         };
-        Ok(tx.filter(|tx| entry.kernel_excess == Some(tx.kernels()[0].excess) && is_signed(tx)))
+        if entry.tx_slate_state == Some(SlateState::Standard3) {
+            return Ok(
+                tx.filter(|tx| entry.kernel_excess == Some(tx.kernels()[0].excess) && is_signed(tx))
+            );
+        }
+        let Some(tx) = tx.filter(is_signed) else {
+            return Ok(None);
+        };
+        if entry.kernel_excess == Some(tx.kernels()[0].excess) {
+            return Ok(Some(tx));
+        }
+        if entry.fee.map(|fee| fee.fee()) != Some(tx.fee()) {
+            return Ok(None);
+        }
+        let locked = self.with_backend(|backend| {
+            let keychain = backend.keychain(self.mask.as_ref())?;
+            backend
+                .iter()?
+                .filter(|output| {
+                    output.root_key_id == entry.parent_key_id
+                        && output.tx_log_entry == Some(entry.id)
+                        && output.status != OutputStatus::Unconfirmed
+                })
+                .map(|output| output_commitment(&keychain, &output))
+                .collect::<Result<BTreeSet<_>>>()
+        })?;
+        Ok(
+            (!locked.is_empty() && locked == tx.inputs_committed().into_iter().collect())
+                .then_some(tx),
+        )
     }
 
     fn recover_signed_transaction(&self, mut entry: TxLogEntry) -> Result<Option<Transaction>> {
@@ -605,11 +676,15 @@ impl<C: NodeClient + 'static> Payments<C> {
                 "stored signed transaction does not match its wallet log",
             ));
         }
-        if tx.is_some() && entry.tx_slate_state != Some(SlateState::Standard3) {
+        if let Some(tx) = tx
+            .as_ref()
+            .filter(|_| entry.tx_slate_state != Some(SlateState::Standard3))
+        {
             let id = entry
                 .tx_slate_id
                 .ok_or(Error::Invalid("signed transaction has no slate ID"))?;
             entry.tx_slate_state = Some(SlateState::Standard3);
+            entry.kernel_excess = Some(tx.kernels()[0].excess);
             entry.kernel_lookup_min_height = None;
             let parent = entry.parent_key_id.clone();
             self.with_backend(|backend| {
@@ -988,19 +1063,21 @@ impl<C: NodeClient + 'static> Payments<C> {
                 false,
             )?)
         })?;
-        if let Some(entry) = entries
+        let entry = entries
             .iter()
-            .find(|entry| entry.tx_type == TxLogEntryType::TxSent)
-        {
+            .find(|entry| entry.tx_type == TxLogEntryType::TxSent);
+        if let Some(entry) = entry {
             if entry.confirmed
                 || entry.tx_slate_state == Some(SlateState::Standard3)
                 || self.matching_signed_transaction(entry)?.is_some()
             {
                 return Err(Error::Invalid("cannot cancel a signed payment"));
             }
-            self.cancel_entry(entry)?;
         }
         self.clear_intent()?;
+        if let Some(entry) = entry {
+            self.cancel_entry(entry)?;
+        }
         Ok(true)
     }
 }
@@ -1038,6 +1115,21 @@ fn has_pending_transactions<C: NodeClient>(
         }
     }
     Ok(false)
+}
+
+fn output_commitment(keychain: &ExtKeychain, output: &OutputData) -> Result<Commitment> {
+    match &output.commit {
+        Some(hex) if hex.bytes().all(|byte| byte.is_ascii_hexdigit()) => Ok(Commitment(
+            grin_util::from_hex(hex)
+                .map_err(|_| Error::Invalid("invalid wallet commitment"))?
+                .try_into()
+                .map_err(|_| Error::Invalid("invalid wallet commitment"))?,
+        )),
+        Some(_) => Err(Error::Invalid("invalid wallet commitment")),
+        None => keychain
+            .commit(output.value, &output.key_id, SwitchCommitmentType::Regular)
+            .map_err(|error| Error::Message(error.to_string())),
+    }
 }
 
 fn is_signed(tx: &Transaction) -> bool {

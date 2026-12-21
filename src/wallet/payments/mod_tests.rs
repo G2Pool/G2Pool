@@ -524,8 +524,9 @@ fn withdrawal_round_trip_recovers_crashes_and_guards_stale_head() {
 
     let (_, reply, _) = offer_receive_pack(&sender, &receiver, amount);
     let intent = sender.load_intent().unwrap().unwrap().0;
-    // Interrupt the SDK after writing the signed transaction and its kernel excess,
-    // before deleting the signing context and advancing the stored slate state.
+    let pre_finalization_excess = entry(&sender, &reply).kernel_excess;
+    // Interrupt the SDK after writing the signed transaction, before updating
+    // its log entry and deleting the signing context.
     sender
         .with_backend(|backend| {
             let context = backend.get_private_context(sender.mask.as_ref(), reply.id.as_bytes())?;
@@ -533,6 +534,8 @@ fn withdrawal_round_trip_recovers_crashes_and_guards_stale_head() {
             let parent = backend.parent_key_id();
             let mut entry =
                 retrieve_txs(backend, None, Some(reply.id), None, Some(&parent), false)?.remove(0);
+            assert_ne!(entry.kernel_excess, pre_finalization_excess);
+            entry.kernel_excess = pre_finalization_excess;
             entry.tx_slate_state = Some(SlateState::Standard1);
             let mut batch = backend.batch(sender.mask.as_ref())?;
             batch.save_tx_log_entry(entry, &parent)?;
@@ -562,6 +565,10 @@ fn withdrawal_round_trip_recovers_crashes_and_guards_stale_head() {
         .stored_transaction(&reply.id.to_string())
         .unwrap()
         .unwrap();
+    assert_eq!(
+        entry(&sender, &reply).kernel_excess,
+        Some(tx.kernels()[0].excess)
+    );
     let stored_path = sender
         .directory
         .join("wallet_data/saved_txs")
@@ -627,6 +634,58 @@ fn reorged_confirmed_withdrawal_keeps_its_coinbase_locked_and_rebroadcasts() {
         chain.process_block(block, Options::MINE).unwrap();
     }
     sender.refresh(chain).unwrap();
+    let output = |key: &grin_keychain::Identifier| {
+        sender
+            .with_backend(|backend| {
+                Ok(backend
+                    .iter()?
+                    .find(|output| output.key_id == *key)
+                    .unwrap())
+            })
+            .unwrap()
+    };
+    let scanned = chain.head_header().unwrap();
+    let orphan = sender
+        .reward(&signer, grin_core::consensus::REWARD)
+        .unwrap();
+    let height = mine_reward(chain, &scanned, (orphan.output, orphan.kernel), &[]).height;
+    // The SDK committed the output, but refresh has yet to save the scan checkpoint.
+    grin_wallet_libwallet::scan(
+        sender.wallet.clone(),
+        sender.mask.as_ref(),
+        false,
+        height,
+        height,
+        height,
+        height,
+        None,
+        &None,
+    )
+    .unwrap();
+    assert_eq!(output(&orphan.path).status, OutputStatus::Unspent);
+    assert_eq!(output(&orphan.path).height, height);
+    assert_eq!(
+        sender
+            .with_backend(|backend| Ok(backend.last_scanned_block()?.height))
+            .unwrap(),
+        scanned.height
+    );
+    let replacement = native_block(&node, &scanned, 98_103);
+    let replacement_header = replacement.header.clone();
+    chain.process_block(replacement, Options::MINE).unwrap();
+    chain
+        .process_block(
+            native_block(&node, &replacement_header, 98_104),
+            Options::MINE,
+        )
+        .unwrap();
+    assert!(chain
+        .get_unspent(orphan.output.commitment())
+        .unwrap()
+        .is_none());
+    sender.refresh(chain).unwrap();
+    assert_eq!(output(&orphan.path).status, OutputStatus::Spent);
+
     let fork = chain.head_header().unwrap();
     let (slate, _, packed) = offer_receive_pack(&sender, &receiver, 1_000_000_000);
     sender.finalize(&packed).unwrap();
@@ -656,22 +715,27 @@ fn reorged_confirmed_withdrawal_keeps_its_coinbase_locked_and_rebroadcasts() {
         assert_eq!(entries.len(), 1);
         entries.remove(0)
     };
-    let input_status = || {
-        let mut wallet = sender.wallet.lock();
-        wallet
-            .lc_provider()
-            .unwrap()
-            .wallet_inst()
-            .unwrap()
-            .iter()
-            .unwrap()
-            .find(|output| output.key_id == reward.path)
-            .unwrap()
-            .status
-    };
+    let input_status = || output(&reward.path).status;
     sender.refresh(chain).unwrap();
     assert!(entry().confirmed);
     assert_eq!(input_status(), OutputStatus::Spent);
+    let original_id = entry().id;
+    let change_key = sender
+        .with_backend(|backend| {
+            Ok(backend
+                .iter()?
+                .find(|output| !output.is_coinbase && output.tx_log_entry == Some(original_id))
+                .unwrap()
+                .key_id)
+        })
+        .unwrap();
+    sender.offer(1_000_000_000).unwrap();
+    assert_eq!(output(&change_key).status, OutputStatus::Locked);
+    assert!(sender.cancel(None).unwrap());
+    assert_eq!(output(&change_key).status, OutputStatus::Unspent);
+    assert!(output(&change_key)
+        .tx_log_entry
+        .is_some_and(|id| id != original_id));
 
     let replacement = native_block(&node, &fork, 98_101);
     let replacement_header = replacement.header.clone();
@@ -689,6 +753,8 @@ fn reorged_confirmed_withdrawal_keeps_its_coinbase_locked_and_rebroadcasts() {
     assert!(!entry().confirmed);
     assert_eq!(entry().tx_type, TxLogEntryType::TxSent);
     assert_eq!(input_status(), OutputStatus::Locked);
+    assert_eq!(output(&change_key).status, OutputStatus::Reverted);
+    assert_eq!(output(&change_key).tx_log_entry, None);
     assert!(sender.offer(1_000_000_000).is_err());
     sender.rebroadcast().unwrap();
     assert_eq!(client.posts.load(Ordering::SeqCst), 2);
@@ -698,6 +764,7 @@ fn reorged_confirmed_withdrawal_keeps_its_coinbase_locked_and_rebroadcasts() {
     assert!(entry().confirmed);
     assert_eq!(entry().tx_type, TxLogEntryType::TxSent);
     assert_eq!(input_status(), OutputStatus::Spent);
+    assert_eq!(output(&change_key).status, OutputStatus::Unspent);
 }
 
 #[test]
