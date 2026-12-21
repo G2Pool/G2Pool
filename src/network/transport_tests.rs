@@ -14,6 +14,10 @@ struct TestServer {
 impl TestServer {
     fn new(ip: IpAddr) -> Self {
         let (node, dir) = crate::node::tests::test_node(None);
+        Self::start(node, dir, ip)
+    }
+
+    fn start(node: Node, dir: tempfile::TempDir, ip: IpAddr) -> Self {
         let pool = node.profile.pool_id;
         let bans = node.peers.read().unwrap().bans.clone();
         let connected = node.connected.clone();
@@ -151,10 +155,37 @@ async fn malformed_headers_and_unmatched_or_oversized_responses_count_toward_ip_
 
 #[tokio::test]
 async fn corrupted_reply_objects_count_toward_ip_ban() {
-    let server = TestServer::new(local_ip());
+    use crate::{
+        codec::{decode, encode, Core},
+        node::tests::{mine_template, prepare_template, setup},
+        storage::Object,
+    };
+    use grin_core::core::Transaction;
+
+    let (mut node, signer, payments, dir) = setup();
+    let mut template =
+        prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
+    let (tip, objects) = mine_template(&mut template);
+    let key = Key::new(Kind::Core, tip);
+    let mut core: Core = decode(
+        &objects
+            .iter()
+            .find(|object| object.key == key)
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    core.signature = [0; 64];
+    let bad_signature = Object::new(key, encode(&core).unwrap()).unwrap();
+
+    let server = TestServer::start(node, dir, local_ip());
     let ip = server.address.ip();
-    for violation in 1..=3 {
-        let key = Key::new(Kind::Core, [violation; 32]);
+    let malformed = [1, 2].map(|byte| Object {
+        key: Key::new(Kind::Core, [byte; 32]),
+        bytes: vec![0xff].into(),
+    });
+    for object in malformed.into_iter().chain([bad_signature]) {
+        let key = object.key;
         let mut socket = raw_client(&server).await;
         expect_heads(&mut socket).await;
         write_frame(&mut socket, RESP, &Message::Tips(vec![key.id]))
@@ -173,19 +204,13 @@ async fn corrupted_reply_objects_count_toward_ip_ban() {
         .await
         .unwrap();
         let reply = Message::Reply {
-            objects: vec![crate::storage::Object {
-                key,
-                bytes: vec![0xff].into(),
-            }],
+            objects: vec![object],
             missing: vec![],
             deferred: vec![],
         };
         write_frame(&mut socket, RESP, &reply).await.unwrap();
         closed(&mut socket).await;
-        assert_eq!(
-            server.bans.contains(ip),
-            violation == 3 && !ip.is_loopback()
-        );
+        assert_eq!(server.bans.contains(ip), key.id == tip && !ip.is_loopback());
     }
 }
 

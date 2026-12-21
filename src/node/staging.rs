@@ -1,5 +1,9 @@
 use super::*;
-use crate::{limits::Budget, native::Work, network::download::Lease};
+use crate::{
+    limits::Budget,
+    native::{IntrinsicWork, Work},
+    network::download::Lease,
+};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
@@ -10,7 +14,7 @@ pub(crate) enum StageOrigin<'a> {
 
 pub(crate) struct Stage<'a> {
     origin: StageOrigin<'a>,
-    tip_anchor: Option<u64>,
+    probe: Option<(Id, Job, u64)>,
     core_stage: Option<CoreStage>,
     limits: Limits,
     cancel: Arc<AtomicBool>,
@@ -25,7 +29,7 @@ struct CoreStage {
 
 pub(crate) struct VerifiedStage<'a> {
     origin: StageOrigin<'a>,
-    tip_anchor: Option<u64>,
+    probe: Option<(Id, Job, u64)>,
     core_view: Option<(Anchor, i64)>,
     objects: Vec<Object>,
 }
@@ -48,6 +52,13 @@ fn package_bytes(objects: &[Object]) -> Result<usize> {
 
 impl<'a> Stage<'a> {
     pub(crate) fn run(self) -> Result<VerifiedStage<'a>> {
+        self.run_with_intrinsic(BTreeMap::new())
+    }
+
+    pub(crate) fn run_with_intrinsic(
+        self,
+        mut checked: BTreeMap<Id, IntrinsicWork>,
+    ) -> Result<VerifiedStage<'a>> {
         let view = match self.core_stage {
             Some(CoreStage {
                 ref chain, profile, ..
@@ -58,11 +69,11 @@ impl<'a> Stage<'a> {
         for object in &self.objects {
             budget.check()?;
             if object.key.kind == Kind::Core {
-                Work::verify_keyed(
-                    &object.bytes,
-                    object.key.id,
-                    view.as_ref().expect("core view"),
-                )?;
+                let view = view.as_ref().expect("core view");
+                match checked.remove(&object.key.id) {
+                    Some(core) => core.verify(view)?,
+                    None => Work::verify_keyed(&object.bytes, object.key.id, view)?,
+                };
             } else {
                 Key::checked(object.key.kind, object.key.id, &object.bytes)?;
             }
@@ -76,7 +87,7 @@ impl<'a> Stage<'a> {
         budget.check()?;
         Ok(VerifiedStage {
             origin: self.origin,
-            tip_anchor: self.tip_anchor,
+            probe: self.probe,
             core_view,
             objects: self.objects,
         })
@@ -103,19 +114,20 @@ impl Node {
             }
             StageOrigin::Local => None,
         };
-        // Only the entry tip is screened against the ingress floor.
+        // Only the entry tip is screened against the incumbent and ingress floor.
         // An active acquisition can still require older lineage cores.
-        let tip_anchor = probe_tip
+        let probe = probe_tip
             .filter(|tip| !self.tasks.contains_key(tip))
             .and_then(|tip| {
                 objects
                     .iter()
                     .find(|object| object.key == Key::new(Kind::Core, tip))
             })
-            .and_then(|core| decode::<Core>(&core.bytes).ok())
-            .map(|core| core.job.anchor.height);
-        if let Some(height) = tip_anchor {
-            if height < self.ingress_floor(&self.view()?.head) {
+            .and_then(|object| {
+                Self::probe_info(&object.bytes).map(|(job, diff)| (object.key.id, job, diff))
+            });
+        if let Some((tip, job, diff)) = &probe {
+            if !self.allows_probe(*tip, job, *diff, &self.view()?) {
                 return Ok(None);
             }
         }
@@ -147,7 +159,7 @@ impl Node {
         };
         Ok(Some(Stage {
             origin,
-            tip_anchor,
+            probe,
             core_stage,
             limits: self.limits.clone(),
             cancel: self.cancel.clone(),
@@ -162,11 +174,10 @@ impl Node {
         if let Some((head, checked_at)) = &verified.core_view {
             self.ensure_view()?;
             let view = self.view()?;
-            // A native advance during verification can move the ingress floor.
-            if verified
-                .tip_anchor
-                .is_some_and(|height| height < self.ingress_floor(&view.head))
-            {
+            // The incumbent and ingress floor can change during verification.
+            if verified.probe.as_ref().is_some_and(|(tip, job, diff)| {
+                !self.tasks.contains_key(tip) && !self.allows_probe(*tip, job, *diff, &view)
+            }) {
                 return Ok(false);
             }
             if view.now < *checked_at || (view.head != *head && !view.extends(head)?) {

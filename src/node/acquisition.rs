@@ -8,6 +8,7 @@ use std::{
 
 const DEADLINE_RENEW_INTERVAL: Duration = Duration::from_secs(60);
 const LIFETIME: Duration = Duration::from_secs(ACQUISITION_LIFETIME);
+const MAX_IGNORED_WEAK: usize = 256;
 
 pub(super) struct Task {
     session: Option<Session>,
@@ -21,6 +22,7 @@ pub(super) struct Task {
     last_run: Instant,
     owner: Arc<()>,
     pub(super) critical: bool,
+    rank_checked: bool,
 }
 impl Task {
     fn new(session: Session, acquired: BTreeSet<Key>, critical: bool) -> Self {
@@ -37,6 +39,7 @@ impl Task {
             last_run: now,
             owner: Arc::new(()),
             critical,
+            rank_checked: false,
         }
     }
     fn rank(&self) -> (bool, Instant) {
@@ -204,6 +207,9 @@ impl Node {
         for task in self.tasks.values_mut() {
             if let Some(session) = &mut task.session {
                 session.rebase(view)?;
+                if !session.is_ranked() {
+                    task.rank_checked = false;
+                }
             }
             task.waiting = None;
             task.native_retry_at = None;
@@ -457,16 +463,15 @@ impl Node {
             return Ok(None);
         }
         if !critical && origin.is_none() {
+            if self.ignored_weak.contains(&tip) {
+                return Ok(None);
+            }
             if !self.tasks.contains_key(&tip) {
                 match self.store.read(Key::new(Kind::Core, tip)) {
                     Ok(bytes) => {
-                        if let Ok(core) = decode::<Core>(&bytes) {
-                            let anchor = core.job.anchor;
-                            if anchor.height
-                                < self.ingress_floor(
-                                    self.validation_anchor.as_ref().ok_or(Error::View)?,
-                                )
-                            {
+                        if let Some((job, diff)) = Self::probe_info(&bytes) {
+                            let view = self.view()?;
+                            if !self.allows_probe(tip, &job, diff, &view) {
                                 return Ok(None);
                             }
                         }
@@ -503,7 +508,10 @@ impl Node {
         task.in_flight = true;
         task.turn_done = Some(completion.clone());
         task.last_run = Instant::now();
-        let session = task.session.take().expect("idle task session");
+        let mut session = task.session.take().expect("idle task session");
+        session.pause_after_ranking(
+            !critical && origin.is_none() && self.best.is_some() && !task.rank_checked,
+        );
         let acquired = task.acquired.clone();
         Ok(Some(Turn {
             tip,
@@ -600,17 +608,55 @@ impl Node {
             )?;
 
             if view.head != *validation_anchor || view.now < checked_at {
-                if let Some(session) = self
-                    .tasks
-                    .get_mut(&tip)
-                    .and_then(|task| task.session.as_mut())
-                {
-                    session.rebase(&view)?;
+                if let Some(task) = self.tasks.get_mut(&tip) {
+                    if let Some(session) = task.session.as_mut() {
+                        session.rebase(&view)?;
+                        if !session.is_ranked() {
+                            task.rank_checked = false;
+                        }
+                    }
                 }
                 view.check_anchor_view()?;
                 return Ok(EvaluationProgress::Pending);
             }
             let progress = outcome?;
+            if !task.rank_checked
+                && task.session.as_ref().is_some_and(Session::is_ranked)
+                && !turn.critical
+                && origin.is_none()
+                && !matches!(progress, EvaluationProgress::Ready(_))
+            {
+                if let (Some(best), Some((best_facts, best_branch))) =
+                    (self.best, self.best_branch(validation_anchor))
+                {
+                    let facts = task.session.as_ref().ok_or(Error::View)?.facts();
+                    let (_, choose) =
+                        self.score_candidate(tip, facts, validation_anchor, checked_at)?;
+                    let uncle_eligible = !choose
+                        && self
+                            .recent_uncle_works(facts, tip)
+                            .filter(|work| !best_branch.contains(&work.id()))
+                            .any(|work| {
+                                self.matches_recent_sibling(
+                                    work.id(),
+                                    work.job(),
+                                    best_facts,
+                                    best,
+                                    validation_anchor.height,
+                                )
+                            });
+                    if !choose && !uncle_eligible {
+                        view.check_anchor_view()?;
+                        self.tasks.remove(&tip);
+                        if self.ignored_weak.len() == MAX_IGNORED_WEAK {
+                            self.ignored_weak.pop_front();
+                        }
+                        self.ignored_weak.push_back(tip);
+                        return Ok(EvaluationProgress::Known);
+                    }
+                    self.tasks.get_mut(&tip).expect("ranked task").rank_checked = true;
+                }
+            }
             if let Some(task) = self.tasks.get_mut(&tip) {
                 task.waiting = match &progress {
                     EvaluationProgress::Missing(key) => Some(*key),
@@ -623,7 +669,8 @@ impl Node {
                     .get(&tip)
                     .and_then(|task| task.session.as_ref())
                     .ok_or(Error::View)?
-                    .facts();
+                    .facts()
+                    .clone();
                 let expected = self.store.revision()?;
                 let publication = (|| {
                     let (score, choose) =
@@ -665,6 +712,9 @@ impl Node {
                 self.retained_scores.insert(tip, score);
                 self.validated.insert(tip);
                 if choose {
+                    if self.best != Some(tip) {
+                        self.ignored_weak.clear();
+                    }
                     self.best = Some(tip);
                     self.warm = Some((result.anchor.clone(), facts));
                 }
@@ -730,7 +780,7 @@ impl Node {
                 .store
                 .revision()?
                 .is_some_and(|revision| revision.anchor == view.head)
-            && self.knows_head(tip)
+            && self.knows_verified_head(tip)
         {
             return Ok(true);
         }

@@ -1121,6 +1121,13 @@ pub struct Work {
     pub(crate) bind_nonce: u32,
 }
 
+pub(crate) struct IntrinsicWork {
+    core: Core,
+    work_id: Id,
+    header: BlockHeader,
+    job_id: Id,
+}
+
 pub(crate) fn check_work_proof_shape(header: &BlockHeader, profile: &Profile) -> Result<()> {
     if header.pow.edge_bits() != profile.edge_bits()
         || header.pow.proof.proof_size() != usize::from(profile.proof_size())
@@ -1141,34 +1148,75 @@ impl Work {
         self.header.pow.to_difficulty(self.header.height).to_num() >= self.native_target
     }
     pub(crate) fn verify_keyed(bytes: &[u8], expected: Id, view: &View<'_>) -> Result<Self> {
+        Self::verify_core(Self::decode_keyed(bytes, expected)?, expected, view)
+    }
+
+    pub(crate) fn check_intrinsic(
+        bytes: &[u8],
+        expected: Id,
+        profile: &Profile,
+    ) -> Result<IntrinsicWork> {
+        IntrinsicWork::check(Self::decode_keyed(bytes, expected)?, expected, profile)
+    }
+
+    fn decode_keyed(bytes: &[u8], expected: Id) -> Result<Core> {
         // Check routing before decoding the inline candidate job.
         if Core::encoded_work_id(bytes).map_err(candidate_data_error)? != expected {
             return Err(Error::Invalid("core WorkID"));
         }
-        Self::verify_core(decode(bytes).map_err(candidate_data_error)?, expected, view)
+        decode(bytes).map_err(candidate_data_error)
     }
 
     fn verify_core(core: Core, work_id: Id, view: &View<'_>) -> Result<Self> {
-        let job = core.job;
+        IntrinsicWork::check(core, work_id, &view.profile)?.verify(view)
+    }
+}
+
+impl IntrinsicWork {
+    fn check(core: Core, work_id: Id, profile: &Profile) -> Result<Self> {
+        let job = &core.job;
         let header: BlockHeader = parse(&core.header.0).map_err(candidate_data_error)?;
-        if job.pool_id != view.profile.pool_id {
+        if job.pool_id != profile.pool_id {
             return Err(Error::CandidateRejected("pool identity mismatch"));
         }
         if job.timestamp < 0 {
             return Err(Error::CandidateRejected("timestamp"));
         }
-        check_work_proof_shape(&header, &view.profile)?;
-        if job.difficulty < consensus::graph_weight(header.height, view.profile.edge_bits()) {
+        check_work_proof_shape(&header, profile)?;
+        if job.difficulty < consensus::graph_weight(header.height, profile.edge_bits()) {
             return Err(Error::CandidateRejected("assigned graph weight"));
         }
         if header.pow.to_difficulty(header.height).to_num() < job.difficulty {
             return Err(Error::CandidateRejected("proof difficulty"));
         }
+        pow::verify_size(&header).map_err(|_| Error::CandidateRejected("native cycle"))?;
         let account = public_key(job.account).map_err(candidate_data_error)?;
-        let job_id = id(&job).map_err(candidate_data_error)?;
+        let job_id = id(job).map_err(candidate_data_error)?;
         if !signature_valid(core.signature, job_id, &account) {
             return Err(Error::CandidateRejected("job signature"));
         }
+        if job.uncles.0.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(Error::CandidateRejected("uncle ordering"));
+        }
+        if job.parent == Parent::Root && !job.uncles.0.is_empty() {
+            return Err(Error::CandidateRejected("root parent"));
+        }
+        Ok(Self {
+            core,
+            work_id,
+            header,
+            job_id,
+        })
+    }
+
+    pub(crate) fn verify(self, view: &View<'_>) -> Result<Work> {
+        let Self {
+            core,
+            work_id,
+            header,
+            job_id,
+        } = self;
+        let job = core.job;
         let (parent, target) = view.work_anchor(&job.anchor, |context| {
             Ok((context.header.clone(), context.target.clone()))
         })?;
@@ -1208,12 +1256,6 @@ impl Work {
         {
             return Err(Error::Future);
         }
-        if job.uncles.0.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(Error::CandidateRejected("uncle ordering"));
-        }
-        if job.parent == Parent::Root && !job.uncles.0.is_empty() {
-            return Err(Error::CandidateRejected("root parent"));
-        }
         let binding_job = verify_header_binding(
             &header,
             parent,
@@ -1222,11 +1264,10 @@ impl Work {
             core.bind_nonce,
             &core.binding_path.0,
         )?;
-        pow::verify_size(&header).map_err(|_| Error::CandidateRejected("native cycle"))?;
         if header.prev_root != view.work_anchor(&job.anchor, |context| context.root(view))? {
             return Err(Error::CandidateRejected("header PMMR root"));
         }
-        let work = Self {
+        let work = Work {
             id: work_id,
             job,
             header,
