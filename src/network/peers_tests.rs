@@ -112,6 +112,66 @@ fn hint_source_quota_bounds_learned_routes() {
 }
 
 #[test]
+fn dns_admission_protects_healthy_routes_and_replaces_failing_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool_id = [1; 32];
+    let store = Store::open(
+        &dir.path().join("pool"),
+        pool_id,
+        crate::storage::StorageLimits::default(),
+    )
+    .unwrap();
+    let address = |subnet, host| format!("[2001:db8:{subnet:x}::{host}]:3417").parse().unwrap();
+    let addresses = |book: &Book| book.peers.keys().copied().collect::<BTreeSet<_>>();
+    let seed = address(0, 1);
+    let newcomer = address(MAX_PEERS, 1);
+    let mut book = Book::open_store(&store, pool_id, false, &[seed]).unwrap();
+    assert!(!book.learn_dns("10.0.0.1:3417".parse().unwrap()));
+
+    let now = crate::unix_now_i64();
+    for subnet in 1..MAX_PEERS - 1 {
+        let peer = address(subnet, 1);
+        let source = if subnet <= MAX_HINTS_PER_SOURCE {
+            newcomer
+        } else {
+            peer
+        };
+        assert!(book.learn_from(peer, source));
+    }
+    let crowded = address(1, 2);
+    assert!(book.learn_from(crowded, crowded));
+    book.outcome(address(MAX_PEERS - 2, 1), true, now);
+    let mut expected = addresses(&book);
+    assert_eq!(expected.len(), MAX_PEERS);
+    assert!(!book.learn_dns(newcomer));
+    assert_eq!(addresses(&book), expected);
+
+    let failing = address(MAX_PEERS - 3, 1);
+    book.outcome(failing, false, now);
+    let same_subnet = address(1, 3);
+    assert!(!book.learn_dns(same_subnet));
+    assert!(book.learn_dns(newcomer));
+    expected.remove(&failing);
+    expected.insert(newcomer);
+    assert_eq!(addresses(&book), expected);
+
+    book.outcome(crowded, false, now);
+    assert!(book.learn_dns(same_subnet));
+    expected.remove(&crowded);
+    expected.insert(same_subnet);
+    assert_eq!(book.subnet_count(same_subnet), MAX_ROUTES_PER_SUBNET);
+    assert_eq!(addresses(&book), expected);
+
+    // Reload the DNS route after the gossip source quota has filled.
+    assert!(!book.source_has_room(route(newcomer)));
+    book.peers.get_mut(&newcomer).unwrap().heard = now - 1;
+    book.persist().unwrap();
+    drop(book);
+    let reopened = Book::open_store(&store, pool_id, false, &[seed]).unwrap();
+    assert_eq!(addresses(&reopened), expected);
+}
+
+#[test]
 fn malformed_peer_records_do_not_recreate_wallet_state() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pool");
@@ -149,6 +209,31 @@ fn failure_backoff_success_reset_and_quick_reconnect_lifecycle() {
     book.outcome(peer, true, now);
     assert_eq!(book.addresses(), vec![peer]);
     assert_eq!(book.targets(now, &[], 1), vec![peer]);
+
+    let verified = "9.9.9.9:3417".parse().unwrap();
+    let unverified = "1.1.1.1:3417".parse().unwrap();
+    assert!(book.learn_from(verified, peer));
+    assert!(book.learn_from(unverified, peer));
+    book.outcome(verified, true, now);
+    book.attempted(peer, now - 2);
+    book.attempted(verified, now - 1);
+    assert_eq!(book.feeler_target(now, &[]), Some(unverified));
+    book.attempted(unverified, now);
+    assert_eq!(book.feeler_target(now, &[]), Some(peer));
+    let connected = SocketAddr::new(peer.ip(), peer.port() + 1);
+    assert_eq!(book.feeler_target(now, &[connected]), Some(verified));
+
+    for _ in 0..=MAX_UNVERIFIED_FAILURE_BACKOFF_EXPONENT {
+        book.outcome(verified, false, now);
+        book.outcome(unverified, false, now);
+    }
+    assert_eq!(book.feeler_target(now + 255, &[connected]), None);
+    assert_eq!(book.feeler_target(now + 256, &[connected]), Some(verified));
+    assert_eq!(book.feeler_target(now + 1023, &[connected, verified]), None);
+    assert_eq!(
+        book.feeler_target(now + 1024, &[connected, verified]),
+        Some(unverified)
+    );
 }
 
 #[test]

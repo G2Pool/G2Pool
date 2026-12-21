@@ -1,5 +1,8 @@
 use crate::{
-    network::seeds::{self, Seed},
+    network::{
+        default_port,
+        seeds::{self, Seed},
+    },
     objects::{hex, unhex},
     secure_file, Result,
 };
@@ -52,8 +55,18 @@ impl Pool {
             return Vec::new();
         }
         let addresses: &[&str] = match network {
-            ChainTypes::Mainnet => &["188.119.24.7:3417", "51.83.197.245:3417"],
-            ChainTypes::Testnet => &["188.119.24.7:13417", "51.83.197.245:13417"],
+            ChainTypes::Mainnet => &[
+                "seed.main.alpha.g2pool.org",
+                "eravsar.org",
+                "188.119.24.7",
+                "51.83.197.245",
+            ],
+            ChainTypes::Testnet => &[
+                "seed.test.alpha.g2pool.org",
+                "eravsar.org",
+                "188.119.24.7",
+                "51.83.197.245",
+            ],
             _ => &[],
         };
         addresses
@@ -75,7 +88,7 @@ impl Pool {
         }
         let pool: Self = serde_json::from_slice(&secure_file::read_regular(path, 16384, false)?)?;
         for network in [ChainTypes::Mainnet, ChainTypes::Testnet] {
-            seeds::validate(pool.peers(network))?;
+            seeds::validate(pool.peers(network), default_port(network))?;
         }
         Ok(pool)
     }

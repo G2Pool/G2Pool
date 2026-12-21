@@ -18,9 +18,16 @@ use tokio::{
     task::{AbortHandle, Id, JoinError, JoinHandle, JoinSet},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Inbound,
+    Outbound,
+    Feeler,
+}
+
 struct Peer {
     address: SocketAddr,
-    inbound: bool,
+    role: Role,
     open: Arc<AtomicBool>,
     last_useful: Arc<AtomicI64>,
     started: Instant,
@@ -60,6 +67,10 @@ fn rotation_interval() -> Duration {
     Duration::from_secs(rand::random_range(600..=900))
 }
 
+fn feeler_interval() -> Duration {
+    Duration::from_secs(rand::random_range(30..=60))
+}
+
 struct Network {
     server: Arc<transport::Server>,
     stop: Arc<AtomicBool>,
@@ -68,6 +79,7 @@ struct Network {
     max_inbound: usize,
     last_eviction: Option<Instant>,
     next_rotation: Instant,
+    next_feeler: Instant,
 }
 
 impl Network {
@@ -86,15 +98,15 @@ impl Network {
             max_inbound,
             last_eviction: None,
             next_rotation: Instant::now() + rotation_interval(),
+            next_feeler: Instant::now() + feeler_interval(),
         })
     }
 
-    fn spawn(&mut self, address: SocketAddr, socket: Option<TcpStream>) {
-        let inbound = socket.is_some();
+    fn spawn(&mut self, address: SocketAddr, socket: Option<TcpStream>, role: Role) {
         if self.stop.load(Ordering::Acquire) || self.server.bans.contains(address.ip()) {
             return;
         }
-        if !inbound {
+        if role != Role::Inbound {
             self.server
                 .peers
                 .write()
@@ -110,12 +122,13 @@ impl Network {
             self.stop.clone(),
             open.clone(),
             last_useful.clone(),
+            role == Role::Feeler,
         ));
         self.active.insert(
             task.id(),
             Peer {
                 address,
-                inbound,
+                role,
                 open,
                 last_useful,
                 started: Instant::now(),
@@ -134,7 +147,7 @@ impl Network {
         let inbound = || {
             self.active
                 .values()
-                .filter(|peer| peer.inbound && peer.open.load(Ordering::Acquire))
+                .filter(|peer| peer.role == Role::Inbound && peer.open.load(Ordering::Acquire))
         };
         if inbound().any(|peer| peer.address == address)
             || (!ip.is_loopback()
@@ -172,7 +185,7 @@ impl Network {
                 self.last_eviction = Some(now);
             }
         }
-        self.spawn(address, Some(socket));
+        self.spawn(address, Some(socket), Role::Inbound);
     }
 
     fn fill(&mut self, now: Instant, just_aborted: Option<SocketAddr>) {
@@ -181,57 +194,83 @@ impl Network {
                 peer.task.abort();
             }
         }
-        let outbound = || self.active.values().filter(|peer| !peer.inbound);
-        let slots = OUTBOUND_PEERS.saturating_sub(outbound().count());
-        let mut addresses: Vec<_> = outbound().map(|peer| peer.address).collect();
+        let slots = OUTBOUND_PEERS.saturating_sub(
+            self.active
+                .values()
+                .filter(|peer| peer.role == Role::Outbound)
+                .count(),
+        );
+        let mut addresses: Vec<_> = self
+            .active
+            .values()
+            .filter(|peer| peer.role != Role::Inbound)
+            .map(|peer| peer.address)
+            .collect();
         let unix_now = crate::unix_now_i64();
-        if slots == 0 {
-            if now < self.next_rotation {
-                return;
+        if slots > 0 {
+            addresses.extend(just_aborted);
+            let targets = self
+                .server
+                .peers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .targets(unix_now, &addresses, slots);
+            for address in targets {
+                self.spawn(address, None, Role::Outbound);
+                addresses.push(address);
             }
+        }
+        if slots == 0 && now >= self.next_rotation {
             self.next_rotation = now + rotation_interval();
             let book = self.server.peers.read().unwrap_or_else(|e| e.into_inner());
-            if book.targets(unix_now, &addresses, 1).is_empty() {
-                return;
-            }
-            let verified = self
-                .server
-                .verified_outbound
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            let has_verified_non_seed = outbound().any(|peer| {
-                peer.open.load(Ordering::Acquire)
-                    && verified.contains(&peer.address)
-                    && !book.is_seed(peer.address)
-            });
-            let victim = outbound()
-                .filter(|peer| peer.open.load(Ordering::Acquire))
-                .min_by_key(|peer| {
-                    let priority = if !verified.contains(&peer.address)
-                        && now.duration_since(peer.started) >= Duration::from_secs(60)
-                    {
-                        0
-                    } else if has_verified_non_seed && book.is_seed(peer.address) {
-                        1
-                    } else {
-                        2
-                    };
-                    (priority, peer.started)
+            if !book.targets(unix_now, &addresses, 1).is_empty() {
+                let verified = self
+                    .server
+                    .verified_outbound
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                let outbound = || {
+                    self.active
+                        .values()
+                        .filter(|peer| peer.role == Role::Outbound)
+                };
+                let has_verified_non_seed = outbound().any(|peer| {
+                    peer.open.load(Ordering::Acquire)
+                        && verified.contains(&peer.address)
+                        && !book.is_seed(peer.address)
                 });
-            if let Some(victim) = victim {
-                victim.task.abort();
+                let victim = outbound()
+                    .filter(|peer| peer.open.load(Ordering::Acquire))
+                    .min_by_key(|peer| {
+                        let priority = if !verified.contains(&peer.address)
+                            && now.duration_since(peer.started) >= Duration::from_secs(60)
+                        {
+                            0
+                        } else if has_verified_non_seed && book.is_seed(peer.address) {
+                            1
+                        } else {
+                            2
+                        };
+                        (priority, peer.started)
+                    });
+                if let Some(victim) = victim {
+                    victim.task.abort();
+                    self.next_feeler = now + feeler_interval();
+                    return;
+                }
             }
-            return;
         }
-        addresses.extend(just_aborted);
-        let targets = self
-            .server
-            .peers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .targets(unix_now, &addresses, slots);
-        for address in targets {
-            self.spawn(address, None);
+        if now >= self.next_feeler && !self.active.values().any(|peer| peer.role == Role::Feeler) {
+            self.next_feeler = now + feeler_interval();
+            let target = self
+                .server
+                .peers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .feeler_target(unix_now, &addresses);
+            if let Some(address) = target {
+                self.spawn(address, None, Role::Feeler);
+            }
         }
     }
 
@@ -248,19 +287,24 @@ impl Network {
             .remove(&id)
             .expect("joined unknown pool peer task");
         let cancelled = matches!(&result, Err(error) if error.is_cancelled());
-        if !peer.inbound {
+        if peer.role == Role::Outbound {
             self.server
                 .verified_outbound
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|&address| address != peer.address);
-            if !self.stop.load(Ordering::Acquire) && !cancelled {
-                self.server
-                    .peers
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .outcome(peer.address, false, crate::unix_now_i64());
-            }
+        }
+        let failed = match peer.role {
+            Role::Inbound => false,
+            Role::Outbound => !cancelled,
+            Role::Feeler => matches!(&result, Ok((_, Err(_)))),
+        };
+        if failed && !self.stop.load(Ordering::Acquire) {
+            self.server
+                .peers
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .outcome(peer.address, false, crate::unix_now_i64());
         }
         match result {
             Ok((_, Err(error))) => log::debug!("peer {}: {error}", peer.address),
@@ -270,7 +314,7 @@ impl Network {
             }
             _ => {}
         }
-        Ok((!peer.inbound && cancelled).then_some(peer.address))
+        Ok((peer.role == Role::Outbound && cancelled).then_some(peer.address))
     }
 
     async fn supervise(

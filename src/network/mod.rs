@@ -27,6 +27,14 @@ pub const INBOUND_PEERS: usize = 128;
 const HEADS_REPAIR_INTERVAL: Duration = Duration::from_secs(30);
 const HEADS_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 
+pub(crate) fn default_port(network: grin_core::global::ChainTypes) -> u16 {
+    if network == grin_core::global::ChainTypes::Testnet {
+        13417
+    } else {
+        3417
+    }
+}
+
 fn peer_interval() -> Duration {
     Duration::from_secs(rand::random_range(60..=120))
 }
@@ -36,14 +44,7 @@ fn lock(node: &Arc<Mutex<Node>>) -> Result<std::sync::MutexGuard<'_, Node>> {
         .map_err(|_| Error::Invalid("node sequencer poisoned"))
 }
 pub(crate) fn normalize(address: SocketAddr) -> SocketAddr {
-    let ip = match address.ip() {
-        std::net::IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map(std::net::IpAddr::V4)
-            .unwrap_or(std::net::IpAddr::V6(ip)),
-        ip => ip,
-    };
-    SocketAddr::new(ip, address.port())
+    SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
 pub(crate) use supervisor::start_on;
@@ -368,6 +369,7 @@ async fn acquire_turns_async(
     stop: &AtomicBool,
     serving: &Arc<Serving>,
     bans: &bans::IpBans,
+    feeler: bool,
 ) -> Result<(bool, bool)> {
     let kind = serving.profile.network;
     let notice_tips = connection.notices();
@@ -430,6 +432,9 @@ async fn acquire_turns_async(
         session.pending = pending;
         (queue, verified)
     };
+    if feeler && verified {
+        return Ok((false, true));
+    }
     if let Some(pivot) = queue
         .iter()
         .position(|tip| Some(*tip) == session.sync_cursor)
