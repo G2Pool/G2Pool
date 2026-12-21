@@ -284,7 +284,10 @@ fn binding_reselection_skips_low_kernels_and_their_dependents(node: &Node, pool:
         let (_, output) = native_reward_key(output);
         let kernel = loop {
             let kernel = wallet::kernel(ONE_KEY, features).unwrap();
-            if native::kernel_passes_floor(&kernel) != low {
+            let hash = kernel.hash();
+            let bytes = hash.as_bytes();
+            let grindable = !(bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] < 0x10);
+            if native::kernel_passes_floor(&kernel) != low && grindable {
                 break kernel;
             }
         };

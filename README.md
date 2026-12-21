@@ -26,17 +26,13 @@ Start on mainnet:
 g2pool
 ```
 
-Point miners on this machine at the local Stratum listener (no pool account or Grin address required):
+Point your miners or LAN ASICs at the Stratum listener (no pool account or Grin address required; listens on `0.0.0.0:3420` mainnet and `0.0.0.0:13420` testnet by default):
 
 ```text
-127.0.0.1:3420
+<node-ip>:3420
 ```
 
-To accept miners from other machines, bind Stratum to a non-loopback address (for example `0.0.0.0:3420` for all interfaces, or a specific IP):
-
-```sh
-g2pool --stratum-listen 0.0.0.0:3420
-```
+On a public server, bind to localhost (`--stratum-listen 127.0.0.1:3420`) or firewall port `3420` so only your own rigs can connect.
 
 G2Pool peers listen on `3417` for mainnet and `13417` for testnet by default (embedded Grin P2P uses `3418` / `13418`). Forward `3417` and `3418` if you want to accept inbound peers.
 
