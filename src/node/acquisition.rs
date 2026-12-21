@@ -544,6 +544,7 @@ impl Node {
         drop(turn.source.take());
         let tip = turn.tip;
         let origin = turn.origin;
+        let critical = turn.critical;
         let validation_anchor = &turn.validation_anchor;
         let progressed = turn.progressed;
         let checked_at = turn.checked_at;
@@ -622,7 +623,7 @@ impl Node {
             let progress = outcome?;
             if !task.rank_checked
                 && task.session.as_ref().is_some_and(Session::is_ranked)
-                && !turn.critical
+                && !critical
                 && origin.is_none()
                 && !matches!(progress, EvaluationProgress::Ready(_))
             {
@@ -657,11 +658,13 @@ impl Node {
                     self.tasks.get_mut(&tip).expect("ranked task").rank_checked = true;
                 }
             }
-            if let Some(task) = self.tasks.get_mut(&tip) {
-                task.waiting = match &progress {
-                    EvaluationProgress::Missing(key) => Some(*key),
-                    _ => None,
-                };
+            if let EvaluationProgress::Missing(key) = progress {
+                if self.store.byte_length(key).is_ok() {
+                    return Ok(EvaluationProgress::Pending);
+                }
+                if let Some(task) = self.tasks.get_mut(&tip) {
+                    task.waiting = Some(key);
+                }
             }
             if let EvaluationProgress::Ready(result) = &progress {
                 let facts = self
@@ -694,14 +697,19 @@ impl Node {
                     Err(Error::Unavailable(key))
                         if result.required.contains(&key) || key.kind == Kind::CouponPage =>
                     {
+                        let present = self.store.byte_length(key).is_ok();
                         if let Some(task) = self.tasks.get_mut(&tip) {
-                            task.waiting = Some(key);
+                            task.waiting = (!present).then_some(key);
                             task.acquired
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner())
                                 .insert(key);
                         }
-                        return Ok(EvaluationProgress::Missing(key));
+                        return Ok(if present {
+                            EvaluationProgress::Pending
+                        } else {
+                            EvaluationProgress::Missing(key)
+                        });
                     }
                     Err(error) => {
                         retry_view = true;
@@ -719,14 +727,11 @@ impl Node {
                     self.warm = Some((result.anchor.clone(), facts));
                 }
                 self.publish_snapshot()?;
-            } else if matches!(progress, EvaluationProgress::Missing(_))
-                && self.indexed_dependency(tip).is_none()
-            {
-                return Ok(EvaluationProgress::Pending);
             }
             Ok(progress)
         })();
 
+        let mut scheduled_retry = false;
         let result = match result {
             Err(mut error) => {
                 let mut retry = !self.native_sync.is_syncing()
@@ -759,6 +764,7 @@ impl Node {
                         }
                         task.waiting = None;
                         task.native_retry_at = Some(Instant::now() + Duration::from_secs(1));
+                        scheduled_retry = true;
                     }
                 } else {
                     self.tasks.remove(&tip);
@@ -767,7 +773,15 @@ impl Node {
             }
             result => result,
         };
-        self.acquisition_wake.notify_one();
+        if !critical
+            || scheduled_retry
+            || matches!(
+                &result,
+                Ok(EvaluationProgress::Ready(_) | EvaluationProgress::Pending)
+            )
+        {
+            self.acquisition_wake.notify_one();
+        }
         if let Some(origin) = origin {
             return self.finish_pending_head(origin, tip, validation_anchor, progressed, result);
         }

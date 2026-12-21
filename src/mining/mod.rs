@@ -406,6 +406,9 @@ fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
             .checked_add(1)
             .ok_or(Error::Invalid("timestamp overflow"))?,
     );
+    if timestamp > view.now.saturating_add(i64::from(view.profile.future_seconds())) {
+        return Err(Error::Future);
+    }
     let height = native_parent.height + 1;
     let reserved_commitments = settlement
         .coupons
