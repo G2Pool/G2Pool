@@ -28,8 +28,16 @@ pub struct Request {
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Status,
+    EstimateWithdrawal {
+        #[serde(default)]
+        amount: Option<u64>,
+    },
     Withdraw {
         amount: Option<u64>,
+        #[serde(default)]
+        amount_includes_fee: bool,
+        #[serde(default)]
+        expected_fee: Option<u64>,
     },
     WithdrawalReply {
         slatepack: String,
@@ -263,10 +271,17 @@ impl Service {
             command => {
                 use crate::wallet::payments::WorkerAction;
                 let action = match command {
-                    Command::Withdraw { amount: None } => WorkerAction::Resume,
+                    Command::EstimateWithdrawal { amount } => WorkerAction::Estimate(amount),
+                    Command::Withdraw { amount: None, .. } => WorkerAction::Resume,
                     Command::Withdraw {
                         amount: Some(amount),
-                    } => WorkerAction::Offer(amount),
+                        amount_includes_fee,
+                        expected_fee,
+                    } => WorkerAction::Offer {
+                        amount,
+                        amount_includes_fee,
+                        expected_fee,
+                    },
                     Command::WithdrawalReply { slatepack } => WorkerAction::Finalize(slatepack),
                     Command::CancelWithdrawal { id } => WorkerAction::Cancel(id),
                     Command::Status => unreachable!(),

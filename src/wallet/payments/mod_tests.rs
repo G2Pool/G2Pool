@@ -198,7 +198,7 @@ fn coinbases_follow_reorgs_without_losing_pending_withdrawal_locks() {
     assert!(rewards
         .iter()
         .all(|reward| read_output(reward).eligible_to_spend(original.height, 1)));
-    wallet.offer(1_000_000_000).unwrap();
+    wallet.offer(1_000_000_000, false, None).unwrap();
     let (locked, unspent): (Vec<_>, Vec<_>) = rewards
         .iter()
         .partition(|reward| read_output(reward).status == OutputStatus::Locked);
@@ -405,7 +405,7 @@ fn offer_receive_pack<S: NodeClient + 'static, R: NodeClient + 'static>(
 ) {
     let WithdrawalResult::AwaitingResponse {
         slatepack: offer, ..
-    } = sender.offer(amount).unwrap()
+    } = sender.offer(amount, false, None).unwrap()
     else {
         panic!("expected withdrawal offer");
     };
@@ -433,6 +433,84 @@ fn offer_receive_pack<S: NodeClient + 'static, R: NodeClient + 'static>(
 }
 
 #[test]
+fn max_withdrawal_spends_the_largest_batch_at_the_weight_limit_without_change() {
+    use grin_keychain::{ExtKeychain, Keychain};
+    use grin_wallet_libwallet::{OutputData, OutputStatus};
+
+    let (chain, _, dir) = crate::node::tests::test_chain(None);
+    global::set_local_accept_fee_base(1);
+    let wallet = Payments::create(dir.path(), direct_client(chain.clone())).unwrap();
+    wallet.refresh(&chain).unwrap();
+    let max_inputs = super::max_payment_inputs() as u32;
+    assert!(
+        grin_core::core::Transaction::weight_by_iok(u64::from(max_inputs), 1, 1)
+            <= global::max_block_weight() / 2
+    );
+    assert!(
+        grin_core::core::Transaction::weight_by_iok(u64::from(max_inputs) + 1, 1, 1)
+            > global::max_block_weight() / 2
+    );
+    let value = |child| 1_000_000_000 + u64::from(child);
+    wallet
+        .with_backend(|backend| {
+            let parent = backend.parent_key_id();
+            let mut batch = backend.batch(wallet.mask.as_ref())?;
+            for child in 0..=max_inputs {
+                batch.save(OutputData {
+                    root_key_id: parent.clone(),
+                    key_id: ExtKeychain::derive_key_id(3, 0, 0, child, 0),
+                    n_child: child,
+                    mmr_index: None,
+                    commit: None,
+                    value: value(child),
+                    status: OutputStatus::Unspent,
+                    height: 0,
+                    lock_height: 0,
+                    is_coinbase: false,
+                    tx_log_entry: None,
+                })?;
+            }
+            batch.save_child_index(&parent, max_inputs + 1)?;
+            batch.commit()?;
+            Ok(())
+        })
+        .unwrap();
+
+    let gross = (1..=max_inputs).map(value).sum::<u64>();
+    let fee = grin_core::libtx::tx_fee(max_inputs as usize, 1, 1);
+    assert_eq!(
+        wallet.estimate(None).unwrap(),
+        WithdrawalResult::Estimate {
+            amount: gross - fee,
+            fee,
+            truncated: true
+        },
+    );
+    assert!(wallet.load_intent().unwrap().is_none());
+    assert!(wallet.offer(gross, true, Some(fee + 1)).is_err());
+    let offer = wallet.offer(gross, true, Some(fee)).unwrap();
+    assert_eq!(wallet.resume().unwrap(), offer);
+    assert_eq!(wallet.offer(gross, true, Some(fee)).unwrap(), offer);
+    let (intent, slate) = wallet.load_intent().unwrap().unwrap();
+    assert_eq!(intent.amount, gross - fee);
+    assert_eq!(slate.fee_fields.fee(), fee);
+    wallet
+        .with_backend(|backend| {
+            let context = backend.get_private_context(wallet.mask.as_ref(), slate.id.as_bytes())?;
+            assert_eq!(context.input_ids.len(), max_inputs as usize);
+            assert!(context.output_ids.is_empty());
+            let remaining: Vec<_> = backend
+                .iter()?
+                .filter(|output| output.status == OutputStatus::Unspent)
+                .map(|output| output.value)
+                .collect();
+            assert_eq!(remaining, [value(0)]);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn withdrawal_round_trip_recovers_crashes_and_guards_stale_head() {
     use grin_wallet_libwallet::{retrieve_txs, SlateState, TxLogEntryType};
 
@@ -450,7 +528,7 @@ fn withdrawal_round_trip_recovers_crashes_and_guards_stale_head() {
     chain
         .process_block(block, grin_chain::Options::MINE)
         .unwrap();
-    assert!(sender.offer(amount).is_err());
+    assert!(sender.offer(amount, false, None).is_err());
     assert!(sender.withdrawal().unwrap().is_none());
     sender.refresh(&chain).unwrap();
 
@@ -468,7 +546,7 @@ fn withdrawal_round_trip_recovers_crashes_and_guards_stale_head() {
     };
 
     // A crash after locking inputs but before publishing the offer leaves an orphan.
-    sender.offer(amount).unwrap();
+    sender.offer(amount, false, None).unwrap();
     let (_, orphan) = sender.load_intent().unwrap().unwrap();
     std::fs::remove_file(&intent_path).unwrap();
     drop(sender);
@@ -479,7 +557,7 @@ fn withdrawal_round_trip_recovers_crashes_and_guards_stale_head() {
         TxLogEntryType::TxSentCancelled
     );
 
-    sender.offer(amount).unwrap();
+    sender.offer(amount, false, None).unwrap();
     let (_, orphan) = sender.load_intent().unwrap().unwrap();
     std::fs::remove_file(&intent_path).unwrap();
     let (first, _, packed) = offer_receive_pack(&sender, &receiver, amount);
@@ -491,7 +569,10 @@ fn withdrawal_round_trip_recovers_crashes_and_guards_stale_head() {
     assert_eq!(pending.id, first.id.to_string());
     assert_eq!(pending.amount, amount);
     assert_eq!(pending.fee, first.fee_fields.fee());
-    assert_eq!(sender.resume().unwrap(), sender.offer(amount).unwrap());
+    assert_eq!(
+        sender.resume().unwrap(),
+        sender.offer(amount, false, None).unwrap()
+    );
     assert!(sender.finalize("invalid reply").is_err());
     assert_eq!(sender.withdrawal().unwrap(), Some(pending));
 
@@ -602,7 +683,7 @@ fn withdrawal_round_trip_recovers_crashes_and_guards_stale_head() {
     assert!(sender
         .reward(&signer, grin_core::consensus::REWARD)
         .is_err());
-    assert!(sender.offer(amount).is_err());
+    assert!(sender.offer(amount, false, None).is_err());
     assert!(sender.withdrawal().unwrap().is_none());
 }
 
@@ -729,7 +810,7 @@ fn reorged_confirmed_withdrawal_keeps_its_coinbase_locked_and_rebroadcasts() {
                 .key_id)
         })
         .unwrap();
-    sender.offer(1_000_000_000).unwrap();
+    sender.offer(1_000_000_000, false, None).unwrap();
     assert_eq!(output(&change_key).status, OutputStatus::Locked);
     assert!(sender.cancel(None).unwrap());
     assert_eq!(output(&change_key).status, OutputStatus::Unspent);
@@ -755,7 +836,7 @@ fn reorged_confirmed_withdrawal_keeps_its_coinbase_locked_and_rebroadcasts() {
     assert_eq!(input_status(), OutputStatus::Locked);
     assert_eq!(output(&change_key).status, OutputStatus::Reverted);
     assert_eq!(output(&change_key).tx_log_entry, None);
-    assert!(sender.offer(1_000_000_000).is_err());
+    assert!(sender.offer(1_000_000_000, false, None).is_err());
     sender.rebroadcast().unwrap();
     assert_eq!(client.posts.load(Ordering::SeqCst), 2);
     mine_payment(chain, &tx);
@@ -803,7 +884,7 @@ fn interrupted_scan_reconciles_committed_outputs_for_each_parent() {
         &[],
     );
     assert!(wallet.reward(&signer, value).is_err());
-    assert!(wallet.offer(1_000_000_000).is_err());
+    assert!(wallet.offer(1_000_000_000, false, None).is_err());
     let position = chain.get_unspent(commit).unwrap().unwrap().1;
     let spent = ExtKeychain::derive_key_id(3, 1, 0, 23, 0);
     let ahead = ExtKeychain::derive_key_id(3, 2, 0, 31, 0);
@@ -862,7 +943,7 @@ fn interrupted_scan_reconciles_committed_outputs_for_each_parent() {
 
     let resumed = Payments::open(&data, client).unwrap();
     assert!(resumed.reward(&signer, value).is_err());
-    assert!(resumed.offer(1_000_000_000).is_err());
+    assert!(resumed.offer(1_000_000_000, false, None).is_err());
     resumed.refresh(&chain).unwrap();
     let recovered = resumed.status_snapshot([7; 32], "ready", None).unwrap();
     assert_eq!(recovered.balance.unwrap().total, value);

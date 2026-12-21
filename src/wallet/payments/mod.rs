@@ -4,7 +4,11 @@ use super::{
 };
 use crate::status::runtime::{wallet_snapshot, WalletSnapshot};
 use crate::{Error, Result};
-use grin_core::core::{committed::Committed, hash::Hashed, Transaction, Weighting};
+use grin_core::{
+    consensus::INPUT_WEIGHT,
+    core::{committed::Committed, hash::Hashed, Transaction, Weighting},
+    global,
+};
 use grin_keychain::{ExtKeychain, Identifier, Keychain, SwitchCommitmentType};
 use grin_util::{
     secp::{key::SecretKey, pedersen::Commitment},
@@ -46,6 +50,7 @@ pub struct Payments<C: NodeClient + 'static> {
     child_indices_reconciled: AtomicBool,
     pub(super) finder: Mutex<Option<FinderReward>>,
     pub(crate) pending_catalogue: AtomicBool,
+    pub(crate) restore_gap_applied: AtomicBool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +64,11 @@ pub struct Withdrawal {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum WithdrawalResult {
     Idle,
+    Estimate {
+        amount: u64,
+        fee: u64,
+        truncated: bool,
+    },
     AwaitingResponse {
         id: String,
         amount: u64,
@@ -199,6 +209,7 @@ impl<C: NodeClient + 'static> Payments<C> {
             child_indices_reconciled: AtomicBool::new(child_indices_reconciled),
             finder: Mutex::default(),
             pending_catalogue: AtomicBool::new(false),
+            restore_gap_applied: AtomicBool::new(false),
         })
     }
     pub fn signer(&self) -> Result<super::Signer> {
@@ -883,14 +894,77 @@ impl<C: NodeClient + 'static> Payments<C> {
             None => Ok(WithdrawalResult::Idle),
         }
     }
-    pub(super) fn offer(&self, amount: u64) -> Result<WithdrawalResult> {
+    pub(super) fn estimate(&self, amount: Option<u64>) -> Result<WithdrawalResult> {
+        self.require_catalogue_ready()?;
+        if self.load_intent()?.is_some() {
+            return Err(Error::Invalid("a withdrawal is already pending"));
+        }
+        self.cancel_orphaned(None)?;
+        self.with_backend(|backend| {
+            let tip = self.require_withdrawal_tip(backend)?;
+            let amount_includes_fee = amount.is_none();
+            let (amount, truncated) = match amount {
+                Some(amount) => (amount, false),
+                None => max_payment_amount(backend, tip.0)?,
+            };
+            check_amount(amount)?;
+            let args = payment_args(amount, amount_includes_fee, true);
+            let slate = owner::init_send_tx(backend, self.mask.as_ref(), args, false)?;
+            let fee = slate.fee_fields.fee();
+            let amount = if amount_includes_fee {
+                amount
+                    .checked_sub(fee)
+                    .filter(|&net| net > 0)
+                    .ok_or(Error::Invalid(
+                        "spendable balance is too small to cover the withdrawal fee",
+                    ))?
+            } else {
+                amount
+            };
+            check_estimated_payment_weight(fee)?;
+            check_withdrawal_tip(backend, &tip)?;
+            Ok(WithdrawalResult::Estimate {
+                amount,
+                fee,
+                truncated,
+            })
+        })
+    }
+
+    fn require_withdrawal_tip(
+        &self,
+        backend: &mut WalletBackend<C, ExtKeychain>,
+    ) -> Result<(u64, String)> {
+        self.require_allocation_ready(backend)?;
+        let scanned = backend.last_scanned_block()?;
+        let tip = backend.w2n_client().get_chain_tip()?;
+        if (scanned.height, scanned.hash) != tip {
+            return Err(Error::Invalid(
+                "Grin wallet is waiting to scan the current block. Retry after it refreshes.",
+            ));
+        }
+        Ok(tip)
+    }
+
+    pub(super) fn offer(
+        &self,
+        amount: u64,
+        amount_includes_fee: bool,
+        expected_fee: Option<u64>,
+    ) -> Result<WithdrawalResult> {
         check_amount(amount)?;
         if let Some((previous, original)) = self.load_intent()? {
-            if previous.amount == amount {
+            let fee = original.fee_fields.fee();
+            let matches = if amount_includes_fee {
+                previous.amount.checked_add(fee) == Some(amount)
+            } else {
+                previous.amount == amount
+            };
+            if matches {
                 return Ok(WithdrawalResult::AwaitingResponse {
                     id: previous.id,
-                    amount,
-                    fee: original.fee_fields.fee(),
+                    amount: previous.amount,
+                    fee,
                     slatepack: previous.outgoing,
                 });
             }
@@ -900,31 +974,30 @@ impl<C: NodeClient + 'static> Payments<C> {
             )));
         }
         self.cancel_orphaned(None)?;
-        let args = InitTxArgs {
-            amount,
-            minimum_confirmations: 1,
-            max_outputs: 500,
-            num_change_outputs: 1,
-            selection_strategy_is_use_all: false,
-            refresh_outputs_from_node: false,
-            ..Default::default()
-        };
         self.require_catalogue_ready()?;
         let slate = self.with_backend(|backend| {
-            self.require_allocation_ready(backend)?;
-            let scanned = backend.last_scanned_block()?;
-            let tip = backend.w2n_client().get_chain_tip()?;
-            if (scanned.height, scanned.hash) != tip {
-                return Err(Error::Invalid("Grin wallet is waiting to scan the current block; retry the withdrawal after it refreshes"));
+            let tip = self.require_withdrawal_tip(backend)?;
+            if amount_includes_fee && max_payment_amount(backend, tip.0)?.0 != amount {
+                return Err(Error::Invalid(
+                    "spendable balance changed. Preview the withdrawal again.",
+                ));
             }
+            let args = payment_args(amount, amount_includes_fee, false);
             let slate = owner::init_send_tx(backend, self.mask.as_ref(), args, false)?;
             let checked = (|| {
-                if backend.w2n_client().get_chain_tip()? != tip {
+                check_withdrawal_tip(backend, &tip)?;
+                if expected_fee.is_some_and(|fee| slate.fee_fields.fee() != fee) {
                     return Err(Error::Invalid(
-                        "Grin head changed during withdrawal input selection",
+                        "withdrawal fee changed. Preview the withdrawal again.",
                     ));
                 }
-                let context = backend.get_private_context(self.mask.as_ref(), slate.id.as_bytes())?;
+                let context =
+                    backend.get_private_context(self.mask.as_ref(), slate.id.as_bytes())?;
+                if amount_includes_fee && !context.output_ids.is_empty() {
+                    return Err(Error::Invalid(
+                        "spendable balance changed. Preview the withdrawal again.",
+                    ));
+                }
                 check_payment_weight(
                     context.input_ids.len() as u64,
                     context.output_ids.len() as u64,
@@ -944,13 +1017,13 @@ impl<C: NodeClient + 'static> Payments<C> {
         let outgoing = packer.armor_slatepack(&packer.create_slatepack(&slate)?)?;
         let i = Intent {
             id: slate.id.to_string(),
-            amount,
+            amount: slate.amount,
             outgoing,
         };
         self.save(&i)?;
         Ok(WithdrawalResult::AwaitingResponse {
             id: i.id,
-            amount,
+            amount: i.amount,
             fee: slate.fee_fields.fee(),
             slatepack: i.outgoing,
         })
@@ -1135,13 +1208,82 @@ fn output_commitment(keychain: &ExtKeychain, output: &OutputData) -> Result<Comm
 fn is_signed(tx: &Transaction) -> bool {
     tx.validate(Weighting::AsTransaction).is_ok()
 }
+fn max_payment_inputs() -> usize {
+    ((global::max_block_weight() / 2 - Transaction::weight_by_iok(0, 1, 1)) / INPUT_WEIGHT) as usize
+}
+
+fn max_payment_amount<C: NodeClient>(
+    backend: &mut WalletBackend<C, ExtKeychain>,
+    height: u64,
+) -> Result<(u64, bool)> {
+    let parent = backend.parent_key_id();
+    let mut values: Vec<_> = backend
+        .iter()?
+        .filter(|output| output.root_key_id == parent && output.eligible_to_spend(height, 1))
+        .map(|output| output.value)
+        .collect();
+    values.sort_unstable();
+    let max_inputs = max_payment_inputs();
+    let truncated = values.len() > max_inputs;
+    // With this gross debit Grin's final ascending window matches the largest batch exactly.
+    let gross = values
+        .into_iter()
+        .rev()
+        .take(max_inputs)
+        .try_fold(0u64, |sum, value| {
+            sum.checked_add(value)
+                .ok_or(Error::Invalid("withdrawal total debit overflow"))
+        })?;
+    if gross == 0 {
+        return Err(Error::Invalid("no spendable balance to withdraw"));
+    }
+    Ok((gross, truncated))
+}
+
+fn payment_args(amount: u64, amount_includes_fee: bool, estimate_only: bool) -> InitTxArgs {
+    InitTxArgs {
+        amount,
+        minimum_confirmations: 1,
+        max_outputs: if amount_includes_fee {
+            max_payment_inputs() as u32
+        } else {
+            500
+        },
+        num_change_outputs: 1,
+        selection_strategy_is_use_all: false,
+        refresh_outputs_from_node: false,
+        amount_includes_fee: Some(amount_includes_fee),
+        estimate_only: Some(estimate_only),
+        ..Default::default()
+    }
+}
+
+fn check_withdrawal_tip<C: NodeClient>(
+    backend: &mut WalletBackend<C, ExtKeychain>,
+    tip: &(u64, String),
+) -> Result<()> {
+    if &backend.w2n_client().get_chain_tip()? != tip {
+        return Err(Error::Invalid(
+            "Grin head changed during withdrawal input selection",
+        ));
+    }
+    Ok(())
+}
+
+fn check_estimated_payment_weight(fee: u64) -> Result<()> {
+    // Grin's estimate exposes the fee, which is transaction weight times the fee base.
+    check_payment_weight_limit(fee / global::get_accept_fee_base())
+}
+
 fn check_payment_weight(inputs: u64, change_outputs: u64) -> Result<()> {
     let outputs = change_outputs
         .checked_add(1)
         .ok_or(Error::Invalid("payment output count overflow"))?;
-    if grin_core::core::Transaction::weight_by_iok(inputs, outputs, 1)
-        > grin_core::global::max_block_weight() / 2
-    {
+    check_payment_weight_limit(Transaction::weight_by_iok(inputs, outputs, 1))
+}
+
+fn check_payment_weight_limit(weight: u64) -> Result<()> {
+    if weight > global::max_block_weight() / 2 {
         return Err(Error::Invalid(
             "payment exceeds native transaction weight limit",
         ));
@@ -1189,6 +1331,15 @@ pub fn parse_amount(s: &str) -> Result<u64> {
         .ok_or(Error::Invalid("amount overflow"))?;
     check_amount(amount)?;
     Ok(amount)
+}
+
+pub(crate) fn parse_withdrawal_amount(input: &str) -> Result<Option<u64>> {
+    let input = input.trim();
+    if input.is_empty() {
+        Ok(None)
+    } else {
+        parse_amount(input).map(Some)
+    }
 }
 
 #[cfg(test)]

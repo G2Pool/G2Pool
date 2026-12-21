@@ -1,6 +1,8 @@
 mod lifecycle;
 pub mod payments;
 
+const RESTORE_DERIVATION_GAP: u32 = 2048;
+
 pub(crate) fn format_amount(value: u64) -> String {
     format!(
         "{}.{:09} GRIN",
@@ -267,6 +269,23 @@ impl CatalogueDraft {
                 derivation_floor,
             });
         };
+        payments
+            .require_child_indices_reconciled()
+            .map_err(|error| Error::NativeUnavailable(error.to_string()))?;
+        if payments.catalogue_recovery_pending()
+            && self.stored_floor.is_none()
+            && self.recovered_floor.is_none()
+            && !payments.restore_gap_applied.load(Ordering::Acquire)
+        {
+            // Unpublished coupons can still be live beyond the scanned floor.
+            let gap = RESTORE_DERIVATION_GAP + rand::random_range(0..RESTORE_DERIVATION_GAP);
+            let floor = payments
+                .catalogue_next_child()?
+                .checked_add(gap)
+                .ok_or(Error::Invalid("wallet derivation capacity exhausted"))?;
+            payments.preserve_catalogue_derivation(self.owner, floor, None)?;
+            payments.restore_gap_applied.store(true, Ordering::Release);
+        }
         let CatalogueDraft {
             previous,
             restore_pages,
@@ -277,9 +296,6 @@ impl CatalogueDraft {
             replacements,
             ..
         } = self;
-        payments
-            .require_child_indices_reconciled()
-            .map_err(|error| Error::NativeUnavailable(error.to_string()))?;
         let paths = payments.reserve_reward_paths(replacements.len())?;
         let mut changed = BTreeSet::new();
         for ((page, index, value), path) in replacements.into_iter().zip(paths) {

@@ -11,7 +11,12 @@ use std::{
 
 pub enum WorkerAction {
     Resume,
-    Offer(u64),
+    Estimate(Option<u64>),
+    Offer {
+        amount: u64,
+        amount_includes_fee: bool,
+        expected_fee: Option<u64>,
+    },
     Finalize(String),
     Cancel(Option<String>),
 }
@@ -163,7 +168,10 @@ fn run(
             Ok(request) => {
                 let mutating = matches!(
                     request.action,
-                    WorkerAction::Offer(_) | WorkerAction::Finalize(_) | WorkerAction::Cancel(_)
+                    WorkerAction::Estimate(_)
+                        | WorkerAction::Offer { .. }
+                        | WorkerAction::Finalize(_)
+                        | WorkerAction::Cancel(_)
                 );
                 let recheck_rebroadcast = matches!(
                     request.action,
@@ -178,7 +186,12 @@ fn run(
                     }
                     match request.action {
                         WorkerAction::Resume => payments.resume(),
-                        WorkerAction::Offer(amount) => payments.offer(amount),
+                        WorkerAction::Estimate(amount) => payments.estimate(amount),
+                        WorkerAction::Offer {
+                            amount,
+                            amount_includes_fee,
+                            expected_fee,
+                        } => payments.offer(amount, amount_includes_fee, expected_fee),
                         WorkerAction::Finalize(slatepack) => payments.finalize(&slatepack),
                         WorkerAction::Cancel(expected_id) => {
                             payments.cancel(expected_id.as_deref()).map(|cancelled| {

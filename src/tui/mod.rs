@@ -34,6 +34,12 @@ struct Snapshot {
     stratum: StratumSnapshot,
 }
 
+impl Snapshot {
+    fn pending_withdrawal(&self) -> Option<&crate::wallet::payments::Withdrawal> {
+        self.wallet.as_ref().ok()?.withdrawal.as_ref()
+    }
+}
+
 struct Screen {
     snapshot: Option<Snapshot>,
     tab: usize,
@@ -141,6 +147,12 @@ pub(crate) fn run(
                         mining: sources.mining.status(),
                         stratum: sources.mining.telemetry().snapshot(),
                     });
+                    screen.withdrawal.sync_pending(
+                        screen
+                            .snapshot
+                            .as_ref()
+                            .and_then(Snapshot::pending_withdrawal),
+                    );
                     next = Instant::now() + Duration::from_secs(1);
                 }
                 terminal.draw(|frame| {
@@ -164,8 +176,7 @@ pub(crate) fn run(
                         let withdrawal = screen
                             .snapshot
                             .as_ref()
-                            .and_then(|snapshot| snapshot.wallet.as_ref().ok())
-                            .and_then(|wallet| wallet.withdrawal.as_ref());
+                            .and_then(Snapshot::pending_withdrawal);
                         if let Some(action) = screen.withdrawal.event(&event, withdrawal) {
                             let sources = reporting
                                 .sources

@@ -43,7 +43,7 @@ fn control_requests_are_authenticated_and_endpoint_is_removed_on_shutdown() {
             .block_on(serve_async(listener, signal, |request| {
                 assert!(matches!(
                     request.command,
-                    Command::Withdraw { amount: None }
+                    Command::Withdraw { amount: None, .. }
                 ));
                 Response {
                     result: ResponseResult::Ok {
@@ -52,7 +52,15 @@ fn control_requests_are_authenticated_and_endpoint_is_removed_on_shutdown() {
                 }
             }))
     });
-    let response = call(dir.path(), Command::Withdraw { amount: None }).unwrap();
+    let response = call(
+        dir.path(),
+        Command::Withdraw {
+            amount: None,
+            amount_includes_fee: false,
+            expected_fee: None,
+        },
+    )
+    .unwrap();
     assert!(matches!(
         response.result,
         ResponseResult::Ok {

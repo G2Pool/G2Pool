@@ -2,13 +2,16 @@ use super::render::aligned_field;
 use crate::{
     wallet::{
         format_amount,
-        payments::{parse_amount, Withdrawal, WithdrawalResult, WorkerAction, MAX_SLATEPACK_BYTES},
+        payments::{
+            parse_withdrawal_amount, Withdrawal, WithdrawalResult, WorkerAction,
+            MAX_SLATEPACK_BYTES,
+        },
     },
     Result,
 };
 use crossterm::{
     clipboard::CopyToClipboard,
-    event::{Event, KeyCode, KeyModifiers},
+    event::{Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
 };
 use ratatui::{
@@ -24,9 +27,18 @@ enum Editor {
     Reply { id: String, input: String },
 }
 
+struct Preview {
+    amount: u64,
+    fee: u64,
+    truncated: bool,
+    amount_includes_fee: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     editor: Option<Editor>,
+    preview: Option<Preview>,
+    estimating_max: bool,
     pub busy: bool,
     message: Option<Line<'static>>,
     show_offer: bool,
@@ -34,15 +46,19 @@ pub(super) struct Panel {
 }
 
 impl Panel {
-    fn clear_stale_reply(&mut self, pending: Option<&Withdrawal>) {
+    pub fn sync_pending(&mut self, pending: Option<&Withdrawal>) {
         if matches!(&self.editor, Some(Editor::Reply { id, .. }) if pending.is_none_or(|p| p.id != *id))
+            || (pending.is_some() && matches!(self.editor, Some(Editor::Amount(_))))
         {
             self.editor = None;
+        }
+        if pending.is_some() {
+            self.preview = None;
         }
     }
 
     pub fn editing(&self) -> bool {
-        self.editor.is_some() && !self.busy
+        (self.editor.is_some() || self.preview.is_some()) && !self.busy
     }
 
     pub fn complete(&mut self, result: Result<WithdrawalResult>) {
@@ -52,6 +68,15 @@ impl Panel {
             Ok(value) => {
                 self.editor = None;
                 self.message = match value {
+                    WithdrawalResult::Estimate { amount, fee, truncated } => {
+                        self.preview = Some(Preview {
+                            amount,
+                            fee,
+                            truncated,
+                            amount_includes_fee: self.estimating_max,
+                        });
+                        None
+                    }
                     WithdrawalResult::Completed => Some("Withdrawal finalized and saved. G2Pool will retry broadcast until confirmed."),
                     WithdrawalResult::Cancelled => Some("Unsigned withdrawal cancelled."),
                     WithdrawalResult::NoPendingWithdrawal | WithdrawalResult::Idle => Some("No pending withdrawal."),
@@ -68,7 +93,7 @@ impl Panel {
     }
 
     pub fn event(&mut self, event: &Event, pending: Option<&Withdrawal>) -> Option<WorkerAction> {
-        self.clear_stale_reply(pending);
+        self.sync_pending(pending);
         if self.busy {
             return None;
         }
@@ -78,9 +103,27 @@ impl Panel {
         };
         if key.is_some_and(|key| key.code == KeyCode::Esc) {
             self.editor = None;
+            self.preview = None;
             self.show_offer = false;
             self.offer_scroll = 0;
             self.message = None;
+            return None;
+        }
+        if self.preview.is_some() {
+            if key.is_some_and(|key| key.code == KeyCode::Enter && key.kind == KeyEventKind::Press)
+            {
+                if let Some(preview) = self.preview.take() {
+                    return Some(WorkerAction::Offer {
+                        amount: if preview.amount_includes_fee {
+                            preview.amount + preview.fee
+                        } else {
+                            preview.amount
+                        },
+                        amount_includes_fee: preview.amount_includes_fee,
+                        expected_fee: Some(preview.fee),
+                    });
+                }
+            }
             return None;
         }
         if let Some(editor) = &mut self.editor {
@@ -96,8 +139,11 @@ impl Panel {
             }) {
                 let value = input.trim();
                 let action = if is_amount {
-                    match parse_amount(value) {
-                        Ok(value) => WorkerAction::Offer(value),
+                    match parse_withdrawal_amount(value) {
+                        Ok(amount) => {
+                            self.estimating_max = amount.is_none();
+                            WorkerAction::Estimate(amount)
+                        }
                         Err(error) => {
                             self.message = Some(Line::styled(
                                 error.to_string(),
@@ -204,7 +250,7 @@ impl Panel {
     }
 
     pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, pending: Option<&Withdrawal>) {
-        self.clear_stale_reply(pending);
+        self.sync_pending(pending);
         self.show_offer &= pending.is_some();
         if !self.show_offer {
             self.offer_scroll = 0;
@@ -213,20 +259,29 @@ impl Panel {
             .padding(Padding::horizontal(1))
             .inner(area);
         let mut lines = Vec::new();
-        if let Some(pending) = pending {
+        let amounts = pending
+            .map(|pending| (pending.amount, pending.fee))
+            .or_else(|| {
+                self.preview
+                    .as_ref()
+                    .map(|preview| (preview.amount, preview.fee))
+            });
+        if let Some((amount, fee)) = amounts {
             lines.extend([
-                aligned_field(8, "Amount", format_amount(pending.amount)),
-                aligned_field(8, "Fee", format_amount(pending.fee)),
-                aligned_field(
-                    8,
-                    "Total",
-                    format_amount(pending.amount.saturating_add(pending.fee)),
-                ),
+                aligned_field(8, "Amount", format_amount(amount)),
+                aligned_field(8, "Fee", format_amount(fee)),
+                aligned_field(8, "Total", format_amount(amount.saturating_add(fee))),
             ]);
+        }
+        if pending.is_some() {
             lines.push(Line::raw(
                 "Copy the offer into your receiving wallet, then paste its reply.",
             ));
-        } else {
+        } else if let Some(preview) = &self.preview {
+            if preview.truncated {
+                lines.push(Line::raw("This transfer reaches the single-transaction weight limit. Send the rest separately."));
+            }
+        } else if self.editor.is_none() {
             lines.push(Line::raw("Send GRIN to another wallet using Slatepack."));
         }
         let feedback = if self.busy {
@@ -236,9 +291,11 @@ impl Panel {
         };
         let help = if self.busy {
             "You can change tabs while the wallet finishes."
+        } else if self.preview.is_some() {
+            "Enter: create offer   Esc: cancel"
         } else {
             match (&self.editor, pending) {
-                (Some(Editor::Amount(_)), _) => "Enter: create offer   Esc: close",
+                (Some(Editor::Amount(_)), _) => "Enter: preview fee   Esc: cancel",
                 (Some(Editor::Reply { .. }), _) => "Ctrl+S: submit reply   Esc: close",
                 (None, Some(_)) if self.show_offer => {
                     "j/k: scroll   c: copy   v: hide   p: paste reply   x: cancel"
@@ -271,7 +328,7 @@ impl Panel {
         if let Some(input) = &self.editor {
             let (text, title, placeholder) = match input {
                 Editor::Amount(input) => {
-                    (input, "Amount in GRIN", "Amount, excluding transaction fee")
+                    (input, "Amount in GRIN", "Amount, or leave empty for max")
                 }
                 Editor::Reply { input, .. } => {
                     (input, "Recipient reply", "Paste the reply Slatepack here")
