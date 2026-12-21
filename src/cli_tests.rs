@@ -43,6 +43,7 @@ fn daemon_only_options_are_rejected_with_subcommands() {
     for option in [
         &["--stratum-listen", address][..],
         &["--pool-listen", address],
+        &["--pool-max-inbound", "256"],
         &["--pool-api-listen", address],
         &["--pool-seed", address],
         &["--pool-database-gib", "2"],

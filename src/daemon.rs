@@ -54,6 +54,7 @@ pub struct Config {
     pub pool_seeds: Vec<Seed>,
     pub stratum: SocketAddr,
     pub pool_listeners: Vec<SocketAddr>,
+    pub max_inbound: usize,
     pub grin_host: IpAddr,
     pub grin_port: u16,
     pub grin_api: Option<SocketAddr>,
@@ -115,6 +116,7 @@ impl Config {
             stratum: stratum
                 .unwrap_or_else(|| ([127, 0, 0, 1], if testnet { 13420 } else { 3420 }).into()),
             pool_listeners,
+            max_inbound: crate::network::INBOUND_PEERS,
             grin_host: grin.map(|a| a.ip()).unwrap_or_else(default_grin_host),
             grin_port: grin
                 .map(|a| a.port())
@@ -961,7 +963,7 @@ async fn run_services(
         node.clone(),
         stop.clone(),
         stop_rx.clone(),
-        crate::network::INBOUND_PEERS,
+        config.max_inbound,
     )?);
     runtime
         .async_workers

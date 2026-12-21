@@ -6,6 +6,33 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::super::test_support::TestNetwork as Servers;
 
+#[test]
+fn inbound_eviction_protects_useful_and_older_peers_and_targets_crowded_subnets() {
+    let start = Instant::now();
+    let choose = |subnets: [u8; 8], useful: [i64; 8]| {
+        let candidates = subnets
+            .into_iter()
+            .enumerate()
+            .map(|(index, subnet)| InboundCandidate {
+                address: ([11, subnet, 0, index as u8], 3417).into(),
+                started: start + Duration::from_secs(index as u64),
+                last_useful: useful[index],
+            });
+        inbound_victim(candidates, subnets.len())
+    };
+
+    // The four peers in subnet 1 are protected by progress or uptime.
+    assert_eq!(
+        choose([1, 1, 1, 2, 2, 2, 3, 1], [0, 0, 0, 0, 0, 0, 0, 2]),
+        Some(5)
+    );
+    // Subnet 1 has one candidate and four peers. Subnet 2 has two candidates and three peers.
+    assert_eq!(
+        choose([1, 1, 2, 3, 2, 1, 2, 1], [0, 0, 0, 0, 0, 1, 0, 2]),
+        Some(5)
+    );
+}
+
 impl Servers {
     fn connect(&self, address: SocketAddr, pool_id: Id) -> TcpStream {
         self.runtime.block_on(async {
