@@ -66,6 +66,7 @@ pub struct Node {
     validated: BTreeSet<Id>,
     retained_scores: BTreeMap<Id, ForkScore>,
     tasks: BTreeMap<Id, Task>,
+    ignored_weak: VecDeque<Id>,
     warm: Option<(Anchor, Facts)>,
     pub(crate) output_deltas: Arc<Mutex<crate::native::OutputDeltas>>,
     validation_anchor: Option<Anchor>,
@@ -214,6 +215,7 @@ impl Node {
             validated: BTreeSet::new(),
             retained_scores: BTreeMap::new(),
             tasks: BTreeMap::new(),
+            ignored_weak: VecDeque::new(),
             warm: None,
             output_deltas: Arc::default(),
             validation_anchor: None,
@@ -379,6 +381,106 @@ impl Node {
         }
     }
 
+    pub(super) fn probe_info(bytes: &[u8]) -> Option<(Job, u64)> {
+        let core: Core = decode(bytes).ok()?;
+        let header: grin_core::core::BlockHeader = crate::native::parse(&core.header.0).ok()?;
+        let difficulty = header.pow.to_difficulty(header.height).to_num();
+        Some((core.job, difficulty))
+    }
+
+    pub(super) fn allows_probe(
+        &self,
+        tip: Id,
+        job: &Job,
+        proof_difficulty: u64,
+        view: &View<'_>,
+    ) -> bool {
+        let head = &view.head;
+        if job.anchor.height < self.ingress_floor(head) {
+            return false;
+        }
+        if job.anchor == *head
+            && view
+                .target(head)
+                .is_ok_and(|target| proof_difficulty >= target.difficulty.to_num())
+        {
+            return true;
+        }
+        if self.validation_anchor.as_ref() != Some(head) {
+            return true;
+        }
+        let Some((facts, branch)) = self.best_branch(head) else {
+            return true;
+        };
+        let Some(best_tip) = self.best.and_then(|tip| facts.work(tip)) else {
+            return true;
+        };
+        let low = self.profile.work_low(head.height);
+        let Some((rank, _)) = self
+            .retained_scores
+            .get(&best_tip.id())
+            .and_then(|score| score.at(low))
+        else {
+            return true;
+        };
+        if rank.0 == 0 {
+            return true;
+        }
+        match job.parent {
+            Parent::Root => {
+                let work =
+                    Profile::score_weight(job.anchor.height - low) * u128::from(job.difficulty);
+                (work, Reverse(tip)) > rank
+                    || self.matches_recent_sibling(tip, job, facts, best_tip.id(), head.height)
+            }
+            Parent::Receipt(parent) => {
+                if branch.contains(&parent)
+                    || head.height.saturating_sub(best_tip.job().anchor.height)
+                        >= crate::native::IDLE_RETARGET_BLOCKS
+                {
+                    return true;
+                }
+                let tip_diff = u128::from(best_tip.job().difficulty);
+                let avg_diff = rank.0 / (16 * 384);
+                let min_diff = (tip_diff.min(avg_diff) / 64) as u64;
+                job.difficulty >= min_diff
+            }
+        }
+    }
+
+    fn best_branch(&self, head: &Anchor) -> Option<(&Facts, &Ledger)> {
+        let best = self.best?;
+        let facts = self.verified_facts(head)?;
+        let branch = facts.branch()?;
+        (branch.frames.front()?.id() == best).then_some((facts, branch))
+    }
+
+    fn matches_recent_sibling(
+        &self,
+        tip: Id,
+        job: &Job,
+        facts: &Facts,
+        branch_tip: Id,
+        height: u64,
+    ) -> bool {
+        self.recent_uncle_works(facts, branch_tip)
+            .any(|work| work.id() != tip && work.job().matches_uncle(job, height))
+    }
+
+    fn recent_uncle_works<'a>(
+        &self,
+        facts: &'a Facts,
+        tip: Id,
+    ) -> impl Iterator<Item = &'a crate::native::Work> {
+        // The score ledger can end before uncle depth. Use the ancestry
+        // already authenticated for difficulty checks to cover that gap.
+        std::iter::successors(facts.work(tip), |work| match work.job().parent {
+            Parent::Receipt(parent) => facts.work(parent),
+            Parent::Root => None,
+        })
+        .take(usize::from(self.profile.uncle_depth()))
+    }
+
     fn defers_head(&self, tip: Id) -> bool {
         let (Some(best), Some((anchor, _))) = (self.best, &self.warm) else {
             return false;
@@ -418,6 +520,10 @@ impl Node {
     }
 
     pub(crate) fn knows_head(&self, tip: Id) -> bool {
+        self.ignored_weak.contains(&tip) || self.knows_verified_head(tip)
+    }
+
+    pub(crate) fn knows_verified_head(&self, tip: Id) -> bool {
         self.knows_retained_head(tip)
             || self.best.is_some()
                 && self.warm.as_ref().is_some_and(|(_, facts)| {
@@ -442,16 +548,7 @@ impl Node {
             return Ok((score, true));
         };
         let incumbent = self.retained_scores.get(&best).ok_or(Error::View)?;
-        let incumbent_branch = self
-            .verified_facts(anchor)
-            .and_then(Facts::branch)
-            .filter(|branch| {
-                branch
-                    .frames
-                    .front()
-                    .is_some_and(|frame| frame.id() == best)
-            })
-            .ok_or(Error::View)?;
+        let (_, incumbent_branch) = self.best_branch(anchor).ok_or(Error::View)?;
         let choose = score.beats(branch, incumbent, incumbent_branch, low)?;
         Ok((score, choose))
     }
@@ -590,6 +687,7 @@ impl Node {
         }
         if !extends_previous {
             self.retained_scores.clear();
+            self.ignored_weak.clear();
             if self.validation_anchor.is_some() {
                 self.reorg_epoch = self.reorg_epoch.saturating_add(1);
             }
@@ -599,7 +697,9 @@ impl Node {
         } else {
             self.warm = None;
         }
-        self.best = None;
+        if self.best.take().is_some() {
+            self.ignored_weak.clear();
+        }
         self.validated.clear();
         self.validation_anchor = Some(view.head.clone());
         self.pending_heads = heads.into_iter().map(|head| (head.tip, head.tip)).collect();

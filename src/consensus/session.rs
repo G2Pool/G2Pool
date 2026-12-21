@@ -25,6 +25,7 @@ struct Ranking {
     pool_id: Id,
     cursor: Option<Id>,
     ranked: bool,
+    pause_after_ranking: bool,
     ledger: Ledger,
     incremental: bool,
     full: BTreeSet<Id>,
@@ -43,6 +44,7 @@ impl Session {
                 pool_id,
                 cursor: Some(tip),
                 ranked: false,
+                pause_after_ranking: false,
                 ledger: Ledger::default(),
                 incremental: false,
                 full: BTreeSet::new(),
@@ -96,8 +98,14 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn facts(&self) -> Facts {
-        self.state.facts.clone()
+    pub(crate) fn facts(&self) -> &Facts {
+        &self.state.facts
+    }
+    pub(crate) fn is_ranked(&self) -> bool {
+        self.ranking.ranked
+    }
+    pub(crate) fn pause_after_ranking(&mut self, pause: bool) {
+        self.ranking.pause_after_ranking = pause;
     }
     pub(crate) fn tip_anchor(&self) -> Option<&Anchor> {
         self.state
@@ -380,6 +388,9 @@ impl Ranking {
             if !self.ranked {
                 let Some(id) = self.cursor else {
                     self.finish_ranking(&mut v.state.facts, &v.view.profile);
+                    if self.pause_after_ranking {
+                        return Ok(None);
+                    }
                     continue;
                 };
                 let core = v.work(id)?;
@@ -396,6 +407,9 @@ impl Ranking {
                 if receipts >= window && (height < score_low || receipts >= score_limit) {
                     self.ledger.boundary = Some(id);
                     self.finish_ranking(&mut v.state.facts, &v.view.profile);
+                    if self.pause_after_ranking {
+                        return Ok(None);
+                    }
                     continue;
                 }
                 // Submit a current Grin winner as soon as the live spine

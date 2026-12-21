@@ -25,8 +25,10 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+const SELECTION_FALLBACK_BUDGET: Duration = Duration::from_secs(1);
 
 pub struct Template {
     pub revision: Revision,
@@ -90,12 +92,8 @@ impl TransactionSelection {
         let blockchain = pool.blockchain.clone();
         let transactions = pool.prepare_mineable_transactions(limit);
         drop(pool);
-        let transactions = match transactions {
+        let mut transactions = match transactions {
             Ok(transactions) => transactions,
-            Err(error) => return Self::empty_fallback(view, error),
-        };
-        let selected = match aggregate(&transactions) {
-            Ok(selected) => selected,
             Err(error) => return Self::empty_fallback(view, error),
         };
         let collides = |tx: &Transaction| {
@@ -103,25 +101,30 @@ impl TransactionSelection {
                 .iter()
                 .any(|output| reserved_commitments.contains(&output.commitment()))
         };
-        if (!exclude || selected.kernels().iter().all(native::kernel_passes_floor))
-            && !collides(&selected)
-            && RewardAppend::fits_transaction(reward_count, &selected)
+        transactions.retain(|tx| {
+            !collides(tx) && (!exclude || tx.kernels().iter().all(native::kernel_passes_floor))
+        });
+        let selected = match aggregate(&transactions) {
+            Ok(selected) => selected,
+            Err(error) => return Self::empty_fallback(view, error),
+        };
+        if RewardAppend::fits_transaction(reward_count, &selected)
             && view.transaction_eligible(&selected)?
         {
             return Ok(selected);
         }
 
         // Grin's mempool can retain next-block constraints from a taller
-        // branch. Filter in dependency order for kernel floor, reserved
-        // commitments, eligibility, and append size. Check the cut-through
-        // inputs so children can spend a retained parent's output without
-        // requiring that output in the UTXO set.
+        // branch. Filter in dependency order for eligibility and append size.
+        // Check the cut-through inputs so children can spend a retained
+        // parent's output without requiring that output in the UTXO set.
         let weighting = Weighting::AsLimitedTransaction(limit);
         let mut retained = Vec::new();
         let mut selected = Transaction::empty();
+        let fallback_started = Instant::now();
         for tx in transactions {
-            if collides(&tx) || (exclude && !tx.kernels().iter().all(native::kernel_passes_floor)) {
-                continue;
+            if fallback_started.elapsed() >= SELECTION_FALLBACK_BUDGET {
+                break;
             }
             retained.push(tx);
             let candidate = match aggregate(&retained) {

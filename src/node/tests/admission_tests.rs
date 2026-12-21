@@ -88,6 +88,109 @@ fn speculative_tip_screening_precedes_peer_work_and_acquisition_pins() {
 }
 
 #[test]
+fn speculative_forks_need_work_or_a_recent_uncle_relationship() {
+    let (mut receiver, signer, payments, dir) =
+        setup_with_limits(Some(10_240), StorageLimits::default());
+    let open = |name| {
+        peer_node(
+            receiver.chain.clone(),
+            receiver.profile.clone(),
+            Limits::default(),
+            &dir.path().join(name),
+        )
+    };
+    let mut sibling_donor = open("sibling");
+    let mut later_donor = open("later-root");
+    let base = receiver.chain.genesis().timestamp.timestamp();
+    let sibling = share_at(&mut sibling_donor, &signer, &payments, Some(base + 5)).0;
+    let incumbent = (1..=6)
+        .map(|step| share_at(&mut receiver, &signer, &payments, Some(base + 10 * step)).0)
+        .last()
+        .unwrap();
+
+    let block = native_block(&receiver, &receiver.chain.head_header().unwrap(), 82_200);
+    receiver
+        .chain
+        .process_block(block, grin_chain::Options::MINE)
+        .unwrap();
+    recover(&mut receiver);
+    let base = receiver.chain.head_header().unwrap().timestamp.timestamp();
+    let root = share_at(&mut later_donor, &signer, &payments, Some(base + 10)).0;
+    let root_key = Key::new(Kind::Core, root);
+    {
+        let (_, lease) = receiver
+            .request_missing(
+                root,
+                "192.0.2.1:3417".parse().unwrap(),
+                root_key,
+                &crate::network::download::Cooldowns::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let root_core = Object::new(root_key, later_donor.store.read(root_key).unwrap()).unwrap();
+        assert!(receiver
+            .prepare_staging(
+                vec![root_core],
+                StageOrigin::Download {
+                    tip: root,
+                    lease: &lease
+                }
+            )
+            .unwrap()
+            .is_none());
+    }
+
+    let weak = share_at(&mut later_donor, &signer, &payments, Some(base + 20)).0;
+    fetch_missing(
+        &later_donor,
+        &mut receiver,
+        weak,
+        Key::new(Kind::Core, weak),
+    );
+    loop {
+        let PeerTurn::Validate(turn) = receiver.prepare_peer_turn(weak).unwrap() else {
+            panic!("weak tip must be ranked");
+        };
+        let (turn, outcome) = turn.run();
+        match receiver.finish_turn(turn, outcome).unwrap() {
+            EvaluationProgress::Missing(key) if key == root_key => {
+                fetch_missing(&later_donor, &mut receiver, weak, key);
+            }
+            EvaluationProgress::Known => break,
+            progress => assert!(matches!(progress, EvaluationProgress::Pending)),
+        }
+    }
+    assert!(matches!(
+        receiver.prepare_peer_turn(weak).unwrap(),
+        PeerTurn::Idle
+    ));
+    assert_eq!(
+        receiver
+            .store
+            .heads()
+            .unwrap()
+            .iter()
+            .map(|head| head.tip)
+            .collect::<Vec<_>>(),
+        [incumbent]
+    );
+
+    acquire(&sibling_donor, &mut receiver, sibling);
+    assert!(receiver
+        .store
+        .heads()
+        .unwrap()
+        .iter()
+        .any(|head| head.tip == sibling));
+    let stronger = (3..=5)
+        .map(|step| share_at(&mut later_donor, &signer, &payments, Some(base + 10 * step)).0)
+        .last()
+        .unwrap();
+    acquire(&later_donor, &mut receiver, stronger);
+    assert_eq!(receiver.parent().unwrap(), Parent::Receipt(stronger));
+}
+
+#[test]
 fn mined_work_and_signed_wallet_statements_cannot_be_relabelled_for_another_pool() {
     let (mut node, wallet, payments, _dir) = setup();
     let (tip, template) = share(&mut node, &wallet, &payments);

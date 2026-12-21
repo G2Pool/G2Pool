@@ -8,13 +8,14 @@ mod wire;
 use crate::{
     codec::Id,
     consensus::EvaluationProgress,
+    native::{IntrinsicWork, Work},
     node::{Node, PeerTurn, StageOrigin},
     objects::{Key, Kind, Source},
     storage::Object,
     Error, Result,
 };
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     net::SocketAddr,
     sync::{atomic::AtomicBool, Arc, Mutex},
     time::{Duration, Instant},
@@ -108,6 +109,7 @@ impl Peer {
 fn stage_download(
     node: &Arc<Mutex<Node>>,
     objects: Vec<Object>,
+    checked_cores: BTreeMap<Id, IntrinsicWork>,
     download: (Id, &download::Lease),
     store_path: &std::path::Path,
 ) -> Result<bool> {
@@ -122,7 +124,7 @@ fn stage_download(
     let (tip, lease) = download;
     let stage = lock(node)?.prepare_staging(objects, StageOrigin::Download { tip, lease })?;
     let Some(stage) = stage else { return Ok(false) };
-    let checked = stage.run()?;
+    let checked = stage.run_with_intrinsic(checked_cores)?;
     lock(node)?.finish_stage(checked)
 }
 struct Serving {
@@ -327,7 +329,8 @@ fn build_peer_queue(
         tips
     };
     let preferred = tips.first().copied().or(observation.flatten());
-    let verified = observation.is_some_and(|tip| tip.is_none_or(|tip| guard.knows_head(tip)));
+    let verified =
+        observation.is_some_and(|tip| tip.is_none_or(|tip| guard.knows_verified_head(tip)));
     for tip in tips.into_iter().rev() {
         pending.retain(|old| *old != tip);
         pending.push_front(tip);
@@ -368,8 +371,8 @@ async fn acquire_turns_async(
             let selected = guard.selected_tip().is_some();
             let epoch = guard.reorg_epoch();
             let reorg = prev_epoch.is_some_and(|old| old != epoch);
-            let verified =
-                noticed && observed.is_some_and(|tip| tip.is_none_or(|tip| guard.knows_head(tip)));
+            let verified = noticed
+                && observed.is_some_and(|tip| tip.is_none_or(|tip| guard.knows_verified_head(tip)));
             let refresh_schedule = if (prev_selected && !selected) || reorg {
                 HeadsRefresh::Scheduled(Instant::now())
             } else {
@@ -482,15 +485,31 @@ async fn acquire_turns_async(
             let serving = serving.clone();
             let bans = bans.clone();
             run_peer_work(kind, move || {
+                let mut checked_cores = BTreeMap::new();
                 for object in &objects {
-                    if let Err(Error::Invalid(reason)) =
-                        Key::checked(object.key.kind, object.key.id, &object.bytes)
-                    {
-                        bans.record_protocol_violation(address.ip(), reason);
-                        return (lease, Err(Error::Invalid(reason)));
+                    let checked = if object.key.kind == Kind::Core {
+                        Work::check_intrinsic(&object.bytes, object.key.id, &serving.profile).map(
+                            |core| {
+                                checked_cores.insert(object.key.id, core);
+                            },
+                        )
+                    } else {
+                        Key::checked(object.key.kind, object.key.id, &object.bytes).map(drop)
+                    };
+                    if let Err(error) = checked {
+                        if let Error::Invalid(reason) | Error::CandidateRejected(reason) = error {
+                            bans.record_protocol_violation(address.ip(), reason);
+                        }
+                        return (lease, Err(error));
                     }
                 }
-                let staged = stage_download(&node, objects, (tip, &lease), serving.store.path());
+                let staged = stage_download(
+                    &node,
+                    objects,
+                    checked_cores,
+                    (tip, &lease),
+                    serving.store.path(),
+                );
                 (lease, staged)
             })
             .await
