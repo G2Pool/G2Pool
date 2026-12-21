@@ -142,7 +142,7 @@ Common verified prefixes cancel out when comparing two forks, and exact ties bre
 
 ### Difficulty retargeting and reviving an idle pool
 
-To target one share every 10 seconds, G2Pool estimates the work rate from up to 2,160 recent receipts, including uncles. Sampling finishes the last primary share and its uncles together, so a sample can contain up to 2,168 receipts. The estimate uses elapsed time and cumulative work between approximately the 10th and 90th timestamp percentiles.
+To target one share every 10 seconds, G2Pool estimates the work rate from up to 720 recent receipts, including uncles. Sampling finishes the last primary share and its uncles together, so a sample can contain up to 728 receipts. The estimate uses elapsed time and cumulative work between approximately the 10th and 90th timestamp percentiles.
 
 An empty pool starts with a root job at `ceil(native_difficulty / 4096)`, floored at Grin's graph weight. When the pool has been idle for at least six Grin blocks, the starting difficulty halves for each full six-block interval, subject to the same graph-weight floor.
 

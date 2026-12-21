@@ -113,7 +113,7 @@ impl Profile {
             return receipts;
         }
         if self.public_network() {
-            2160
+            720
         } else {
             3
         }
