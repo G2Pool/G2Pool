@@ -22,7 +22,12 @@ pub fn run(data: &std::path::Path) -> Result<String> {
         .map_err(|error| Error::Message(error.to_string()))?;
     let input = Input::new();
     let mut value = match call(data, Command::Withdraw { amount: None }, &cancelled, None) {
-        Err(Error::Cancelled) => return Ok("Withdrawal cancelled.".into()),
+        Err(Error::Cancelled) => {
+            return Ok(
+                "Interrupted while checking withdrawal state. Run `g2pool wallet withdraw` again to check or resume."
+                    .into(),
+            );
+        }
         result => result?,
     };
     if matches!(value, WithdrawalResult::Completed) {

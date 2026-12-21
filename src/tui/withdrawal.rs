@@ -21,7 +21,7 @@ use ratatui::{
 
 enum Editor {
     Amount(String),
-    Reply(String),
+    Reply { id: String, input: String },
 }
 
 #[derive(Default)]
@@ -34,6 +34,13 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    fn clear_stale_reply(&mut self, pending: Option<&Withdrawal>) {
+        if matches!(&self.editor, Some(Editor::Reply { id, .. }) if pending.is_none_or(|p| p.id != *id))
+        {
+            self.editor = None;
+        }
+    }
+
     pub fn editing(&self) -> bool {
         self.editor.is_some() && !self.busy
     }
@@ -61,6 +68,7 @@ impl Panel {
     }
 
     pub fn event(&mut self, event: &Event, pending: Option<&Withdrawal>) -> Option<WorkerAction> {
+        self.clear_stale_reply(pending);
         if self.busy {
             return None;
         }
@@ -78,7 +86,7 @@ impl Panel {
         if let Some(editor) = &mut self.editor {
             let (input, is_amount) = match editor {
                 Editor::Amount(input) => (input, true),
-                Editor::Reply(input) => (input, false),
+                Editor::Reply { input, .. } => (input, false),
             };
             if key.is_some_and(|key| {
                 (is_amount && key.code == KeyCode::Enter)
@@ -153,7 +161,10 @@ impl Panel {
                 self.message = None;
             }
             Some(KeyCode::Char('p')) if pending.is_some() => {
-                self.editor = Some(Editor::Reply(String::new()));
+                self.editor = Some(Editor::Reply {
+                    id: pending.unwrap().id.clone(),
+                    input: String::new(),
+                });
                 self.show_offer = false;
                 self.offer_scroll = 0;
                 self.message = None;
@@ -193,6 +204,7 @@ impl Panel {
     }
 
     pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, pending: Option<&Withdrawal>) {
+        self.clear_stale_reply(pending);
         self.show_offer &= pending.is_some();
         if !self.show_offer {
             self.offer_scroll = 0;
@@ -227,7 +239,7 @@ impl Panel {
         } else {
             match (&self.editor, pending) {
                 (Some(Editor::Amount(_)), _) => "Enter: create offer   Esc: close",
-                (Some(Editor::Reply(_)), _) => "Ctrl+S: submit reply   Esc: close",
+                (Some(Editor::Reply { .. }), _) => "Ctrl+S: submit reply   Esc: close",
                 (None, Some(_)) if self.show_offer => {
                     "j/k: scroll   c: copy   v: hide   p: paste reply   x: cancel"
                 }
@@ -261,7 +273,7 @@ impl Panel {
                 Editor::Amount(input) => {
                     (input, "Amount in GRIN", "Amount, excluding transaction fee")
                 }
-                Editor::Reply(input) => {
+                Editor::Reply { input, .. } => {
                     (input, "Recipient reply", "Paste the reply Slatepack here")
                 }
             };
