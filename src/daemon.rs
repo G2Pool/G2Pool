@@ -114,7 +114,7 @@ impl Config {
             pool_file,
             pool_seeds: Vec::new(),
             stratum: stratum
-                .unwrap_or_else(|| ([127, 0, 0, 1], if testnet { 13420 } else { 3420 }).into()),
+                .unwrap_or_else(|| ([0, 0, 0, 0], if testnet { 13420 } else { 3420 }).into()),
             pool_listeners,
             max_inbound: crate::network::INBOUND_PEERS,
             grin_host: grin.map(|a| a.ip()).unwrap_or_else(default_grin_host),
@@ -1003,6 +1003,7 @@ async fn run_services(
     reporting.phase("Running");
     let mut service_failed = false;
     let mut completed: Option<PreparationResult> = None;
+    let mut native_ready = mining.native_mining_head().is_ok();
     while !stop.load(Ordering::Acquire) {
         let syncing = native_sync.is_syncing();
         let head = chain.head().ok().map(|head| head.last_block_h);
@@ -1011,6 +1012,11 @@ async fn run_services(
             native_head = head;
             heads_wake.notify_waiters();
         }
+        let ready = mining.native_mining_head().is_ok();
+        if ready && !native_ready {
+            mining.notify_updates();
+        }
+        native_ready = ready;
         if runtime.service_finished() {
             service_failed = !stop.load(Ordering::Acquire);
             if service_failed {

@@ -78,18 +78,14 @@ The sharechain database defaults to a 2 GiB budget and prunes expired history au
 
 ## 3. Connecting miners and ASICs
 
-G2Pool's Stratum server listens on `127.0.0.1:3420` (mainnet) or `127.0.0.1:13420` (testnet) by default.
+G2Pool's Stratum server listens on all IPv4 interfaces by default, at `0.0.0.0:3420` on mainnet and `0.0.0.0:13420` on testnet.
 
 Because G2Pool pays directly into your node's embedded wallet, you **do not** need a pool account or a Grin address to mine. Credentials are optional.
 
-- **Miner on the same machine** (such as `grin-miner`): point it at `127.0.0.1:3420`.
-- **Miners on other machines** can connect when Stratum listens on a reachable address, such as `192.168.1.50:3420`. The command below listens on all IPv4 interfaces.
+- Point a miner on the same machine, such as `grin-miner`, at `127.0.0.1:3420`.
+- Cuckatoo32 ASICs and other miners on your LAN can connect directly to `<node-ip>:3420`. Use port `13420` on testnet.
 
-```sh
-g2pool --stratum-listen 0.0.0.0:3420
-```
-
-If you bind Stratum on a public server, firewall port `3420` (or `13420` on testnet) if you only want your own rigs to connect.
+On a public server, use `--stratum-listen 127.0.0.1:3420` for local miners or firewall port `3420` to allow only your rigs to connect. Use port `13420` on testnet.
 
 ### Automatic difficulty and rig names
 

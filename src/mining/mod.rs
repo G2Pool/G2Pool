@@ -102,7 +102,17 @@ impl TransactionSelection {
                 .any(|output| reserved_commitments.contains(&output.commitment()))
         };
         transactions.retain(|tx| {
-            !collides(tx) && (!exclude || tx.kernels().iter().all(native::kernel_passes_floor))
+            !collides(tx)
+                && tx.kernels().iter().all(|kernel| {
+                    if exclude {
+                        native::kernel_passes_floor(kernel)
+                    } else {
+                        // Skip ungrindable kernels before they can trigger the anchor's fallback.
+                        let hash = kernel.hash();
+                        let bytes = hash.as_bytes();
+                        !(bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] < 0x10)
+                    }
+                })
         });
         let selected = match aggregate(&transactions) {
             Ok(selected) => selected,
@@ -519,7 +529,13 @@ fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
             .map(Hashed::hash)
             .min()
             .expect("finder and negative binding kernel");
-        let Some((bind_nonce, e1)) = grind_binding(&binding, smallest, check_selection)? else {
+        let max_nonces = if selection == Some(false) && smallest.as_bytes()[0] == 0x00 {
+            512
+        } else {
+            MAX_BIND_NONCES
+        };
+        let Some((bind_nonce, e1)) = grind_binding(&binding, smallest, max_nonces, check_selection)?
+        else {
             if empty {
                 return Err(Error::NativeUnavailable(
                     "binding nonce search exhausted".into(),
@@ -675,9 +691,10 @@ const MAX_BIND_NONCES: u32 = 4_096;
 pub(crate) fn grind_binding(
     binding: &native::Binding,
     smallest: grin_core::core::hash::Hash,
+    max_nonces: u32,
     check_selection: impl Fn() -> Result<()>,
 ) -> Result<Option<(u32, TxKernel)>> {
-    for nonce in 0..MAX_BIND_NONCES {
+    for nonce in 0..max_nonces {
         if nonce % 64 == 0 {
             check_selection()?;
         }

@@ -6,7 +6,7 @@ use crate::{
     status::runtime::{StratumSnapshot, WorkerSnapshot},
     Error, Result,
 };
-use grin_core::pow::Proof;
+use grin_core::{global::ChainTypes, pow::Proof};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
@@ -28,7 +28,7 @@ use tokio::{
 };
 const LINE: usize = 16 * 1024;
 const INITIAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const BUCKET_SECS: u64 = 15;
 const GPS_BUCKETS: usize = 60;
 const GPS_5M: u64 = 5 * 60;
@@ -551,7 +551,10 @@ fn request_call(request: &Map<String, Value>) -> Result<(&str, Option<String>)> 
         "login" => {
             let params = params.as_object().ok_or_else(invalid)?;
             for field in ["login", "pass", "agent"] {
-                if params.get(field).is_some_and(|value| !value.is_string()) {
+                if params
+                    .get(field)
+                    .is_some_and(|value| !value.is_null() && !value.is_string())
+                {
                     return Err(invalid());
                 }
             }
@@ -773,6 +776,10 @@ impl Mining {
         &self.telemetry
     }
 
+    pub(crate) fn notify_updates(&self) {
+        self.updates.send_replace(());
+    }
+
     fn pool_miner_difficulty(&self, template: &Template) -> Result<(u64, u64)> {
         let header = &template.block.header;
         let weight = grin_core::consensus::graph_weight(header.height, header.pow.edge_bits());
@@ -826,6 +833,12 @@ impl Mining {
                 "Grin node is synchronizing".into(),
             ));
         }
+        let connected = (self.native_connected_peers)();
+        if matches!(self.network, ChainTypes::Mainnet | ChainTypes::Testnet) && connected == 0 {
+            return Err(Error::NativeUnavailable(
+                "Grin node has no connected peers".into(),
+            ));
+        }
         let unavailable = |error: grin_chain::Error| Error::NativeUnavailable(error.to_string());
         let head = self.native.head().map_err(unavailable)?;
         // Grin can exit sync when it loses its last peer during catch-up.
@@ -836,7 +849,7 @@ impl Mining {
             .map_err(unavailable)?
             .total_difficulty
             > head.total_difficulty
-            && (self.native_connected_peers)() == 0
+            && connected == 0
         {
             return Err(Error::NativeUnavailable(
                 "Grin has newer headers but no connected peers to fetch the blocks".into(),
@@ -1048,6 +1061,8 @@ pub(crate) async fn serve_async(
     mining: Arc<Mining>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
+    const MAX_CONNECTIONS: usize = 128;
+
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let (shutdown, _) = watch::channel(false);
@@ -1065,13 +1080,14 @@ pub(crate) async fn serve_async(
                     worker.map_err(|_| Error::Invalid("Stratum worker panicked"))?;
                 },
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => {
+                    Ok((stream, _)) if workers.len() < MAX_CONNECTIONS => {
                         let mining = mining.clone();
                         let stop = shutdown.subscribe();
                         workers.spawn(async move {
                             let _ = connection(stream, &mining, stop).await;
                         });
                     },
+                    Ok(_) => {},
                     Err(error) if matches!(
                         error.kind(),
                         io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
@@ -1171,11 +1187,13 @@ async fn connection(
                 _ = stop.changed() => return Ok(()),
                 line = &mut read => break line?,
                 _ = updates.changed(), if subscribed => {},
-                _ = vardiff_tick.tick(), if subscribed && state.vardiff.current > 1 => {
-                    if let Ok((_, _, _, pool)) = mining.current_template()
-                        .and_then(|current| mining.usable_job(current, state.vardiff.current))
-                    {
-                        state.vardiff.check_idle(pool, Instant::now());
+                _ = vardiff_tick.tick(), if subscribed && (state.vardiff.current > 1 || state.advertised.is_empty()) => {
+                    if state.vardiff.current > 1 {
+                        if let Ok((_, _, _, pool)) = mining.current_template()
+                            .and_then(|current| mining.usable_job(current, state.vardiff.current))
+                        {
+                            state.vardiff.check_idle(pool, Instant::now());
+                        }
                     }
                 },
             }
