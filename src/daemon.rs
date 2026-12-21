@@ -392,7 +392,8 @@ async fn maintain(
                         acquisition_retry = node
                             .lock()
                             .map_err(|_| Error::Invalid("node poisoned"))?
-                            .next_acquisition_retry();
+                            .next_acquisition_retry()
+                            .map(|retry| retry.max(Instant::now() + Duration::from_millis(200)));
                     }
                     Err(Error::Cancelled) if stop.load(Ordering::Acquire) => return Ok(None),
                     Err(error @ Error::Invalid("node poisoned")) => return Err(error),

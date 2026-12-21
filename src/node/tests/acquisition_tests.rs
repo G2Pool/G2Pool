@@ -7,11 +7,17 @@ fn authenticated_acquisition_completes_offline_after_last_dependency_arrives() {
         prepare_template(&mut source, &signer, &wallet, Transaction::empty()).unwrap();
     let (tip, mut objects) = mine_losing_template(&mut template);
     let finder_key = Key::new(Kind::Finder, template.job.finder_reward);
+    let append_key = Key::new(Kind::RewardAppend, template.job.reward_append);
     let finder_index = objects
         .iter()
         .position(|object| object.key == finder_key)
         .unwrap();
     let finder = objects.swap_remove(finder_index);
+    let append_index = objects
+        .iter()
+        .position(|object| object.key == append_key)
+        .unwrap();
+    let append = objects.swap_remove(append_index);
     let supplied = objects.iter().map(|object| object.key).collect();
     objects.extend(
         source
@@ -19,7 +25,7 @@ fn authenticated_acquisition_completes_offline_after_last_dependency_arrives() {
             .semantic_keys(&template.pins())
             .unwrap()
             .difference(&supplied)
-            .filter(|key| **key != finder_key)
+            .filter(|key| **key != finder_key && **key != append_key)
             .map(|key| Object::new(*key, source.store.read(*key).unwrap()).unwrap()),
     );
 
@@ -56,14 +62,19 @@ fn authenticated_acquisition_completes_offline_after_last_dependency_arrives() {
         panic!("local core must start validation");
     };
     let (turn, outcome) = (*turn).run();
-    assert!(matches!(
-        target.finish_turn(turn, outcome).unwrap(),
-        EvaluationProgress::Missing(key) if key == finder.key
-    ));
+    let first_missing = match target.finish_turn(turn, outcome).unwrap() {
+        EvaluationProgress::Missing(key) if key == finder.key || key == append.key => key,
+        _ => panic!("expected withheld dependency"),
+    };
+    let (first_dep, second_dep) = if first_missing == finder.key {
+        (finder, append)
+    } else {
+        (append, finder)
+    };
     assert!(target.published.read().unwrap().heads.is_empty());
     assert!(
         matches!(target.prepare_peer_turn(tip).unwrap(), PeerTurn::Fetch(key)
-        if key == finder.key)
+        if key == first_dep.key)
     );
     assert!(target.prepare_acquisition_continuation().unwrap().is_none());
 
@@ -71,20 +82,43 @@ fn authenticated_acquisition_completes_offline_after_last_dependency_arrives() {
         .reserve_download(
             tip,
             "127.0.0.1:3417".parse().unwrap(),
-            vec![finder.key],
+            vec![first_dep.key],
             &crate::network::download::Cooldowns::default(),
         )
         .unwrap()
         .unwrap();
     let staged = target
-        .prepare_staging(vec![finder], crate::node::StageOrigin::Local)
+        .prepare_staging(vec![first_dep], crate::node::StageOrigin::Local)
         .unwrap()
         .unwrap()
         .run()
         .unwrap();
     target.check_download(tip, &request).unwrap();
+    // Idle-waiting dependency arrival wakes the task via wake_waiting_keys.
+    assert!(target.indexed_dependency(tip).is_some());
     target.finish_stage(staged).unwrap();
+    assert!(target.indexed_dependency(tip).is_none());
     drop(request);
+
+    // Dependency arriving while validation runs off-lock reconciles to Pending.
+    let turn = target.prepare_acquisition_continuation().unwrap().unwrap();
+    let staged = target
+        .prepare_staging(vec![second_dep.clone()], crate::node::StageOrigin::Local)
+        .unwrap()
+        .unwrap()
+        .run()
+        .unwrap();
+    target.finish_stage(staged).unwrap();
+    let (turn, outcome) = turn.run();
+    assert!(matches!(
+        outcome,
+        Ok(EvaluationProgress::Missing(key)) if key == second_dep.key
+    ));
+    assert!(matches!(
+        target.finish_turn(turn, outcome).unwrap(),
+        EvaluationProgress::Pending
+    ));
+    assert!(target.indexed_dependency(tip).is_none());
 
     let first_slot = target.peer_work.acquire().unwrap();
     let second_slot = target.peer_work.acquire().unwrap();

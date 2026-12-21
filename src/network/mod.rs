@@ -462,8 +462,8 @@ async fn acquire_turns_async(
         })
         .await;
         session.cooldowns = cooldowns;
-        let outcome = outcome?;
         session.sync_cursor = Some(tip);
+        let outcome = outcome?;
         let (request, lease) = match outcome {
             PeerTurnOutcome::Idle => continue,
             PeerTurnOutcome::Ready => {
