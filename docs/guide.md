@@ -165,10 +165,10 @@ To listen on both IPv4 and IPv6, pass `--pool-listen` twice on the same port:
 g2pool --pool-listen 0.0.0.0:3417 --pool-listen '[::]:3417'
 ```
 
-To add extra bootstrap peers (`IP:port` or `hostname:port`), pass repeatable `--pool-seed` flags:
+Use `--pool-seed` to add a bootstrap peer by hostname or IP address. The default port is `3417` on mainnet and `13417` on testnet. Append `:port` to override it, and enclose IPv6 addresses in brackets when specifying a port. Pass `--pool-seed` once per peer.
 
 ```sh
-g2pool --pool-seed seed1.example.org:3417
+g2pool --pool-seed seed1.example.org --pool-seed seed2.example.org:4500
 ```
 
 ### Connecting an external Grin wallet
@@ -190,13 +190,13 @@ By default, every node joins G2Pool's built-in Alpha pool. To run a private pool
   "name": "My Grin Pool",
   "key": "<64-hex-characters>",
   "bootstrap_peers": {
-    "mainnet": ["seed1.example.org:3417"],
-    "testnet": ["testnet-seed.example.org:13417"]
+    "mainnet": ["seed1.example.org"],
+    "testnet": ["testnet-seed.example.org"]
   }
 }
 ```
 
-Copy that file to every host in your custom pool. Start each node with `--pool-file /path/to/pool.json`, or place the file at `<data-dir>/pool.json`. Nodes on a sharechain use the same pool key, Grin network, and G2Pool consensus version. The pool name and bootstrap peer list can differ. Use `--pool-seed <host:port>` to provide additional bootstrap peers.
+Copy that file to every host in your custom pool. Start each node with `--pool-file /path/to/pool.json`, or place the file at `<data-dir>/pool.json`. Nodes on a sharechain use the same pool key, Grin network, and G2Pool consensus version. The pool name and bootstrap peer list can differ. Use explicit IP addresses for bootstrap peers on a private network. DNS seed results are subject to G2Pool's peer-discovery address filters.
 
 ## 6. Headless status and troubleshooting
 

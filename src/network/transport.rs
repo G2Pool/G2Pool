@@ -28,6 +28,7 @@ pub(crate) const DEADLINE: Duration = Duration::from_secs(40);
 pub(crate) const MAX_BULK_TIMEOUT: Duration = Duration::from_secs(240);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const FEELER_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEPALIVE: Duration = Duration::from_secs(15);
 const IDLE: Duration = Duration::from_secs(90);
 const WRITE_PROGRESS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -387,13 +388,21 @@ impl Server {
         peer: &Connection,
         stop: &AtomicBool,
         last_useful: &AtomicI64,
+        feeler: bool,
     ) -> Result<()> {
         let mut session = Peer::new(peer.address);
         let mut verified = false;
         loop {
-            let outcome =
-                acquire_turns_async(&mut session, peer, &self.node, stop, &self.data, &self.bans)
-                    .await;
+            let outcome = acquire_turns_async(
+                &mut session,
+                peer,
+                &self.node,
+                stop,
+                &self.data,
+                &self.bans,
+                feeler,
+            )
+            .await;
             // Request failures must close the socket, including a queue failure
             // after the sole response slot was allocated.
             if peer.pending.lock().unwrap().is_some() {
@@ -404,6 +413,9 @@ impl Server {
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .outcome(peer.address, true, crate::unix_now_i64());
+                if feeler {
+                    return Ok(());
+                }
                 if !verified {
                     self.verified_outbound
                         .write()
@@ -470,6 +482,7 @@ pub(super) async fn run_peer(
     stop: Arc<AtomicBool>,
     open: Arc<AtomicBool>,
     last_useful: Arc<AtomicI64>,
+    feeler: bool,
 ) -> Result<()> {
     let inbound = socket.is_some();
     let mut socket = match socket {
@@ -492,18 +505,29 @@ pub(super) async fn run_peer(
     if server.bans.contains(address.ip()) {
         return Err(Error::Capacity("peer IP banned"));
     }
-    server.connected.fetch_add(1, Ordering::Release);
-    let _connected = Connected(server.connected.clone());
+    let _connected = (!feeler).then(|| {
+        server.connected.fetch_add(1, Ordering::Release);
+        Connected(server.connected.clone())
+    });
     let (send, receive) = mpsc::channel(16);
     let peer = Connection::new(address, inbound, send);
     let (read, write) = socket.split();
-    tokio::select! {
-        result = server.reader(&peer, read) => result,
-        result = writer(write, receive) => result,
-        result = server.gossip(&peer) => result,
-        result = server.broadcast(&peer) => result,
-        result = keepalive(&peer) => result,
-        result = server.synchronize(&peer, &stop, &last_useful) => result,
+    let session = async {
+        tokio::select! {
+            result = server.reader(&peer, read) => result,
+            result = writer(write, receive) => result,
+            result = server.gossip(&peer) => result,
+            result = server.broadcast(&peer) => result,
+            result = keepalive(&peer) => result,
+            result = server.synchronize(&peer, &stop, &last_useful, feeler) => result,
+        }
+    };
+    if feeler {
+        timeout(FEELER_TIMEOUT, session)
+            .await
+            .map_err(|_| Error::PoolRpcTimeout)?
+    } else {
+        session.await
     }
 }
 

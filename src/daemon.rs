@@ -103,7 +103,7 @@ impl Config {
         let testnet = network == ChainTypes::Testnet;
         let data = network_dir(base, network);
         if pool_listeners.is_empty() {
-            pool_listeners.push(([0, 0, 0, 0], if testnet { 13417 } else { 3417 }).into());
+            pool_listeners.push(([0, 0, 0, 0], crate::network::default_port(network)).into());
         }
         pool_listeners.sort_unstable();
         pool_listeners.dedup();
@@ -164,7 +164,7 @@ impl Config {
     pub(crate) fn bootstrap_peers(&self, pool: &crate::pool::Pool) -> Result<Vec<Seed>> {
         let mut peers = pool.peers(self.network);
         peers.extend_from_slice(&self.pool_seeds);
-        seeds::validate(peers)
+        seeds::validate(peers, crate::network::default_port(self.network))
     }
 }
 fn initialize_wallet<C: grin_wallet_libwallet::NodeClient + 'static>(
@@ -751,12 +751,15 @@ async fn run_services(
         config.pool_file.as_deref(),
     )?;
     let bootstrap_peers = config.bootstrap_peers(&pool)?;
+    let default_port = crate::network::default_port(config.network);
     let mut fixed_seeds = Vec::new();
     let mut dns_seeds = Vec::new();
     for seed in bootstrap_peers {
         match seed {
-            Seed::Address(address) => fixed_seeds.push(address),
-            Seed::Dns(host, port) => dns_seeds.push((host, port)),
+            Seed::Address(ip, port) => {
+                fixed_seeds.push(SocketAddr::new(ip, port.unwrap_or(default_port)));
+            }
+            Seed::Dns(host, port) => dns_seeds.push((host, port.unwrap_or(default_port))),
         }
     }
 
