@@ -12,12 +12,28 @@ impl<'a, 'v, S: Source> Validator<'a, 'v, S> {
             .map(|(evaluation, _)| evaluation)
     }
 
-    pub(crate) fn evaluate_with_facts(mut self, tip: Id) -> Result<(Evaluation, Facts)> {
+    pub(crate) fn evaluate_with_facts(self, tip: Id) -> Result<(Evaluation, Facts)> {
+        self.state.budget().check()?;
         let mut session = Session::new(tip, self.view.head.clone(), self.view.profile.pool_id);
+        session.seed(&self.state.facts);
         loop {
-            if let Some(result) = session.advance(&mut self, usize::MAX)? {
-                self.state.required.clear();
-                return Ok((result, std::mem::take(&mut self.state.facts)));
+            match session.poll(
+                self.source,
+                self.view,
+                Limits::default(),
+                Arc::default(),
+                usize::MAX,
+            )? {
+                EvaluationProgress::Ready(result) => {
+                    return Ok((*result, session.facts().clone()));
+                }
+                EvaluationProgress::Pending => {
+                    if session.take_native_winner().is_none() {
+                        return Err(Error::EvaluationTime);
+                    }
+                }
+                EvaluationProgress::Missing(key) => return Err(Error::Unavailable(key)),
+                EvaluationProgress::Known => unreachable!(),
             }
         }
     }

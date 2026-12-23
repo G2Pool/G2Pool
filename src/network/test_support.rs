@@ -1,10 +1,71 @@
 use super::*;
-use std::{net::IpAddr, sync::atomic::Ordering, thread};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr},
+    sync::atomic::Ordering,
+    thread,
+};
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
     runtime::{Handle, Runtime},
     sync::watch,
     task::JoinHandle,
+    time::timeout,
 };
+
+pub(super) async fn loopback_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let local = listener.local_addr().unwrap();
+    let (client, server_side) = tokio::join!(TcpStream::connect(local), listener.accept());
+    (client.unwrap(), server_side.unwrap().0)
+}
+
+pub(super) async fn handshake(socket: &mut TcpStream, pool: &Id) {
+    socket
+        .write_all(&transport::greeting(pool, rand::random()))
+        .await
+        .unwrap();
+    let mut reply = [0; 52];
+    socket.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply[..36], &transport::greeting(pool, [0; 16])[..36]);
+}
+
+pub(super) async fn read_frame(read: &mut (impl tokio::io::AsyncRead + Unpin)) -> (u8, Message) {
+    let len = read.read_u32().await.unwrap() as usize;
+    let lane = read.read_u8().await.unwrap();
+    let mut body = vec![0; len];
+    read.read_exact(&mut body).await.unwrap();
+    (lane, Message::decode(&body).unwrap())
+}
+
+pub(super) async fn expect_heads(socket: &mut TcpStream) {
+    loop {
+        let (lane, message) = read_frame(socket).await;
+        if lane == transport::REQ {
+            assert!(matches!(message, Message::Heads));
+            return;
+        }
+        assert_eq!(lane, transport::ONE_WAY);
+    }
+}
+
+pub(super) async fn closed(socket: &mut TcpStream) {
+    let mut buffer = [0; 1024];
+    timeout(Duration::from_secs(8), async {
+        loop {
+            match socket.read(&mut buffer).await {
+                Ok(0) => return,
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => return,
+                result => {
+                    result.unwrap();
+                }
+            }
+        }
+    })
+    .await
+    .expect("socket remained open");
+}
 
 pub(super) struct TestNetwork {
     pub(super) runtime: Handle,

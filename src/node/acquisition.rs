@@ -940,7 +940,7 @@ impl Node {
             .collect()
     }
 
-    pub(crate) fn indexed_dependency(&self, tip: Id) -> Option<Key> {
+    pub(super) fn indexed_dependency(&self, tip: Id) -> Option<Key> {
         self.tasks.get(&tip)?.waiting
     }
 

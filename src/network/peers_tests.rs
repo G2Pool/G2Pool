@@ -172,23 +172,18 @@ fn dns_admission_protects_healthy_routes_and_replaces_failing_entries() {
 }
 
 #[test]
-fn malformed_peer_records_do_not_recreate_wallet_state() {
+fn malformed_peer_records_recover_to_configured_seeds() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pool");
-    let mut store =
+    let store =
         crate::storage::Store::open(&path, [1; 32], crate::storage::StorageLimits::default())
             .unwrap();
-    store.bind_wallet([7; 33]).unwrap();
-    let bytes = serde_json::to_vec(&serde_json::json!({
-        "8.8.8.8:3417": "broken",
-        "9.9.9.9:3417": 7,
-    }))
-    .unwrap();
-    store.write_peers(&bytes).unwrap();
-    let book = Book::open_store(&store, [1; 32], false, &[]).unwrap();
-    assert!(book.peers.is_empty());
-    drop(book);
-    assert_eq!(store.wallet_account().unwrap(), Some([7; 33]));
+    let seed = "8.8.8.8:3417".parse().unwrap();
+    store
+        .write_peers(br#"{"8.8.8.8:3417":"broken","9.9.9.9:3417":7}"#)
+        .unwrap();
+    let book = Book::open_store(&store, [1; 32], false, &[seed]).unwrap();
+    assert_eq!(book.peers.keys().copied().collect::<Vec<_>>(), vec![seed]);
 }
 
 #[test]

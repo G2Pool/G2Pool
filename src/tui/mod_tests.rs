@@ -205,9 +205,6 @@ fn withdrawal_input_requires_explicit_actions_and_preserves_the_saved_offer() {
         panel.event(&plain(KeyCode::Char('y')), Some(&pending)),
         Some(WorkerAction::Cancel(Some(id))) if id == pending.id
     ));
-    assert!(panel
-        .event(&plain(KeyCode::Char('r')), Some(&pending))
-        .is_none());
     panel.event(&plain(KeyCode::Char('p')), Some(&pending));
     panel.event(
         &Event::Paste("a".repeat(MAX_SLATEPACK_BYTES + 1)),

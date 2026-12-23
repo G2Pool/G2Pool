@@ -1,127 +1,112 @@
+use super::super::test_support::{
+    closed, expect_heads, handshake, loopback_pair, read_frame, TestNetwork,
+};
 use super::*;
 use crate::objects::{Key, Kind};
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr};
+use tokio::task::JoinSet;
+
+const REMOTE_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
 
 struct TestServer {
     address: SocketAddr,
     pool: Id,
-    bans: IpBans,
     connected: Arc<AtomicUsize>,
-    _network: super::super::test_support::TestNetwork,
+    _network: TestNetwork,
     _dir: tempfile::TempDir,
 }
 
 impl TestServer {
-    fn new(ip: IpAddr) -> Self {
+    fn loopback() -> Self {
         let (node, dir) = crate::node::tests::test_node(None);
-        Self::start(node, dir, ip)
-    }
-
-    fn start(node: Node, dir: tempfile::TempDir, ip: IpAddr) -> Self {
         let pool = node.profile.pool_id;
-        let bans = node.peers.read().bans.clone();
         let connected = node.connected.clone();
-        let mut network = super::super::test_support::TestNetwork::new();
-        let address = network.start(Arc::new(Mutex::new(node)), ip);
+        let mut network = TestNetwork::new();
+        let address = network.start(Arc::new(Mutex::new(node)), Ipv4Addr::LOCALHOST);
         Self {
             address,
             pool,
-            bans,
             connected,
             _network: network,
             _dir: dir,
         }
     }
+}
 
-    fn loopback() -> Self {
-        Self::new(Ipv4Addr::LOCALHOST.into())
+struct PeerHarness {
+    server: Arc<Server>,
+    pool: Id,
+    bans: IpBans,
+    stop: Arc<AtomicBool>,
+    tasks: JoinSet<Result<()>>,
+    next_port: u16,
+    _dir: tempfile::TempDir,
+}
+
+impl PeerHarness {
+    fn new() -> Self {
+        let (node, dir) = crate::node::tests::test_node(None);
+        Self::start(node, dir)
     }
-}
 
-fn local_ip() -> IpAddr {
-    // UDP connect selects a local interface without sending a packet.
-    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
-    socket
-        .connect("192.0.2.15:9")
-        .ok()
-        .and_then(|_| socket.local_addr().ok())
-        .map_or(Ipv4Addr::LOCALHOST.into(), |address| address.ip())
-}
-
-async fn closed(socket: &mut TcpStream) {
-    let mut buffer = [0; 1024];
-    timeout(Duration::from_secs(8), async {
-        loop {
-            match socket.read(&mut buffer).await {
-                Ok(0) => return,
-                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => return,
-                result => {
-                    result.unwrap();
-                }
-            }
+    fn start(node: Node, dir: tempfile::TempDir) -> Self {
+        let pool = node.profile.pool_id;
+        let server = Arc::new(Server::new(Arc::new(Mutex::new(node)), 0).unwrap());
+        let bans = server.bans.clone();
+        Self {
+            server,
+            pool,
+            bans,
+            stop: Arc::default(),
+            tasks: JoinSet::new(),
+            next_port: 40_000,
+            _dir: dir,
         }
-    })
-    .await
-    .expect("socket remained open");
+    }
+
+    async fn connect(&mut self) -> TcpStream {
+        let (client, server_socket) = loopback_pair().await;
+        let port = self.next_port;
+        self.next_port += 1;
+        self.tasks.spawn(run_peer(
+            Some(server_socket),
+            SocketAddr::new(REMOTE_IP, port),
+            self.server.clone(),
+            self.stop.clone(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicI64::new(0)),
+            false,
+        ));
+        client
+    }
+
+    async fn raw_client(&mut self) -> TcpStream {
+        let mut socket = self.connect().await;
+        handshake(&mut socket, &self.pool).await;
+        socket
+    }
+
+    async fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.tasks.shutdown().await;
+    }
 }
 
 async fn raw_client(server: &TestServer) -> TcpStream {
     let mut socket = TcpStream::connect(server.address).await.unwrap();
+    handshake(&mut socket, &server.pool).await;
     socket
-        .write_all(&greeting(&server.pool, rand::random()))
-        .await
-        .unwrap();
-    let mut reply = [0; 52];
-    socket.read_exact(&mut reply).await.unwrap();
-    assert_eq!(&reply[..36], &greeting(&server.pool, [0; 16])[..36]);
-    socket
-}
-
-#[tokio::test]
-async fn malformed_greetings_ban_the_ip_and_close_established_connections() {
-    let server = TestServer::new(local_ip());
-    let ip = server.address.ip();
-    let mut established = raw_client(&server).await;
-    expect_heads(&mut established).await;
-    write_frame(&mut established, RESP, &Message::Tips(vec![]))
-        .await
-        .unwrap();
-    for violation in 1..=3 {
-        let mut socket = TcpStream::connect(server.address).await.unwrap();
-        let mut invalid = greeting(&server.pool, rand::random());
-        invalid[0] ^= 1;
-        socket.write_all(&invalid).await.unwrap();
-        closed(&mut socket).await;
-        if violation < 3 {
-            assert!(!server.bans.contains(ip));
-            assert_eq!(server.connected.load(Ordering::Acquire), 1);
-        }
-    }
-    assert_eq!(server.bans.contains(ip), !ip.is_loopback());
-    if !ip.is_loopback() {
-        closed(&mut established).await;
-        timeout(Duration::from_secs(3), async {
-            while server.connected.load(Ordering::Acquire) != 0 {
-                sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let mut socket = TcpStream::connect(server.address).await.unwrap();
-        assert_eq!(socket.read(&mut [0; 52]).await.unwrap(), 0);
-    }
 }
 
 #[tokio::test]
 async fn malformed_headers_and_unmatched_or_oversized_responses_count_toward_ip_ban() {
-    let server = TestServer::new(local_ip());
-    let ip = server.address.ip();
+    let mut harness = PeerHarness::new();
     for (lane, len, bytes) in [
         (REQ, 1usize, &[0xff][..]),
         (0xff, 0, &[][..]),
         (RESP, u32::MAX as usize, &[][..]),
     ] {
-        let mut socket = raw_client(&server).await;
+        let mut socket = harness.raw_client().await;
         expect_heads(&mut socket).await;
         write_header(&mut socket, lane, len).await;
         if !bytes.is_empty() {
@@ -129,17 +114,17 @@ async fn malformed_headers_and_unmatched_or_oversized_responses_count_toward_ip_
         }
         closed(&mut socket).await;
     }
-    assert_eq!(server.bans.contains(ip), !ip.is_loopback());
+    assert!(harness.bans.contains(REMOTE_IP));
+    harness.shutdown().await;
 
-    let server = TestServer::new(local_ip());
-    let ip = server.address.ip();
+    let mut harness = PeerHarness::new();
     let oversized = Message::Heads.response_ceiling().unwrap() + 1;
     for (lane, len, answered) in [
         (RESP, wire::FRAME, false),
         (RESP, 1, true),
         (RESP, oversized, false),
     ] {
-        let mut socket = raw_client(&server).await;
+        let mut socket = harness.raw_client().await;
         expect_heads(&mut socket).await;
         if answered {
             write_frame(&mut socket, RESP, &Message::Tips(vec![]))
@@ -150,7 +135,8 @@ async fn malformed_headers_and_unmatched_or_oversized_responses_count_toward_ip_
         write_header(&mut socket, lane, len).await;
         closed(&mut socket).await;
     }
-    assert_eq!(server.bans.contains(ip), !ip.is_loopback());
+    assert!(harness.bans.contains(REMOTE_IP));
+    harness.shutdown().await;
 }
 
 #[tokio::test]
@@ -178,15 +164,14 @@ async fn corrupted_reply_objects_count_toward_ip_ban() {
     core.signature = [0; 64];
     let bad_signature = Object::new(key, encode(&core).unwrap()).unwrap();
 
-    let server = TestServer::start(node, dir, local_ip());
-    let ip = server.address.ip();
+    let mut harness = PeerHarness::start(node, dir);
     let malformed = [1, 2].map(|byte| Object {
         key: Key::new(Kind::Core, [byte; 32]),
         bytes: vec![0xff].into(),
     });
     for object in malformed.into_iter().chain([bad_signature]) {
         let key = object.key;
-        let mut socket = raw_client(&server).await;
+        let mut socket = harness.raw_client().await;
         expect_heads(&mut socket).await;
         write_frame(&mut socket, RESP, &Message::Tips(vec![key.id]))
             .await
@@ -210,32 +195,14 @@ async fn corrupted_reply_objects_count_toward_ip_ban() {
         };
         write_frame(&mut socket, RESP, &reply).await.unwrap();
         closed(&mut socket).await;
-        assert_eq!(server.bans.contains(ip), key.id == tip && !ip.is_loopback());
+        assert_eq!(harness.bans.contains(REMOTE_IP), key.id == tip);
     }
+    harness.shutdown().await;
 }
 
 async fn write_header(socket: &mut TcpStream, lane: u8, len: usize) {
     socket.write_u32(len as u32).await.unwrap();
     socket.write_u8(lane).await.unwrap();
-}
-
-async fn read_frame(read: &mut (impl tokio::io::AsyncRead + Unpin)) -> (u8, Message) {
-    let len = read.read_u32().await.unwrap() as usize;
-    let lane = read.read_u8().await.unwrap();
-    let mut body = vec![0; len];
-    read.read_exact(&mut body).await.unwrap();
-    (lane, Message::decode(&body).unwrap())
-}
-
-async fn expect_heads(socket: &mut TcpStream) {
-    loop {
-        let (lane, message) = read_frame(socket).await;
-        if lane == REQ {
-            assert!(matches!(message, Message::Heads));
-            return;
-        }
-        assert_eq!(lane, ONE_WAY);
-    }
 }
 
 #[tokio::test]

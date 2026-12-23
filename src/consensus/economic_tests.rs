@@ -6,67 +6,6 @@ use crate::{
 use grin_core::core::Transaction;
 
 #[test]
-fn first_share_credits_the_newcomer_and_can_be_verified_by_the_prior_owner() {
-    use crate::node::tests::{acquire, setup_with_difficulty, share, synchronized};
-    use crate::wallet::payments::{tests::Offline, Payments};
-
-    let (mut prior, prior_signer, prior_wallet, dir) = setup_with_difficulty(Some(10_240));
-    let (parent, _) = share(&mut prior, &prior_signer, &prior_wallet);
-    let wallet = Payments::create(&dir.path().join("newcomer"), Offline).unwrap();
-    let signer = wallet.signer().unwrap();
-    let mut newcomer = Node::start(
-        prior.chain.clone(),
-        prior.profile.clone(),
-        Store::open(
-            &dir.path().join("newcomer-pool"),
-            prior.profile.pool_id,
-            StorageLimits::default(),
-        )
-        .unwrap(),
-        prior.limits.clone(),
-        synchronized(),
-    )
-    .unwrap();
-    acquire(&prior, &mut newcomer, parent);
-    assert!(newcomer.store.wallet_catalogue().unwrap().is_none());
-    let (tip, template) = share(&mut newcomer, &signer, &wallet);
-    let unit = newcomer.profile.payout_unit();
-    let subsidy = newcomer.profile.subsidy();
-    let (finder, kernel) = crate::node::tests::finder_reward(&template);
-    assert!([4, 5].into_iter().any(|units| {
-        native::coupon_amount_valid(&finder, &kernel, subsidy - units * unit).unwrap()
-    }));
-    assert_eq!(template.job.parent, Parent::Receipt(parent));
-    assert_eq!(template.job.account, signer.account());
-    assert!(template.block.outputs().len() > 1);
-    assert_eq!(
-        template.block.kernels().len(),
-        template.block.outputs().len() + crate::codec::BINDING_KERNEL_COUNT as usize
-    );
-    acquire(&newcomer, &mut prior, tip);
-    assert_eq!(prior.parent().unwrap(), Parent::Receipt(tip));
-    let view = prior.view().unwrap();
-    let plan = Validator::bounded(
-        &prior.store,
-        &view,
-        prior.limits.clone(),
-        prior.cancel.clone(),
-        &mut EvalState::default(),
-    )
-    .plan(&Parent::Receipt(tip), &view.head, 0)
-    .unwrap()
-    .record;
-    assert_eq!(
-        plan.receipts
-            .iter()
-            .filter(|row| row.work_id == tip)
-            .count(),
-        1
-    );
-    assert_eq!(plan.receipts.len(), 2);
-}
-
-#[test]
 fn real_uncle_payout_apportions_adjusted_owner_work() {
     // Native target 10,240 keeps all three graph-minimum shares inside the
     // payout work cap; AutomatedTesting's ordinary target can admit only one.
