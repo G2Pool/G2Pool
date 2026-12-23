@@ -10,7 +10,10 @@ use std::{
     time::Duration,
 };
 
-use tokio::{sync::watch, time::Instant};
+use tokio::{
+    sync::{watch, Notify},
+    time::Instant,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -127,6 +130,8 @@ pub(crate) async fn maintain_async(
     mut stop: watch::Receiver<bool>,
     mut names: Vec<(String, u16)>,
     verified_outbound: Arc<RwLock<Vec<SocketAddr>>>,
+    native_sync: Arc<grin_chain::SyncState>,
+    sync_wake: Arc<Notify>,
 ) -> Result<()> {
     let refresh = async {
         if book.read().unwrap_or_else(|e| e.into_inner()).has_verified() {
@@ -134,6 +139,15 @@ pub(crate) async fn maintain_async(
         }
         let mut next_underconnected = Instant::now() + underconnected_interval();
         loop {
+            while native_sync.is_syncing() {
+                let wake = sync_wake.notified();
+                tokio::pin!(wake);
+                wake.as_mut().enable();
+                if !native_sync.is_syncing() {
+                    break;
+                }
+                wake.await;
+            }
             let verified = verified_outbound
                 .read()
                 .unwrap_or_else(|e| e.into_inner())

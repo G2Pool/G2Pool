@@ -14,7 +14,9 @@ use std::{
 mod auxiliary;
 
 pub(crate) const ACQUISITION_LIFETIME: u64 = 900;
+pub(crate) const UNREFERENCED_GRACE_SECONDS: u64 = 180;
 pub(crate) const MAX_ACQUISITIONS: usize = 8;
+const COLLECT_BATCH_KEYS: usize = 256;
 pub const MIN_MAP_BYTES: usize = 1 << 30;
 pub(crate) const SOLUTION_RECORDS: usize = 1024;
 pub(crate) const SOLUTION_OBJECTS: u64 = (SOLUTION_RECORDS * 6) as u64;
@@ -124,6 +126,12 @@ pub struct Store {
     limits: StorageLimits,
 }
 
+pub(crate) struct CollectPlan {
+    mark: Vec<Key>,
+    clear: Vec<Key>,
+    remove: Vec<Key>,
+}
+
 #[derive(Clone)]
 pub struct SnapshotReader {
     env: Env<WithoutTls>,
@@ -214,6 +222,16 @@ fn verified_bytes(key: Key, value: &[u8]) -> Result<&[u8]> {
     Ok(bytes)
 }
 
+fn verify_core_id(work: Id, digest: Id, bytes: &[u8]) -> Result<()> {
+    if physical_digest(bytes) != digest {
+        return Err(Error::Invalid("stored object digest"));
+    }
+    if Core::encoded_work_id(bytes)? != work {
+        return Err(Error::Invalid("object identity"));
+    }
+    Ok(())
+}
+
 fn verify_core(work: Id, digest: Id, bytes: &[u8]) -> Result<Core> {
     if physical_digest(bytes) != digest {
         return Err(Error::Invalid("stored object digest"));
@@ -227,7 +245,7 @@ fn verify_core(work: Id, digest: Id, bytes: &[u8]) -> Result<Core> {
 
 fn verify_object(key: Key, digest: Id, bytes: &[u8]) -> Result<()> {
     if key.kind == Kind::Core {
-        verify_core(key.id, digest, bytes)?;
+        verify_core_id(key.id, digest, bytes)?;
     } else if hash(key.kind.domain(), bytes) != key.id {
         return Err(Error::Invalid("stored object digest"));
     }
@@ -247,6 +265,8 @@ impl Store {
         )
         .map_err(|_| Error::Capacity("storage map size"))?
         .max(MIN_MAP_BYTES);
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        let map_bytes = map_bytes.max(16 << 30);
         std::fs::create_dir_all(path)?;
         if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
             return Err(Error::Invalid("symlink environment"));
@@ -369,11 +389,17 @@ impl Store {
     }
     pub(crate) fn stage_checked(&mut self, objects: &[Object]) -> Result<()> {
         let mut tx = self.reader.env.write_txn()?;
-        self.stage_in(&mut tx, objects, false)?;
+        self.stage_in(&mut tx, objects, false, true)?;
         tx.commit()?;
         Ok(())
     }
-    fn stage_in(&self, tx: &mut RwTxn<'_>, objects: &[Object], solution: bool) -> Result<()> {
+    fn stage_in(
+        &self,
+        tx: &mut RwTxn<'_>,
+        objects: &[Object],
+        solution: bool,
+        preverified: bool,
+    ) -> Result<()> {
         let extra_objects = if solution { SOLUTION_OBJECTS } else { 0 };
         let extra_bytes = if solution { SOLUTION_RESERVE_BYTES } else { 0 };
         let mut inserted = false;
@@ -392,7 +418,9 @@ impl Store {
                 }
                 continue;
             }
-            Key::checked(object.key.kind, object.key.id, &object.bytes)?;
+            if !preverified {
+                Key::checked(object.key.kind, object.key.id, &object.bytes)?;
+            }
             let mut value = Vec::with_capacity(OBJECT_HEADER_BYTES + object.bytes.len());
             value.extend(digest);
             value.extend_from_slice(&object.bytes);
@@ -501,6 +529,13 @@ impl Store {
             .map(|value| decode(verified_bytes(key, value)?))
             .transpose()
     }
+    fn inventory_pages_unchecked(&self, tx: &RoTxn<'_>, key: Key) -> Result<Option<Inventory>> {
+        self.reader
+            .objects
+            .get(tx, &key_bytes(key))?
+            .map(|value| decode(object_record(key, value)?.1))
+            .transpose()
+    }
     fn check_closure(&self, tx: &mut RwTxn<'_>, required: &BTreeSet<Key>) -> Result<()> {
         let mut pages = HashSet::new();
         for &key in required {
@@ -524,16 +559,15 @@ impl Store {
         }
         Ok(())
     }
-    pub fn collect(&mut self, roots: &BTreeSet<Key>, now: u64) -> Result<usize> {
-        let mut tx = self.reader.env.write_txn()?;
+    fn live_keys(&self, tx: &RoTxn<'_>, roots: &BTreeSet<Key>) -> Result<HashSet<Key>> {
         let mut live: HashSet<Key> = roots.iter().copied().collect();
-        for row in self.reader.heads.iter(&tx)? {
+        for row in self.reader.heads.iter(tx)? {
             let (_, bytes) = row?;
             for key in keys(head_record(bytes)?.1)? {
                 live.insert(key?);
             }
         }
-        for row in self.reader.aux.prefix_iter(&tx, SOLUTION_PREFIX)? {
+        for row in self.reader.aux.prefix_iter(tx, SOLUTION_PREFIX)? {
             let (_, bytes) = row?;
             for key in keys(solution_record(bytes)?.0)? {
                 live.insert(key?);
@@ -542,12 +576,16 @@ impl Store {
         let mut pages = HashSet::new();
         for &key in live.iter().filter(|key| key.kind == Kind::Inventory) {
             // An acquisition root can name an inventory it is still fetching.
-            if let Some(inventory) = self.inventory_pages(&tx, key)? {
+            if let Some(inventory) = self.inventory_pages_unchecked(tx, key)? {
                 pages.extend(inventory.page_keys());
             }
         }
         live.extend(pages);
-
+        Ok(live)
+    }
+    pub(crate) fn plan_collect(&self, roots: &BTreeSet<Key>, now: u64) -> Result<CollectPlan> {
+        let tx = self.reader.env.read_txn()?;
+        let live = self.live_keys(&tx, roots)?;
         let mut mark = Vec::new();
         let mut clear = Vec::new();
         let mut remove = Vec::new();
@@ -565,34 +603,86 @@ impl Store {
                         .try_into()
                         .map_err(|_| Error::Invalid("unreferenced timestamp"))?,
                 );
-                if now.saturating_sub(since) >= ACQUISITION_LIFETIME {
+                if now.saturating_sub(since) >= UNREFERENCED_GRACE_SECONDS {
                     remove.push(key);
                 }
             } else {
                 mark.push(key);
             }
         }
-        for key in mark {
-            self.reader.aux.put(
-                &mut tx,
-                &unreferenced_key(&key_bytes(key)),
-                &now.to_be_bytes(),
-            )?;
+        Ok(CollectPlan {
+            mark,
+            clear,
+            remove,
+        })
+    }
+    pub(crate) fn apply_collect(
+        &self,
+        plan: CollectPlan,
+        now: u64,
+        mut with_roots: impl FnMut(&mut dyn FnMut(&BTreeSet<Key>) -> Result<usize>) -> Result<usize>,
+    ) -> Result<usize> {
+        for chunk in plan.mark.chunks(COLLECT_BATCH_KEYS) {
+            let mut tx = self.reader.env.write_txn()?;
+            for &key in chunk {
+                let encoded = key_bytes(key);
+                let unref = unreferenced_key(&encoded);
+                if self.reader.objects.get(&tx, &encoded)?.is_some()
+                    && self.reader.aux.get(&tx, &unref)?.is_none()
+                {
+                    self.reader.aux.put(&mut tx, &unref, &now.to_be_bytes())?;
+                }
+            }
+            tx.commit()?;
         }
-        for key in clear {
-            self.reader
-                .aux
-                .delete(&mut tx, &unreferenced_key(&key_bytes(key)))?;
+        for chunk in plan.clear.chunks(COLLECT_BATCH_KEYS) {
+            let mut tx = self.reader.env.write_txn()?;
+            for &key in chunk {
+                self.reader
+                    .aux
+                    .delete(&mut tx, &unreferenced_key(&key_bytes(key)))?;
+            }
+            tx.commit()?;
         }
-        for &key in &remove {
-            let encoded = key_bytes(key);
-            self.reader.objects.delete(&mut tx, &encoded)?;
-            self.reader
-                .aux
-                .delete(&mut tx, &unreferenced_key(&encoded))?;
+        let mut removed = 0;
+        for chunk in plan.remove.chunks(COLLECT_BATCH_KEYS) {
+            // Re-check live roots and commit deletions while holding the caller's
+            // node lock so no concurrent job or task can adopt a key mid-batch.
+            removed += with_roots(&mut |roots| {
+                let mut tx = self.reader.env.write_txn()?;
+                let live = self.live_keys(&tx, roots)?;
+                let mut deleted = 0;
+                for &key in chunk {
+                    if live.contains(&key) {
+                        continue;
+                    }
+                    let encoded = key_bytes(key);
+                    let unref = unreferenced_key(&encoded);
+                    let Some(timestamp) = self.reader.aux.get(&tx, &unref)? else {
+                        continue;
+                    };
+                    let since = u64::from_be_bytes(
+                        timestamp
+                            .try_into()
+                            .map_err(|_| Error::Invalid("unreferenced timestamp"))?,
+                    );
+                    if now.saturating_sub(since) < UNREFERENCED_GRACE_SECONDS {
+                        continue;
+                    }
+                    if self.reader.objects.delete(&mut tx, &encoded)? {
+                        deleted += 1;
+                    }
+                    self.reader.aux.delete(&mut tx, &unref)?;
+                }
+                tx.commit()?;
+                Ok(deleted)
+            })?;
         }
-        tx.commit()?;
-        Ok(remove.len())
+        Ok(removed)
+    }
+    pub fn collect(&mut self, roots: &BTreeSet<Key>, now: u64) -> Result<usize> {
+        let plan = self.plan_collect(roots, now)?;
+        self.apply_collect(plan, now, |commit| commit(roots))
     }
     pub(crate) fn binding(&self, key: Key) -> Result<Id> {
         let tx = self.reader.env.read_txn()?;

@@ -1121,7 +1121,7 @@ pub struct Work {
     pub(crate) bind_nonce: u32,
 }
 
-pub(crate) struct IntrinsicWork {
+struct IntrinsicWork {
     core: Core,
     work_id: Id,
     header: BlockHeader,
@@ -1149,14 +1149,6 @@ impl Work {
     }
     pub(crate) fn verify_keyed(bytes: &[u8], expected: Id, view: &View<'_>) -> Result<Self> {
         Self::verify_core(Self::decode_keyed(bytes, expected)?, expected, view)
-    }
-
-    pub(crate) fn check_intrinsic(
-        bytes: &[u8],
-        expected: Id,
-        profile: &Profile,
-    ) -> Result<IntrinsicWork> {
-        IntrinsicWork::check(Self::decode_keyed(bytes, expected)?, expected, profile)
     }
 
     fn decode_keyed(bytes: &[u8], expected: Id) -> Result<Core> {
@@ -1209,7 +1201,7 @@ impl IntrinsicWork {
         })
     }
 
-    pub(crate) fn verify(self, view: &View<'_>) -> Result<Work> {
+    fn verify(self, view: &View<'_>) -> Result<Work> {
         let Self {
             core,
             work_id,

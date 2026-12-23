@@ -8,14 +8,13 @@ mod wire;
 use crate::{
     codec::Id,
     consensus::EvaluationProgress,
-    native::{IntrinsicWork, Work},
     node::{Node, PeerTurn, StageOrigin},
     objects::{Key, Kind, Source},
     storage::Object,
     Error, Result,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeSet, VecDeque},
     net::SocketAddr,
     sync::{atomic::AtomicBool, Arc, Mutex},
     time::{Duration, Instant},
@@ -68,7 +67,6 @@ struct Peer {
     address: SocketAddr,
     heads_refresh: HeadsRefresh,
     reorg_epoch: Option<u64>,
-    last_local_selected: bool,
     observed_selection: Option<Option<Id>>,
     pending: VecDeque<Id>,
     sync_cursor: Option<Id>,
@@ -81,7 +79,6 @@ impl Peer {
             address,
             heads_refresh: HeadsRefresh::Scheduled(Instant::now()),
             reorg_epoch: None,
-            last_local_selected: false,
             observed_selection: None,
             pending: VecDeque::new(),
             sync_cursor: None,
@@ -123,7 +120,6 @@ impl Peer {
 fn stage_download(
     node: &Arc<Mutex<Node>>,
     objects: Vec<Object>,
-    checked_cores: BTreeMap<Id, IntrinsicWork>,
     download: (Id, &download::Lease),
     store_path: &std::path::Path,
 ) -> Result<bool> {
@@ -138,7 +134,7 @@ fn stage_download(
     let (tip, lease) = download;
     let stage = lock(node)?.prepare_staging(objects, StageOrigin::Download { tip, lease })?;
     let Some(stage) = stage else { return Ok(false) };
-    let checked = stage.run_with_intrinsic(checked_cores)?;
+    let checked = stage.run()?;
     lock(node)?.finish_stage(checked)
 }
 struct Serving {
@@ -147,7 +143,7 @@ struct Serving {
     profile: crate::native::Profile,
     heads_wake: Arc<tokio::sync::Notify>,
     native: Arc<grin_chain::Chain>,
-    native_sync: Arc<grin_chain::SyncState>,
+    pub(super) native_sync: Arc<grin_chain::SyncState>,
 }
 
 impl Serving {
@@ -326,12 +322,29 @@ fn prepare_peer_request(
     }
 }
 
+fn observation_verified(guard: &Node, observation: Option<Option<Id>>) -> bool {
+    match observation {
+        Some(Some(tip)) => guard.knows_verified_head(tip),
+        Some(None) => {
+            !guard.has_pending_heads()
+                && guard.selected_tip().is_none()
+                && guard.acquisition_heads().is_empty()
+                && guard
+                    .published
+                    .read()
+                    .is_ok_and(|published| !published.recovering && published.heads.is_empty())
+        }
+        None => false,
+    }
+}
+
 fn build_peer_queue(
     guard: &Node,
     tips: Vec<Id>,
     pending: &mut VecDeque<Id>,
     observation: Option<Option<Id>>,
     probe: bool,
+    inbound: bool,
 ) -> (VecDeque<Id>, bool) {
     let tips = if probe {
         // A notice may start one probe. Task admission handles priority.
@@ -343,17 +356,20 @@ fn build_peer_queue(
         tips
     };
     let preferred = tips.first().copied().or(observation.flatten());
-    let verified =
-        observation.is_some_and(|tip| tip.is_none_or(|tip| guard.knows_verified_head(tip)));
+    let verified = observation_verified(guard, observation);
     for tip in tips.into_iter().rev() {
         pending.retain(|old| *old != tip);
         pending.push_front(tip);
     }
     pending.truncate(MAX_TIPS);
+    let acquisitions = (!inbound || verified)
+        .then(|| guard.acquisition_heads())
+        .into_iter()
+        .flatten();
     let mut seen = BTreeSet::new();
     let mut queue: VecDeque<_> = preferred
         .into_iter()
-        .chain(guard.acquisition_heads())
+        .chain(acquisitions)
         .chain(pending.iter().copied())
         .filter(|&tip| seen.insert(tip))
         .collect();
@@ -372,23 +388,21 @@ async fn acquire_turns_async(
     feeler: bool,
 ) -> Result<(bool, bool)> {
     let kind = serving.profile.network;
+    let inbound = connection.inbound;
     let notice_tips = connection.notices();
     let noticed = !notice_tips.is_empty();
     let observed = session.observed_selection;
     let prev_epoch = session.reorg_epoch;
-    let prev_selected = session.last_local_selected;
     let heads_refresh = session.heads_refresh;
     let local = node.clone();
     let mut pending = std::mem::take(&mut session.pending);
-    let (selected, epoch, needs_refresh, queue_and_verified, pending) =
+    let (epoch, needs_refresh, queue_and_verified, pending) =
         run_peer_work(kind, move || {
             let guard = lock(&local)?;
-            let selected = guard.selected_tip().is_some();
             let epoch = guard.reorg_epoch();
             let reorg = prev_epoch.is_some_and(|old| old != epoch);
-            let verified = noticed
-                && observed.is_some_and(|tip| tip.is_none_or(|tip| guard.knows_verified_head(tip)));
-            let refresh_schedule = if (prev_selected && !selected) || reorg {
+            let verified = noticed && observation_verified(&guard, observed);
+            let refresh_schedule = if reorg {
                 HeadsRefresh::Scheduled(Instant::now())
             } else {
                 heads_refresh
@@ -406,13 +420,13 @@ async fn acquire_turns_async(
                     &mut pending,
                     observed,
                     use_notice,
+                    inbound,
                 ))
             };
-            Ok::<_, Error>((selected, epoch, needs_refresh, queue_and_verified, pending))
+            Ok::<_, Error>((epoch, needs_refresh, queue_and_verified, pending))
         })
         .await?;
     session.reorg_epoch = Some(epoch);
-    session.last_local_selected = selected;
     session.pending = pending;
     let (mut queue, verified) = if let Some(ready) = queue_and_verified {
         ready
@@ -425,7 +439,7 @@ async fn acquire_turns_async(
         let (queue, verified, pending) = run_peer_work(kind, move || -> Result<_> {
             let guard = lock(&local)?;
             let (queue, verified) =
-                build_peer_queue(&guard, tips, &mut pending, observation, false);
+                build_peer_queue(&guard, tips, &mut pending, observation, false, inbound);
             Ok((queue, verified, pending))
         })
         .await?;
@@ -503,31 +517,10 @@ async fn acquire_turns_async(
             let serving = serving.clone();
             let bans = bans.clone();
             run_peer_work(kind, move || {
-                let mut checked_cores = BTreeMap::new();
-                for object in &objects {
-                    let checked = if object.key.kind == Kind::Core {
-                        Work::check_intrinsic(&object.bytes, object.key.id, &serving.profile).map(
-                            |core| {
-                                checked_cores.insert(object.key.id, core);
-                            },
-                        )
-                    } else {
-                        Key::checked(object.key.kind, object.key.id, &object.bytes).map(drop)
-                    };
-                    if let Err(error) = checked {
-                        if let Error::Invalid(reason) | Error::CandidateRejected(reason) = error {
-                            bans.record_protocol_violation(address.ip(), reason);
-                        }
-                        return (lease, Err(error));
-                    }
+                let staged = stage_download(&node, objects, (tip, &lease), serving.store.path());
+                if let Err(Error::Invalid(reason) | Error::CandidateRejected(reason)) = &staged {
+                    bans.record_protocol_violation(address.ip(), reason);
                 }
-                let staged = stage_download(
-                    &node,
-                    objects,
-                    checked_cores,
-                    (tip, &lease),
-                    serving.store.path(),
-                );
                 (lease, staged)
             })
             .await
@@ -540,7 +533,10 @@ async fn acquire_turns_async(
                 progress = true;
                 queue.push_back(tip);
             }
-            Ok(false) => session.cooldowns.deferred(lease.keys()),
+            Ok(false) => {
+                session.pending.retain(|pending| *pending != tip);
+                session.cooldowns.deferred(lease.keys());
+            }
             Err(Error::Cancelled) => continue,
             Err(error) => return Err(error),
         }

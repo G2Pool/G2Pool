@@ -239,8 +239,14 @@ impl Book {
             let Some(victim) = self
                 .peers
                 .iter()
-                .filter(|(_, peer)| !peer.seed && peer.last_success == 0)
-                .max_by_key(|(_, peer)| (peer.failures, Reverse(peer.heard)))
+                .filter(|(_, peer)| !peer.seed && (peer.last_success == 0 || peer.failures >= 3))
+                .max_by_key(|(_, peer)| {
+                    (
+                        peer.last_success == 0,
+                        peer.failures,
+                        Reverse(peer.last_success.max(peer.heard)),
+                    )
+                })
                 .map(|(&address, _)| address)
             else {
                 return false;
@@ -422,9 +428,16 @@ impl Book {
         self.peers.retain(|_, peer| peer.fresh(now));
     }
 
+    pub fn snapshot_for_persist(&self) -> Result<Option<(Store, Vec<u8>)>> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        Ok(Some((store.clone(), serde_json::to_vec(&self.peers)?)))
+    }
+
     pub fn persist(&self) -> Result<()> {
-        if let Some(store) = &self.store {
-            store.write_peers(&serde_json::to_vec(&self.peers)?)?;
+        if let Some((store, bytes)) = self.snapshot_for_persist()? {
+            store.write_peers(&bytes)?;
         }
         Ok(())
     }

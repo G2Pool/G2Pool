@@ -67,6 +67,7 @@ pub struct Node {
     retained_scores: BTreeMap<Id, ForkScore>,
     tasks: BTreeMap<Id, Task>,
     ignored_weak: VecDeque<Id>,
+    staged_work: BTreeMap<Id, (Arc<crate::native::Work>, Id)>,
     warm: Option<(Anchor, Facts)>,
     pub(crate) output_deltas: Arc<Mutex<crate::native::OutputDeltas>>,
     validation_anchor: Option<Anchor>,
@@ -76,6 +77,7 @@ pub struct Node {
 /// Assigned work by Grin anchor, from a completed evaluation on this chain.
 struct ForkScore {
     tip: Id,
+    tip_height: u64,
     checked_height: u64,
     checked_at: i64,
     low: u64,
@@ -93,6 +95,7 @@ impl ForkScore {
     ) -> Result<Self> {
         let low = profile.work_low(height);
         let tip = branch.frames.front().ok_or(Error::View)?;
+        let tip_height = tip.height();
         let mut work = vec![0u128; (height - low) as usize + 1].into_boxed_slice();
         let mut add = |height: u64, difficulty: u64| -> Result<()> {
             if let Some(index) = height.checked_sub(low) {
@@ -120,6 +123,7 @@ impl ForkScore {
         }
         Ok(Self {
             tip: tip.id(),
+            tip_height,
             checked_height: height,
             checked_at,
             low,
@@ -217,6 +221,7 @@ impl Node {
             retained_scores: BTreeMap::new(),
             tasks: BTreeMap::new(),
             ignored_weak: VecDeque::new(),
+            staged_work: BTreeMap::new(),
             warm: None,
             output_deltas: Arc::default(),
             validation_anchor: None,
@@ -502,15 +507,8 @@ impl Node {
         match (score.at(low), incumbent.at(low)) {
             (Some((rank, true)), Some((proven, _))) if rank <= proven => {
                 // Positive work in the scoring window proves the tip is still
-                // within the finance window. Check older tips from storage.
-                rank > 0
-                    || self
-                        .store
-                        .read(Key::new(Kind::Core, tip))
-                        .and_then(|bytes| decode::<Core>(&bytes))
-                        .is_ok_and(|core| {
-                            core.job.anchor.height >= self.profile.finance_low(anchor.height)
-                        })
+                // within the finance window.
+                rank > 0 || score.tip_height >= self.profile.finance_low(anchor.height)
             }
             _ => false,
         }
@@ -693,14 +691,24 @@ impl Node {
                 self.reorg_epoch = self.reorg_epoch.saturating_add(1);
             }
         }
+        let idle_retarget = self
+            .warm
+            .as_ref()
+            .and_then(|(_, facts)| facts.branch())
+            .and_then(|branch| branch.frames.front())
+            .is_some_and(|frame| {
+                view.head.height.saturating_sub(frame.height())
+                    >= crate::native::IDLE_RETARGET_BLOCKS
+            });
         if keep_warm {
             self.warm.as_mut().unwrap().0 = view.head.clone();
         } else {
             self.warm = None;
         }
-        if self.best.take().is_some() {
+        if self.best.take().is_some() || idle_retarget {
             self.ignored_weak.clear();
         }
+        self.staged_work.clear();
         self.validated.clear();
         self.validation_anchor = Some(view.head.clone());
         self.pending_heads = heads.into_iter().map(|head| (head.tip, head.tip)).collect();

@@ -236,12 +236,16 @@ fn pool_lines(config: &Config, snapshot: &Snapshot) -> Vec<Line<'static>> {
             format!("{:?}", config.network),
         ));
     }
-    let pool_listeners = config
-        .pool_listeners
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let pool_listeners = if config.max_inbound == 0 {
+        "outbound-only".to_owned()
+    } else {
+        config
+            .pool_listeners
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     lines.push(aligned_field(
         16,
         "Listeners",

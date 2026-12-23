@@ -83,18 +83,22 @@ fn snapshots_and_unreferenced_grace_are_independent() {
     let digest = physical_digest(&extra.bytes);
     store.check_present(extra.key, Some(digest)).unwrap();
     let roots = BTreeSet::from([inventory.key]);
+    let grace = UNREFERENCED_GRACE_SECONDS;
     assert_eq!(store.collect(&roots, 100).unwrap(), 0);
-    assert_eq!(store.collect(&roots, 999).unwrap(), 0);
+    assert_eq!(store.collect(&roots, 100 + grace - 1).unwrap(), 0);
     store.stage_checked(std::slice::from_ref(&extra)).unwrap();
-    assert_eq!(store.collect(&roots, 1000).unwrap(), 0);
+    assert_eq!(store.collect(&roots, 100 + grace).unwrap(), 0);
     assert!(store.read(page.key).is_ok());
     assert_eq!(store.read(extra.key).unwrap(), extra.bytes);
-    store.collect(&BTreeSet::new(), 1000).unwrap();
+    store.collect(&BTreeSet::new(), 100 + grace).unwrap();
     // Renew liveness and verify a fresh grace period starts at the next sweep.
-    store.collect(&roots, 1500).unwrap();
-    assert_eq!(store.collect(&BTreeSet::new(), 1900).unwrap(), 1);
+    store.collect(&roots, 100 + grace + 50).unwrap();
+    assert_eq!(store.collect(&BTreeSet::new(), 100 + 2 * grace).unwrap(), 1);
     assert!(matches!(store.read(extra.key), Err(Error::Unavailable(_))));
-    assert_eq!(store.collect(&BTreeSet::new(), 2799).unwrap(), 0);
+    assert_eq!(
+        store.collect(&BTreeSet::new(), 100 + 3 * grace - 1).unwrap(),
+        0
+    );
     assert!(snapshot.read(page.key).is_ok());
     snapshot.expire();
     assert!(matches!(
@@ -105,7 +109,7 @@ fn snapshots_and_unreferenced_grace_are_independent() {
     drop(store);
     let mut store = Store::open(&path, [1; 32], Default::default()).unwrap();
     let snapshot = store.snapshot().unwrap();
-    assert_eq!(store.collect(&BTreeSet::new(), 2800).unwrap(), 2);
+    assert_eq!(store.collect(&BTreeSet::new(), 100 + 3 * grace).unwrap(), 2);
     assert!(snapshot.read(page.key).is_ok());
     assert!(matches!(store.read(page.key), Err(Error::Unavailable(_))));
 }
