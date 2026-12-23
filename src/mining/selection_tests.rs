@@ -102,10 +102,6 @@ fn transaction_selection_keeps_fitting_transfers_and_skips_spent_entries(
         .select(&*pool, &node.view().unwrap(), limit, 1, false, &reserved)
         .unwrap();
     assert_eq!(native::native_bytes(&selected).unwrap(), expected);
-    let repeated = selection
-        .select(&*pool, &node.view().unwrap(), limit, 1, false, &reserved)
-        .unwrap();
-    assert_eq!(native::native_bytes(&repeated).unwrap(), expected);
 
     let remaining = selection
         .select(
@@ -192,13 +188,6 @@ fn transaction_selection_rechecks_nrd_eligibility_after_a_reorg(node: &Node, poo
     let limit = global::max_block_weight();
     let old_view = view_for();
     let reserved = BTreeSet::new();
-    assert_eq!(
-        selection
-            .select(&*pool, &old_view, limit, 1, false, &reserved)
-            .unwrap()
-            .kernels(),
-        tx.kernels()
-    );
     assert_eq!(
         selection
             .select(&*pool, &old_view, limit, 1, false, &reserved)

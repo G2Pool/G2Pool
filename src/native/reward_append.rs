@@ -471,36 +471,6 @@ impl RewardAppend {
             kernel_root,
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn apply_roots_for_test(
-        &self,
-        parent: &BlockHeader,
-        peaks: &ParentPeaks,
-        child: &mut BlockHeader,
-        expected_outputs: &[Output],
-        expected_kernels: &[TxKernel],
-    ) {
-        let mut kernel_leaves = decode_kernels(&self.hidden_kernels.0).unwrap();
-        kernel_leaves.extend(
-            expected_kernels
-                .iter()
-                .map(|kernel| (kernel.hash(), *kernel)),
-        );
-        kernel_leaves.sort_unstable_by_key(|(hash, _)| *hash);
-        let output_leaves = reveal_outputs(
-            parent.output_mmr_size,
-            expected_outputs.len() + self.hidden_outputs.0.len(),
-            &self.output_slots.0,
-            &self.hidden_outputs.0,
-            expected_outputs,
-        )
-        .unwrap();
-        let roots = self.compute_roots(parent, peaks, &output_leaves, &kernel_leaves);
-        child.output_root = roots.output_root(child);
-        child.range_proof_root = roots.rproof_root;
-        child.kernel_root = roots.kernel_root;
-    }
 }
 
 #[cfg(test)]

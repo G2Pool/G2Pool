@@ -880,3 +880,7 @@ fn uncles(
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "selection_tests.rs"]
+mod selection_tests;

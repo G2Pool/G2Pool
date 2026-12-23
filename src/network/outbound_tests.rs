@@ -3,7 +3,9 @@ use crate::{codec::Id, network::Message};
 use std::thread;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::super::test_support::TestNetwork as Servers;
+use super::super::test_support::{
+    closed, expect_heads, handshake, loopback_pair, TestNetwork as Servers,
+};
 
 #[test]
 fn inbound_eviction_protects_useful_and_older_peers_and_targets_crowded_subnets() {
@@ -249,4 +251,73 @@ fn serving_worker_returns_linked_lineage_without_the_node_mutex() {
             .collect::<Vec<_>>(),
         [tip, parent]
     );
+}
+
+#[tokio::test]
+async fn malformed_greetings_ban_the_ip_and_close_established_connections() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::time::{sleep, timeout};
+
+    let (node, _dir) = crate::node::tests::test_node(None);
+    let pool = node.profile.pool_id;
+    let bans = node.peers.read().bans.clone();
+    let connected = node.connected.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (accepted_tx, accepted_rx) = mpsc::channel(8);
+    let network = Network::new(
+        Arc::new(Mutex::new(node)),
+        stop.clone(),
+        0,
+        super::super::INBOUND_PEERS,
+    )
+    .unwrap();
+    let supervisor = tokio::spawn(network.run(Some(accepted_rx), shutdown_rx));
+
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    let accept_from = |port: u16| {
+        let accepted_tx = accepted_tx.clone();
+        async move {
+            let (client, server_socket) = loopback_pair().await;
+            accepted_tx
+                .send((server_socket, SocketAddr::new(ip, port)))
+                .await
+                .unwrap();
+            client
+        }
+    };
+
+    let mut established = accept_from(40_000).await;
+    handshake(&mut established, &pool).await;
+    expect_heads(&mut established).await;
+    transport::write_frame(&mut established, transport::RESP, &Message::Tips(vec![]))
+        .await
+        .unwrap();
+
+    for violation in 1..=3 {
+        let mut socket = accept_from(40_000 + violation).await;
+        let mut invalid = transport::greeting(&pool, rand::random());
+        invalid[0] ^= 1;
+        socket.write_all(&invalid).await.unwrap();
+        closed(&mut socket).await;
+        if violation < 3 {
+            assert!(!bans.contains(ip));
+            assert_eq!(connected.load(Ordering::Acquire), 1);
+        }
+    }
+    assert!(bans.contains(ip));
+    closed(&mut established).await;
+    timeout(Duration::from_secs(3), async {
+        while connected.load(Ordering::Acquire) != 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut socket = accept_from(40_004).await;
+    assert_eq!(socket.read(&mut [0; 52]).await.unwrap(), 0);
+
+    stop.store(true, Ordering::Release);
+    shutdown_tx.send_replace(true);
+    supervisor.await.unwrap().unwrap();
 }

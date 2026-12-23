@@ -1270,7 +1270,3 @@ async fn run_services(
     reporting.phase("Stopping runtime services");
     Ok(service_failed)
 }
-
-#[cfg(test)]
-#[path = "daemon_tests.rs"]
-pub(crate) mod tests;

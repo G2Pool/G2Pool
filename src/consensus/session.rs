@@ -292,15 +292,6 @@ impl Session {
             Err(error) => Err(error),
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn advance<S: Source>(
-        &mut self,
-        validator: &mut Validator<'_, '_, S>,
-        quantum: usize,
-    ) -> Result<Option<Evaluation>> {
-        self.ranking.advance(validator, quantum)
-    }
 }
 
 impl Ranking {
