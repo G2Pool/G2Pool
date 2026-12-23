@@ -196,8 +196,12 @@ fn withdrawal_input_requires_explicit_actions_and_preserves_the_saved_offer() {
     );
     assert!(panel.event(&plain(KeyCode::Esc), Some(&pending)).is_none());
     assert!(!panel.editing());
+    assert!(panel
+        .event(&plain(KeyCode::Char('x')), Some(&pending))
+        .is_none());
+    assert!(panel.editing());
     assert!(matches!(
-        panel.event(&plain(KeyCode::Char('x')), Some(&pending)),
+        panel.event(&plain(KeyCode::Char('y')), Some(&pending)),
         Some(WorkerAction::Cancel(Some(id))) if id == pending.id
     ));
     assert!(panel

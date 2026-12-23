@@ -25,7 +25,7 @@ use std::{
 
 #[derive(Debug, Clone)]
 pub struct Financial {
-    pub record: PayoutRecord,
+    pub record: Arc<PayoutRecord>,
     pub coupons: Vec<(Point, Output, TxKernel)>,
 }
 pub(crate) struct Settlement {

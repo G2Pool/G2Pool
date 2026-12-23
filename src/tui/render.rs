@@ -277,10 +277,10 @@ fn pool_lines(config: &Config, snapshot: &Snapshot) -> Vec<Line<'static>> {
 fn wallet_lines(snapshot: &Snapshot) -> Vec<Line<'static>> {
     let wallet = match &snapshot.wallet {
         Ok(wallet) => wallet,
-        Err(error) => return vec![aligned_field(22, "Wallet unavailable", error)],
+        Err(error) => return vec![aligned_field(16, "Wallet", error)],
     };
     let mut lines = vec![aligned_field(
-        22,
+        16,
         "Verified height",
         if wallet.native_head.is_empty() {
             "Not yet available".into()
@@ -295,30 +295,21 @@ fn wallet_lines(snapshot: &Snapshot) -> Vec<Line<'static>> {
             ("Immature", balance.amount_immature),
             ("Total", balance.total),
         ] {
-            lines.push(aligned_field(22, name, format_amount(value)));
+            lines.push(aligned_field(16, name, format_amount(value)));
         }
         for (name, value) in [
             ("Locked", balance.amount_locked),
-            (
-                "Awaiting finalization",
-                balance.amount_awaiting_finalization,
-            ),
-            (
-                "Awaiting confirmation",
-                balance.amount_awaiting_confirmation,
-            ),
+            ("Unfinalized", balance.amount_awaiting_finalization),
+            ("Unconfirmed", balance.amount_awaiting_confirmation),
             ("Reverted", balance.amount_reverted),
         ] {
             if value > 0 {
-                lines.push(aligned_field(22, name, format_amount(value)));
+                lines.push(aligned_field(16, name, format_amount(value)));
             }
         }
-        lines.push(aligned_field(22, "Tracked outputs", wallet.output_count));
+        lines.push(aligned_field(16, "Tracked outputs", wallet.output_count));
     } else {
-        lines.push(aligned_field(22, "Balance", "Not yet available"));
-    }
-    if let Some(error) = &wallet.error {
-        lines.push(aligned_field(22, "Attention", error));
+        lines.push(aligned_field(16, "Balance", "Not yet available"));
     }
     lines
 }
@@ -472,44 +463,51 @@ impl Screen {
                 *reporting.phase.read().unwrap_or_else(|e| e.into_inner()),
             )]
         };
-        let content = Block::bordered();
-        let inner = content.inner(body);
-        frame.render_widget(content, body);
-        let details = if tab == WALLET_TAB {
-            let [details, withdrawal] =
-                Layout::horizontal([Constraint::Percentage(51), Constraint::Percentage(49)])
-                    .spacing(1)
-                    .areas(inner);
-            let pending = snapshot
-                .and_then(|snapshot| snapshot.wallet.as_ref().ok())
-                .and_then(|wallet| wallet.withdrawal.as_ref());
-            self.withdrawal.draw(frame, withdrawal, pending);
-            details
+        let pending = snapshot
+            .and_then(|snapshot| snapshot.wallet.as_ref().ok())
+            .and_then(|wallet| wallet.withdrawal.as_ref());
+        self.withdrawal.sync_pending(pending);
+        if let Some(pending) =
+            pending.filter(|_| tab == WALLET_TAB && self.withdrawal.viewing_offer())
+        {
+            self.withdrawal.draw_offer(frame, body, pending);
         } else {
-            inner
-        };
-        let max_y = lines
-            .len()
-            .saturating_sub(details.height as usize)
-            .min(u16::MAX as usize) as u16;
-        if tab == EVENTS_TAB && self.events_follow {
-            scroll.0 = max_y;
-        } else {
-            scroll.0 = scroll.0.min(max_y);
-            if tab == EVENTS_TAB && scroll.0 == max_y {
-                self.events_follow = true;
+            let content = Block::bordered();
+            let inner = content.inner(body);
+            frame.render_widget(content, body);
+            let details = if tab == WALLET_TAB {
+                let [details, withdrawal] =
+                    Layout::horizontal([Constraint::Percentage(51), Constraint::Percentage(49)])
+                        .spacing(1)
+                        .areas(inner);
+                self.withdrawal.draw(frame, withdrawal, pending);
+                details
+            } else {
+                inner
+            };
+            let max_y = lines
+                .len()
+                .saturating_sub(details.height as usize)
+                .min(u16::MAX as usize) as u16;
+            if tab == EVENTS_TAB && self.events_follow {
+                scroll.0 = max_y;
+            } else {
+                scroll.0 = scroll.0.min(max_y);
+                if tab == EVENTS_TAB && scroll.0 == max_y {
+                    self.events_follow = true;
+                }
             }
+            scroll.1 = scroll.1.min(
+                lines
+                    .iter()
+                    .map(Line::width)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_sub(details.width as usize)
+                    .min(u16::MAX as usize) as u16,
+            );
+            frame.render_widget(Paragraph::new(lines).scroll(*scroll), details);
         }
-        scroll.1 = scroll.1.min(
-            lines
-                .iter()
-                .map(Line::width)
-                .max()
-                .unwrap_or(0)
-                .saturating_sub(details.width as usize)
-                .min(u16::MAX as usize) as u16,
-        );
-        frame.render_widget(Paragraph::new(lines).scroll(*scroll), details);
         frame.render_widget(
             Tabs::new(TABS.to_vec())
                 .select(tab)

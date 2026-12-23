@@ -57,8 +57,12 @@ fn parse_request(head: &[u8]) -> Option<(&str, &str, Vec<&str>)> {
     let mut parts = lines.next()?.split(' ');
     let method = parts.next()?;
     let target = parts.next()?;
+    let require_host = match parts.next()? {
+        "HTTP/1.1" => true,
+        "HTTP/1.0" => false,
+        _ => return None,
+    };
     if method.is_empty()
-        || parts.next() != Some("HTTP/1.1")
         || parts.next().is_some()
         || !target.starts_with('/')
         || target.contains('#')
@@ -81,7 +85,21 @@ fn parse_request(head: &[u8]) -> Option<(&str, &str, Vec<&str>)> {
             host_seen = true;
         }
     }
-    host_seen.then_some((method, target, if_none_match))
+    (!require_host || host_seen).then_some((method, target, if_none_match))
+}
+
+fn etag_matches(if_none_match: &[&str], etag: &str) -> bool {
+    let target = etag.strip_prefix("W/").unwrap_or(etag);
+    if_none_match.iter().any(|header| {
+        let trimmed = header.trim();
+        if trimmed == "*" {
+            return true;
+        }
+        trimmed.split(',').any(|candidate| {
+            let candidate = candidate.trim();
+            candidate.strip_prefix("W/").unwrap_or(candidate) == target
+        })
+    })
 }
 
 async fn read_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
@@ -152,20 +170,32 @@ async fn write_response(
     etag: Option<&str>,
     head_only: bool,
 ) -> io::Result<()> {
+    if status == "204 No Content" {
+        let headers = "HTTP/1.1 204 No Content\r\n\
+            Allow: GET, HEAD, OPTIONS\r\n\
+            Access-Control-Allow-Origin: *\r\n\
+            Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+            Access-Control-Allow-Headers: If-None-Match\r\n\
+            Access-Control-Max-Age: 86400\r\n\
+            X-Content-Type-Options: nosniff\r\n\
+            Connection: close\r\n\r\n";
+        stream.write_all(headers.as_bytes()).await?;
+        return stream.shutdown().await;
+    }
     let mut headers = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-         X-Content-Type-Options: nosniff\r\nConnection: close\r\n",
+         Access-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
         bytes.len(),
     );
     match status {
-        "405 Method Not Allowed" => headers.push_str("Allow: GET, HEAD\r\n"),
+        "405 Method Not Allowed" => headers.push_str("Allow: GET, HEAD, OPTIONS\r\n"),
         "503 Service Unavailable" => headers.push_str("Retry-After: 1\r\n"),
         _ => {}
     }
     if let Some(etag) = etag {
         write!(
             headers,
-            "ETag: {etag}\r\nCache-Control: public, max-age=2\r\n"
+            "ETag: {etag}\r\nAccess-Control-Expose-Headers: ETag\r\nCache-Control: public, max-age=2\r\n"
         )
         .expect("writing to a string is infallible");
     }
@@ -225,6 +255,9 @@ impl Service {
     }
 
     async fn respond(self: &Arc<Self>, method: &str, target: &str) -> HttpResult<JsonBody> {
+        if method == "OPTIONS" {
+            return Ok(Arc::new((Vec::new(), None)));
+        }
         if !matches!(method, "GET" | "HEAD") {
             return Err((
                 "405 Method Not Allowed",
@@ -318,9 +351,10 @@ async fn serve_connection(mut stream: TcpStream, service: Arc<Service>) {
     let Ok(Ok(head)) = timeout(READ_TIMEOUT, read_head(&mut stream)).await else {
         return;
     };
-    let (response, head_only, if_none_match) = match parse_request(&head) {
+    let (response, is_options, head_only, if_none_match) = match parse_request(&head) {
         Some((method, target, if_none_match)) => (
             service.respond(method, target).await,
+            method == "OPTIONS",
             method == "HEAD",
             if_none_match,
         ),
@@ -329,16 +363,18 @@ async fn serve_connection(mut stream: TcpStream, service: Arc<Service>) {
                 "400 Bad Request",
                 br#"{"error":"malformed request"}"#.as_slice(),
             )),
+            false,
             head.starts_with(b"HEAD "),
             Vec::new(),
         ),
     };
     let (status, bytes, etag) = match &response {
+        Ok(_) if is_options => ("204 No Content", &[][..], None),
         Ok(body) => {
             let (bytes, etag) = body.as_ref();
             let status = if etag
                 .as_deref()
-                .is_some_and(|etag| if_none_match.contains(&etag))
+                .is_some_and(|etag| etag_matches(&if_none_match, etag))
             {
                 "304 Not Modified"
             } else {
@@ -445,7 +481,25 @@ struct WindowMetrics {
 }
 
 impl WindowMetrics {
-    fn calculate(record: &PayoutRecord, profile: &Profile, store: &Snapshot) -> Self {
+    fn empty(profile: &Profile, share_difficulty: u64) -> Self {
+        let total_units = profile.unit_budget();
+        Self {
+            window: Window {
+                available: true,
+                receipts: 0,
+                receipt_limit: profile.receipt_window().saturating_sub(1),
+                total_units,
+                next_finder_units: total_units,
+                accounts: Vec::new(),
+            },
+            share_difficulty,
+            pool_gps: None,
+            uncle_rate_pct: None,
+            avg_share_interval_secs: None,
+        }
+    }
+
+    fn calculate(record: &PayoutRecord, profile: &Profile) -> Self {
         let mut shares = BTreeMap::<Point, u32>::new();
         let mut uncles = 0;
         for receipt in &record.receipts {
@@ -453,7 +507,7 @@ impl WindowMetrics {
             uncles += usize::from(receipt.class != 0);
         }
         let receipts = record.receipts.len();
-        let rates = WindowRates::calculate(record, profile, store);
+        let rates = WindowRates::calculate(record, profile);
         let total_units = profile.unit_budget();
         let mut accounts = record
             .accounts
@@ -513,7 +567,7 @@ struct WindowRates {
 }
 
 impl WindowRates {
-    fn calculate(record: &PayoutRecord, profile: &Profile, store: &Snapshot) -> Option<Self> {
+    fn calculate(record: &PayoutRecord, profile: &Profile) -> Option<Self> {
         let primaries = record.receipts.iter().filter(|row| row.class == 0).count();
         if primaries < 2 {
             return None;
@@ -523,23 +577,11 @@ impl WindowRates {
         let mut earliest = i64::MAX;
         let mut latest = i64::MIN;
         for receipt in &record.receipts {
-            let primary = receipt.class == 0;
-            let header = store
-                .read(Key::new(Kind::Core, receipt.work_id))
-                .and_then(|bytes| decode::<Core>(&bytes))
-                .and_then(|core| native::parse::<BlockHeader>(&core.header.0));
-            let Ok(header) = header else {
-                if primary {
-                    return None;
-                }
-                continue;
-            };
-            if primary {
-                let timestamp = header.timestamp.timestamp();
-                earliest = earliest.min(timestamp);
-                latest = latest.max(timestamp);
+            if receipt.class == 0 {
+                earliest = earliest.min(receipt.timestamp);
+                latest = latest.max(receipt.timestamp);
             }
-            let weight = graph_weight(header.height, header.pow.edge_bits());
+            let weight = graph_weight(receipt.height, receipt.edge_bits);
             if weight == 0 {
                 continue;
             }
@@ -594,7 +636,7 @@ struct Refresher {
 
 impl Refresher {
     fn snapshot(&mut self, service: &Service) -> Result<HotBodies> {
-        let (status, revision) = service.status.snapshot_with_publication()?;
+        let (status, revision, payout_record) = service.status.snapshot_with_publication()?;
         let health = Health {
             state: status.state,
             native_syncing: status.native_syncing,
@@ -634,49 +676,21 @@ impl Refresher {
                     .as_ref()
                     .is_none_or(|(head, old, _)| *head != view.head || *old != parent)
             {
-                // Take the matching payout record directly from warm facts.
-                // Otherwise seed the fallback evaluation if the node is available.
-                let (record, facts) = service
-                    .node
-                    .try_lock()
-                    .ok()
-                    .and_then(|node| {
-                        let facts = node.verified_facts(&view.head)?;
-                        Some(
-                            match facts.zero_fee_plan().filter(|plan| {
-                                plan.record.anchor == view.head && plan.record.parent == parent
-                            }) {
-                                Some(plan) => (Some(plan.record.clone()), None),
-                                None => (None, Some(facts.clone())),
-                            },
-                        )
-                    })
-                    .unwrap_or_default();
-                let plan = (|| {
-                    let store = service.status.database.open()?;
-                    let record = match record {
-                        Some(record) => record,
-                        None => {
-                            let mut state = EvalState::default();
-                            let mut validator = Validator::bounded(
-                                &store,
-                                view,
-                                service.limits.clone(),
-                                service.cancel.clone(),
-                                &mut state,
-                            );
-                            if let Some(facts) = &facts {
-                                validator.seed(facts);
-                            }
-                            validator.plan(&parent, &view.head, 0)?.record
-                        }
-                    };
-                    view.check()?;
-                    Ok::<_, Error>(WindowMetrics::calculate(&record, profile, &store))
-                })();
-                self.last = plan
-                    .ok()
-                    .map(|metrics| (view.head.clone(), parent.clone(), metrics));
+                let plan = if revision.tip.is_none() {
+                    next_target
+                        .and_then(|target| {
+                            profile
+                                .assigned(target, view.head.height.saturating_add(1))
+                                .ok()
+                        })
+                        .map(|difficulty| WindowMetrics::empty(profile, difficulty))
+                } else {
+                    payout_record
+                        .as_ref()
+                        .filter(|record| record.anchor == view.head && record.parent == parent)
+                        .map(|record| WindowMetrics::calculate(record, profile))
+                };
+                self.last = plan.map(|metrics| (view.head.clone(), parent.clone(), metrics));
             }
             if view.check().is_ok() {
                 selected_tip = revision.tip;
@@ -857,16 +871,25 @@ fn payouts(service: &Service, id: Id) -> Result<Option<Payouts>> {
     let Some(known_fees) = work_fees(&store, &status.chain, &job, &header, true)? else {
         return Ok(None);
     };
+    let facts = service
+        .node
+        .try_lock()
+        .ok()
+        .and_then(|node| node.verified_facts(&job.anchor).cloned());
     let plan = (|| {
         let view = View::pin(&status.chain, status.profile.clone(), crate::unix_now_i64())?;
-        let plan = Validator::bounded(
+        let mut state = EvalState::default();
+        let mut validator = Validator::bounded(
             &store,
             &view,
             service.limits.clone(),
             service.cancel.clone(),
-            &mut EvalState::default(),
-        )
-        .plan(&job.parent, &job.anchor, 0)?;
+            &mut state,
+        );
+        if let Some(facts) = &facts {
+            validator.seed(facts);
+        }
+        let plan = validator.plan(&job.parent, &job.anchor, 0)?;
         view.check()?;
         Ok::<_, Error>(plan)
     })();

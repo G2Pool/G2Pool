@@ -18,6 +18,9 @@ pub struct ReceiptRow {
     pub account: Point,
     pub class: u8,
     pub difficulty: u64,
+    pub(crate) timestamp: i64,
+    pub(crate) height: u64,
+    pub(crate) edge_bits: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,9 +192,12 @@ impl<S: Source> Validator<'_, '_, S> {
             .ok_or(Error::Invalid("reward overflow"))?;
         if let Some(state) = self.cached_plan(parent, anchor)? {
             let mut financial = state.financial.clone();
-            financial.record.finder = reward
-                .checked_sub(financial.record.paid)
-                .ok_or(Error::Invalid("overpayment"))?;
+            if fees > 0 {
+                let finder = reward
+                    .checked_sub(financial.record.paid)
+                    .ok_or(Error::Invalid("overpayment"))?;
+                Arc::make_mut(&mut financial.record).finder = finder;
+            }
             return Ok(financial);
         }
         self.keys.clear();
@@ -216,14 +222,19 @@ impl<S: Source> Validator<'_, '_, S> {
             |owner, _, output, kernel| coupons.push((owner, output, kernel)),
         )?;
         record.paid = subsidy - record.finder;
-        let mut financial = Financial { record, coupons };
+        let mut financial = Financial {
+            record: Arc::new(record),
+            coupons,
+        };
         self.state.facts.payout = Some(Arc::new(PayoutState {
             financial: financial.clone(),
             keys: std::mem::take(&mut self.keys),
             retarget: evidence,
             checked_at: self.view.now,
         }));
-        financial.record.finder = reward - financial.record.paid;
+        if fees > 0 {
+            Arc::make_mut(&mut financial.record).finder = reward - financial.record.paid;
+        }
         Ok(financial)
     }
 
@@ -305,6 +316,9 @@ impl<S: Source> Validator<'_, '_, S> {
                     account: w.job.account,
                     class,
                     difficulty: w.job.difficulty,
+                    timestamp: w.header.timestamp.timestamp(),
+                    height: w.header.height,
+                    edge_bits: w.header.pow.edge_bits(),
                 });
             }
             let a = accounts
