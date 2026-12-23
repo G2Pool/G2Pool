@@ -61,6 +61,7 @@ fn screen() -> Screen {
                 connections: 0,
                 accepted_pool_shares: 0,
                 accepted_local_shares: 0,
+                blocks_found: 0,
                 rejected_shares: 0,
                 stale_shares: 0,
                 estimated_gps_5m: 0.0,

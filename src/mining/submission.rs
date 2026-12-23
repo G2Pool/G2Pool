@@ -24,14 +24,19 @@ pub(super) struct VerifiedProof<'a> {
 }
 
 impl<'a> VerifiedProof<'a> {
-    pub(super) fn new(template: &'a Template, nonce: u64, proof: Proof) -> Result<Self> {
+    pub(super) fn candidate(template: &Template, nonce: u64, proof: Proof) -> Result<(BlockHeader, Id)> {
         let mut header = template.block.header.clone();
         header.pow.nonce = nonce;
         header.pow.proof = proof;
+        let work_id = codec::hash("WORK_ID", &native::native_bytes(&header)?);
+        Ok((header, work_id))
+    }
+
+    pub(super) fn verify(template: &'a Template, header: BlockHeader, work_id: Id) -> Result<Self> {
         grin_core::pow::verify_size(&header).map_err(|_| Error::Invalid("submitted cycle"))?;
         let difficulty = header.pow.to_difficulty(header.height).to_num();
         let submitted = Submitted {
-            work_id: codec::hash("WORK_ID", &native::native_bytes(&header)?),
+            work_id,
             block_hash: native::hash_bytes(header.hash()),
             native_accepted: false,
             pool_accepted: false,
@@ -198,28 +203,31 @@ impl Store {
             header: header.clone(),
             body: template.block.body.clone(),
         };
-        let mut saved = self.save_local(template, &block, pool_share);
-        let mut staged_keys = Vec::new();
-        if let Ok((_, keys)) = &mut saved {
-            if let Ok(mut node) = node.try_lock() {
-                node.wake_waiting_keys(std::mem::take(keys));
-            } else {
-                staged_keys = std::mem::take(keys);
-            }
-        }
-        // A busy pool sequencer must not delay submission to Grin.
-        let native = process_native(chain, block);
-        if !staged_keys.is_empty() {
-            node.lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .wake_waiting_keys(staged_keys);
-        }
+        // Broadcast to Grin first so LMDB fsync never delays winning-block propagation.
+        let native = process_native(chain, block.clone());
+        let needs_journal = native.is_err()
+            || (matches!(native, Ok(NativeSubmission::Accepted | NativeSubmission::Known))
+                && pool_share);
         let solution = crate::objects::hex(&id);
-        if let Err(error) = &saved {
-            log::error!("could not journal native solution {solution}: {error}");
-        }
+        let saved = if needs_journal {
+            let saved = self.save_local(template, &block, pool_share);
+            match &saved {
+                Ok((_, keys)) if !keys.is_empty() => {
+                    node.lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .wake_waiting_keys(keys.iter().copied());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    log::error!("could not journal native solution {solution}: {error}");
+                }
+            }
+            saved.is_ok()
+        } else {
+            false
+        };
         let native = native.map_err(|error| {
-            if saved.is_ok() {
+            if saved {
                 node.lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .heads_wake
@@ -247,7 +255,7 @@ impl Store {
                     log::warn!(
                         "native solution {solution} accepted; pool accounting failed: {error}"
                     );
-                    if saved.is_ok() {
+                    if saved {
                         node.lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .heads_wake
@@ -257,7 +265,7 @@ impl Store {
                 }
             }
         }
-        if saved.is_ok() {
+        if saved {
             if let Err(error) = self.finish_solution(id) {
                 log::error!("could not clear native solution {solution} from the journal: {error}");
                 node.lock()

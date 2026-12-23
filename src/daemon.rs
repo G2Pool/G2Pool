@@ -1,5 +1,4 @@
 use crate::{
-    codec::{decode, WalletCatalogue},
     limits::Limits,
     mining::{
         stratum::{self, Mining},
@@ -128,22 +127,27 @@ impl Config {
     }
 
     pub(crate) fn validate_listeners(&self) -> Result<()> {
-        let pool_port = self
-            .pool_listeners
-            .first()
-            .ok_or(Error::Invalid("pool listener address is required"))?
-            .port();
-        if self
-            .pool_listeners
-            .iter()
-            .any(|address| address.port() != pool_port)
-        {
-            return Err(Error::Invalid("pool listeners must use the same port"));
-        }
+        let pool_port = if self.max_inbound > 0 {
+            let port = self
+                .pool_listeners
+                .first()
+                .ok_or(Error::Invalid("pool listener address is required"))?
+                .port();
+            if self
+                .pool_listeners
+                .iter()
+                .any(|address| address.port() != port)
+            {
+                return Err(Error::Invalid("pool listeners must use the same port"));
+            }
+            Some(port)
+        } else {
+            None
+        };
         let mut seen = std::collections::BTreeSet::new();
         for port in [
             Some(self.stratum.port()),
-            Some(pool_port),
+            pool_port,
             Some(self.grin_port),
             self.grin_api.map(|a| a.port()),
             self.pool_api.map(|a| a.port()),
@@ -184,7 +188,97 @@ fn initialize_wallet<C: grin_wallet_libwallet::NodeClient + 'static>(
     .map_err(|error| Error::NativeUnavailable(format!("wallet service: {error}")))
 }
 
-type PreparationResult = Result<Option<crate::mining::Prepared>>;
+type PreparationResult = Result<Option<u64>>;
+type TransactionMark = (usize, Option<grin_util::secp::pedersen::Commitment>);
+
+struct PreparationAttempt {
+    catalogue_only: bool,
+    validation_anchor: Option<crate::codec::Anchor>,
+    revision: Option<crate::storage::Revision>,
+    native_head: Option<grin_core::core::hash::Hash>,
+    heads: Vec<crate::codec::Id>,
+    transactions: Option<TransactionMark>,
+}
+
+struct PreparationState {
+    next_job_refresh: Instant,
+    next_attempt: Instant,
+    next_transaction_check: Instant,
+    last_revision: Option<crate::storage::Revision>,
+    last_native_head: Option<grin_core::core::hash::Hash>,
+    attempted_heads: Vec<crate::codec::Id>,
+    attempted_transactions: Option<TransactionMark>,
+    catalogue_anchor: Option<crate::codec::Anchor>,
+    in_flight: Option<PreparationAttempt>,
+}
+
+impl PreparationState {
+    fn new(now: Instant) -> Self {
+        Self {
+            next_job_refresh: now,
+            next_attempt: now,
+            next_transaction_check: now,
+            last_revision: None,
+            last_native_head: None,
+            attempted_heads: Vec::new(),
+            attempted_transactions: None,
+            catalogue_anchor: None,
+            in_flight: None,
+        }
+    }
+
+    fn in_cooldown(
+        &self,
+        revision: &Option<crate::storage::Revision>,
+        head: Option<grin_core::core::hash::Hash>,
+        now: Instant,
+    ) -> bool {
+        *revision == self.last_revision && head == self.last_native_head && now < self.next_attempt
+    }
+
+    fn start(&mut self, attempt: PreparationAttempt) {
+        self.last_revision = attempt.revision.clone();
+        self.last_native_head = attempt.native_head;
+        self.in_flight = Some(attempt);
+    }
+
+    fn finish_ok(&mut self, published_job: bool, refresh_interval: Duration, now: Instant) {
+        let Some(attempt) = self.in_flight.take() else {
+            return;
+        };
+        if published_job {
+            self.next_job_refresh = now + refresh_interval;
+            self.next_transaction_check = now + Duration::from_secs(5);
+            self.attempted_heads = attempt.heads;
+            self.attempted_transactions = attempt.transactions.or(self.attempted_transactions);
+        } else if attempt.catalogue_only {
+            self.catalogue_anchor = attempt.validation_anchor;
+        } else {
+            self.next_transaction_check = now + Duration::from_secs(5);
+            self.attempted_heads = attempt.heads;
+            self.attempted_transactions = attempt.transactions.or(self.attempted_transactions);
+        }
+    }
+
+    fn finish_view_error(
+        &mut self,
+        current_revision: &Option<crate::storage::Revision>,
+        head: Option<grin_core::core::hash::Hash>,
+        now: Instant,
+    ) {
+        let unchanged = self.in_flight.take().is_some_and(|attempt| {
+            attempt.native_head == head && attempt.revision == *current_revision
+        });
+        if unchanged {
+            self.next_attempt = now + Duration::from_millis(50);
+        }
+    }
+
+    fn finish_deferred(&mut self, now: Instant) {
+        self.in_flight = None;
+        self.next_attempt = now + Duration::from_secs(1);
+    }
+}
 
 /// One owned preparation at a time. The next task captures current state
 /// only after the previous result is consumed or discarded.
@@ -224,7 +318,7 @@ impl PreparationTask {
                 Ok(Some(result))
             },
             _ = wake.notified() => Ok(None),
-            _ = tokio::time::sleep(Duration::from_secs(1)) => Ok(None),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => Ok(None),
         }
     }
 
@@ -322,14 +416,12 @@ async fn maintain(
                 let (mut turn, outcome) = turn.run();
                 let ready = turn.take_ready_block();
                 let progressed = turn.progressed(&outcome);
-                let result = node
-                    .lock()
-                    .map_err(|_| Error::Invalid("node poisoned"))?
-                    .finish_turn(turn, outcome);
                 if let Some((chain, block)) = ready {
                     crate::mining::submission::submit_journaled_winner(&chain, block);
                 }
-                result?;
+                node.lock()
+                    .map_err(|_| Error::Invalid("node poisoned"))?
+                    .finish_turn(turn, outcome)?;
                 Ok(Some(progressed))
             })();
             recovery_retry = match result {
@@ -377,15 +469,13 @@ async fn maintain(
                 let (mut turn, outcome) = turn.run();
                 let ready = turn.take_ready_block();
                 let progressed = turn.progressed(&outcome);
-                let result = node
-                    .lock()
-                    .map_err(|_| Error::Invalid("node poisoned"))?
-                    .finish_turn(turn, outcome)
-                    .map(|_| progressed);
                 if let Some((chain, block)) = ready {
                     crate::mining::submission::submit_journaled_winner(&chain, block);
                 }
-                result
+                node.lock()
+                    .map_err(|_| Error::Invalid("node poisoned"))?
+                    .finish_turn(turn, outcome)
+                    .map(|_| progressed)
             })();
             match result {
                 Ok(true) => acquisition_retry = Some(Instant::now()),
@@ -500,7 +590,7 @@ async fn maintain(
     let heads = heads_wake.notified();
     let acquisitions = acquisition_wake.notified();
     tokio::pin!(heads, acquisitions);
-    while stop_rx.has_changed().is_ok() {
+    while !*stop_rx.borrow() {
         heads.as_mut().enable();
         acquisitions.as_mut().enable();
         let (next_turn, deadline) = tokio::task::spawn_blocking(move || {
@@ -516,7 +606,7 @@ async fn maintain(
         (woke_heads, woke_acquisition) = tokio::select! {
             biased;
             changed = stop_rx.changed() => {
-                if changed.is_err() {
+                if changed.is_err() || *stop_rx.borrow_and_update() {
                     break;
                 }
                 (false, false)
@@ -560,10 +650,10 @@ fn service_runtime(network: ChainTypes) -> std::io::Result<TokioRuntime> {
 }
 
 // The atomic flag is shared with synchronous wallet and validation workers.
-// Closing the notification channel wakes services waiting in async selects.
+// Sending true wakes services waiting in async selects.
 struct Shutdown {
     stop: Arc<AtomicBool>,
-    notification: Mutex<Option<watch::Sender<bool>>>,
+    notification: watch::Sender<bool>,
 }
 
 impl Shutdown {
@@ -572,7 +662,7 @@ impl Shutdown {
         (
             Arc::new(Self {
                 stop: Arc::new(AtomicBool::new(false)),
-                notification: Mutex::new(Some(sender)),
+                notification: sender,
             }),
             receiver,
         )
@@ -580,10 +670,7 @@ impl Shutdown {
 
     fn request(&self) {
         self.stop.store(true, Ordering::Release);
-        self.notification
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
+        self.notification.send_replace(true);
     }
 }
 
@@ -736,9 +823,10 @@ fn run_node(
     let services = service_runtime(config.network)?;
     let mut runtime = Runtime::new(shutdown);
     let (result, async_result) = services.block_on(async {
-        let result = run_services(config, reporting, &mut runtime, stop_rx).await;
+        let result = run_services(config, reporting.clone(), &mut runtime, stop_rx).await;
         (result, runtime.finish().await)
     });
+    *reporting.sources.write().unwrap_or_else(|e| e.into_inner()) = None;
     services.shutdown_timeout(Duration::from_secs(5));
     let native_result = runtime.finish_native();
     let service_failed = result?;
@@ -761,6 +849,17 @@ async fn run_services(
     if let Some(listener) = &pool_api {
         listener.set_nonblocking(true)?;
     }
+    let miner_listener = TcpListener::bind(config.stratum)?;
+    let pool_listeners = if config.max_inbound > 0 {
+        config
+            .pool_listeners
+            .iter()
+            .copied()
+            .map(crate::network::bind)
+            .collect::<std::io::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     let wallet_existed = crate::wallet::exists(&config.data)?;
     let wallet_passphrase = load_passphrase(config.wallet_passphrase_file.as_deref())?;
     let wallet_unprotected = wallet_passphrase.is_empty();
@@ -832,7 +931,9 @@ async fn run_services(
         SocketAddr::new(config.grin_host, config.grin_port),
         "Grin P2P",
     )?;
-    check_tcp_bind(api_address, "Grin HTTP API")?;
+    if let Some(grin_api) = config.grin_api {
+        check_tcp_bind(grin_api, "Grin HTTP API")?;
+    }
     let grin = tokio::task::spawn_blocking(move || Server::start(native, None, None, channel))
         .await
         .map_err(|_| Error::Invalid("native server startup panicked"))?
@@ -904,10 +1005,15 @@ async fn run_services(
         hex(&node.profile.pool_id),
         hex(&wallet.account())
     );
+    let pool_listeners_display = if config.max_inbound > 0 {
+        format!("{:?}", config.pool_listeners)
+    } else {
+        "outbound-only".into()
+    };
     log::info!(
-        "network={:?} pool-listeners={:?} stratum={} embedded-grin-p2p={} bootstrap-peers={}",
+        "network={:?} pool-listeners={} stratum={} embedded-grin-p2p={} bootstrap-peers={}",
         config.network,
-        config.pool_listeners,
+        pool_listeners_display,
         config.stratum,
         SocketAddr::new(config.grin_host, config.grin_port),
         fixed_seeds.len() + dns_seeds.len()
@@ -965,6 +1071,10 @@ async fn run_services(
         status.clone(),
         payment_worker.clone(),
         mining.clone(),
+        {
+            let reporting = reporting.clone();
+            move || reporting.conditions_snapshot()
+        },
     ));
     runtime
         .async_workers
@@ -980,10 +1090,9 @@ async fn run_services(
     };
     *reporting.sources.write().unwrap_or_else(|e| e.into_inner()) = Some(sources);
 
-    let miner_listener = TcpListener::bind(config.stratum)?;
-    runtime.async_workers.extend(crate::network::start_on(
+    runtime.async_workers.extend(crate::network::start_bound_on(
         &handle,
-        &config.pool_listeners,
+        pool_listeners,
         node.clone(),
         stop.clone(),
         stop_rx.clone(),
@@ -996,12 +1105,7 @@ async fn run_services(
             mining.clone(),
             stop_rx.clone(),
         )));
-    let mut next_job_refresh = Instant::now();
-    let mut next_preparation = Instant::now();
-    let mut next_transaction_check = Instant::now();
-    let mut attempted_revision = None;
-    let mut attempted_heads = Vec::new();
-    let mut attempted_transactions = None;
+    let mut prep = PreparationState::new(Instant::now());
     if !dns_seeds.is_empty() {
         runtime
             .async_workers
@@ -1028,13 +1132,17 @@ async fn run_services(
     let mut native_ready = mining.native_mining_head().is_ok();
     while !stop.load(Ordering::Acquire) {
         let syncing = native_sync.is_syncing();
-        let head = chain.head().ok().map(|head| head.last_block_h);
+        let mining_head = mining.native_mining_head().ok();
+        let head = mining_head
+            .as_ref()
+            .map(|tip| tip.last_block_h)
+            .or_else(|| chain.head().ok().map(|head| head.last_block_h));
         if syncing != native_syncing || head != native_head {
             native_syncing = syncing;
             native_head = head;
             heads_wake.notify_waiters();
         }
-        let ready = mining.native_mining_head().is_ok();
+        let ready = mining_head.is_some();
         if ready && !native_ready {
             mining.notify_updates();
         }
@@ -1048,122 +1156,147 @@ async fn run_services(
             break;
         }
         if let Some(result) = completed.take() {
-            // The worker owns proofs, never publication. Re-check revision,
-            // native view, bindings and saved registration on this thread.
-            let result = result.and_then(|prepared| {
-                let Some(prepared) = prepared else {
-                    return Ok(None);
-                };
-                let mut guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
-                let template = prepared.finish(&mut guard)?;
-                mining.publish(template).map(Some)
-            });
-            if !matches!(&result, Ok(None)) {
-                next_preparation = Instant::now() + Duration::from_secs(1);
-            }
+            let now = Instant::now();
             match result {
                 Ok(Some(job)) => {
                     log::debug!("mining job {job} published");
                     reporting.condition("Mining", None);
-                    let now = Instant::now();
-                    next_job_refresh = now + refresh_interval;
+                    prep.finish_ok(true, refresh_interval, now);
                 }
-                Ok(None) => {}
-                Err(Error::View) => {}
+                Ok(None) => prep.finish_ok(false, refresh_interval, now),
+                Err(Error::View) => {
+                    let current_revision = published
+                        .read()
+                        .map_err(|_| Error::Invalid("publication snapshot poisoned"))?
+                        .revision
+                        .clone();
+                    prep.finish_view_error(&current_revision, head, now);
+                }
                 Err(Error::Cancelled) if stop.load(Ordering::Acquire) => break,
                 Err(error) if preparation_deferred(&error) => {
+                    prep.finish_deferred(now);
                     if reporting.condition("Mining", Some(error.to_string())) {
                         log::warn!("mining waiting: {error}");
                     }
-                    // The separate next_preparation gate also covers no-job errors.
                 }
                 Err(error) => return Err(error),
             }
         }
-        if runtime.preparation.worker.is_none() && mining.native_mining_head().is_ok() {
-            let (recovering, heads, revision, validation_anchor) = {
-                let snapshot = published
-                    .read()
-                    .map_err(|_| Error::Invalid("publication snapshot poisoned"))?;
-                (
-                    snapshot.recovering,
-                    snapshot.heads.clone(),
-                    snapshot.revision.clone(),
-                    snapshot.validation_anchor.clone(),
-                )
-            };
-            let transactions = transaction_mark(&transaction_pool);
-            let transactions_changed = Instant::now() >= next_transaction_check
-                && transactions.is_some()
-                && transactions != attempted_transactions;
-            let heads_changed = heads.iter().any(|tip| !attempted_heads.contains(tip));
-            let current = if recovering || Instant::now() >= next_job_refresh {
-                None
-            } else {
-                mining.current_work().ok()
-            };
-            // A selection change makes the advertised job unusable. Apply the
-            // cooldown only while the selection we last attempted is current.
-            // A newly verified alternative may be useful as an uncle without
-            // invalidating the current job. Check eligibility in the worker.
-            let prepare = if revision == attempted_revision && Instant::now() < next_preparation {
-                false
-            } else if recovering {
-                if payment_service.catalogue_recovery_pending() {
-                    false
-                } else {
-                    // The wallet can finish while we are still verifying a pool
-                    // parent. Once its registration is saved, wait for that parent.
-                    let guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
-                    guard
-                        .store
-                        .wallet_catalogue()?
-                        .as_deref()
-                        .map(decode::<WalletCatalogue>)
-                        .transpose()?
-                        .is_none_or(|registration| {
-                            Some(&registration.birth) != validation_anchor.as_ref()
-                        })
-                }
-            } else {
-                heads_changed || transactions_changed || current.is_none()
-            };
-            if prepare {
-                let pool = transaction_pool.clone();
-                let node = node.clone();
-                let wallet = wallet.clone();
-                let payments = payment_service.clone();
-                runtime.preparation.start(move |transaction_selection| {
-                    let current = current.as_deref().map(|work| (work, next_job_refresh));
-                    Template::prepare_unpublished(
-                        &node,
-                        &wallet,
-                        &payments,
+        if runtime.preparation.worker.is_none() {
+            if let Some(mining_head) = mining_head {
+                let now = Instant::now();
+                let (recovering, heads, revision, validation_anchor, current) = {
+                    let snapshot = published
+                        .read()
+                        .map_err(|_| Error::Invalid("publication snapshot poisoned"))?;
+                    let current = if snapshot.recovering || now >= prep.next_job_refresh {
+                        None
+                    } else {
+                        mining.current_work_on(&mining_head, &snapshot).ok()
+                    };
+                    (
+                        snapshot.recovering,
+                        snapshot.heads.clone(),
+                        snapshot.revision.clone(),
+                        snapshot.validation_anchor.clone(),
                         current,
-                        |view, limit, reward_count, exclude_low_kernels, reserved_commitments| {
-                            let pool =
-                                grin_util::RwLockReadGuard::map(pool.read(), |pool| &pool.txpool);
-                            transaction_selection.select(
-                                pool,
-                                view,
-                                limit,
-                                reward_count,
-                                exclude_low_kernels,
-                                reserved_commitments,
-                            )
-                        },
                     )
+                };
+                let transactions = transaction_mark(&transaction_pool);
+                let transactions_changed = now >= prep.next_transaction_check
+                    && transactions.is_some()
+                    && transactions != prep.attempted_transactions;
+                let heads_changed = heads.iter().any(|tip| !prep.attempted_heads.contains(tip));
+                let revision_matches_head = revision.as_ref().is_some_and(|revision| {
+                    revision.anchor.height == mining_head.height
+                        && revision.anchor.hash == native::hash_bytes(mining_head.last_block_h)
                 });
-                // Arrivals during this attempt coalesce into the next attempt.
-                attempted_revision = revision;
-                attempted_heads = heads;
-                attempted_transactions = transactions.or(attempted_transactions);
-                next_transaction_check = Instant::now() + Duration::from_secs(5);
+                if !prep.in_cooldown(&revision, head, now) {
+                    if recovering {
+                        if !payment_service.catalogue_recovery_pending()
+                            && validation_anchor.is_some()
+                            && prep.catalogue_anchor != validation_anchor
+                        {
+                            let node = node.clone();
+                            let wallet = wallet.clone();
+                            let payments = payment_service.clone();
+                            runtime.preparation.start(move |_| {
+                                Template::prepare_catalogue_unpublished(&node, &wallet, &payments)?;
+                                Ok(None)
+                            });
+                            prep.start(PreparationAttempt {
+                                catalogue_only: true,
+                                validation_anchor,
+                                revision,
+                                native_head: head,
+                                heads,
+                                transactions,
+                            });
+                        }
+                    } else if revision_matches_head
+                        && (heads_changed || transactions_changed || current.is_none())
+                    {
+                        let pool = transaction_pool.clone();
+                        let node = node.clone();
+                        let wallet = wallet.clone();
+                        let payments = payment_service.clone();
+                        let mining = mining.clone();
+                        let next_job_refresh = prep.next_job_refresh;
+                        runtime.preparation.start(move |transaction_selection| {
+                            let current = current.as_deref().map(|work| (work, next_job_refresh));
+                            let Some(prepared) = Template::prepare_unpublished(
+                                &node,
+                                &wallet,
+                                &payments,
+                                current,
+                                |view,
+                                 limit,
+                                 reward_count,
+                                 exclude_low_kernels,
+                                 reserved_commitments| {
+                                    let pool = grin_util::RwLockReadGuard::map(
+                                        pool.read(),
+                                        |pool| &pool.txpool,
+                                    );
+                                    transaction_selection.select(
+                                        pool,
+                                        view,
+                                        limit,
+                                        reward_count,
+                                        exclude_low_kernels,
+                                        reserved_commitments,
+                                    )
+                                },
+                            )?
+                            else {
+                                return Ok(None);
+                            };
+                            let mut guard = node
+                                .lock()
+                                .map_err(|_| Error::Invalid("node poisoned"))?;
+                            let template = prepared.finish(&mut guard)?;
+                            mining.publish(template).map(Some)
+                        });
+                        prep.start(PreparationAttempt {
+                            catalogue_only: false,
+                            validation_anchor,
+                            revision,
+                            native_head: head,
+                            heads,
+                            transactions,
+                        });
+                    }
+                }
             }
         }
         completed = tokio::select! {
             biased;
-            _ = stop_rx.changed() => Ok(None),
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow_and_update() {
+                    break;
+                }
+                Ok(None)
+            },
             result = runtime.preparation.wait(&job_wake) => result,
         }?;
     }

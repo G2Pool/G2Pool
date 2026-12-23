@@ -24,6 +24,7 @@ pub struct WorkerSnapshot {
     pub reporting_difficulty: Option<u64>,
     pub accepted_pool_shares: u64,
     pub accepted_local_shares: u64,
+    pub blocks_found: u64,
     pub rejected_shares: u64,
     pub stale_shares: u64,
     pub estimated_gps_5m: f64,
@@ -38,11 +39,20 @@ pub struct StratumSnapshot {
     pub connections: usize,
     pub accepted_pool_shares: u64,
     pub accepted_local_shares: u64,
+    pub blocks_found: u64,
     pub rejected_shares: u64,
     pub stale_shares: u64,
     pub estimated_gps_5m: f64,
     pub estimated_gps_15m: f64,
     pub workers: Vec<WorkerSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionSnapshot {
+    pub component: String,
+    pub message: String,
+    pub secs: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -185,7 +195,9 @@ fn sync_label(status: SyncStatus) -> String {
 fn state(
     syncing: bool,
     recovering: bool,
-    peers: usize,
+    native_peers: usize,
+    require_native_peers: bool,
+    pool_peers: usize,
     pool_ready: bool,
     pressure: bool,
 ) -> &'static str {
@@ -195,7 +207,7 @@ fn state(
         "syncing"
     } else if recovering {
         "recovering"
-    } else if peers == 0 {
+    } else if (require_native_peers && native_peers == 0) || pool_peers == 0 {
         "disconnected"
     } else if !pool_ready {
         "warming"
@@ -274,6 +286,11 @@ impl Status {
                 && estimate.native_height == head.height
                 && estimate.native_head == native_head
         });
+        let native_peer_count = (self.native_peer_count)();
+        let require_native_peers = matches!(
+            self.profile.network,
+            grin_core::global::ChainTypes::Mainnet | grin_core::global::ChainTypes::Testnet
+        );
         let snapshot = Snapshot {
             pool_name: self.pool_name.clone(),
             pool_id: self.pool_id.clone(),
@@ -281,6 +298,8 @@ impl Status {
             state: state(
                 syncing,
                 publication.recovering,
+                native_peer_count,
+                require_native_peers,
                 pool_peer_count,
                 pool_ready,
                 pressure,
@@ -289,7 +308,7 @@ impl Status {
             native_height: head.height,
             native_head,
             payout_estimate,
-            native_peer_count: (self.native_peer_count)(),
+            native_peer_count,
             pool_peer_count,
             verified_outbound,
             native_syncing: syncing,

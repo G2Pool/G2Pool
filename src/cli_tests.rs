@@ -18,7 +18,7 @@ fn global_options_work_on_either_side_of_subcommands() {
         "--wallet-passphrase-file",
         "wallet.pass",
     ];
-    let subcommand = ["wallet", "withdraw"];
+    let subcommand = ["wallet", "mnemonic"];
     for index in 0..=subcommand.len() {
         let args = std::iter::once("g2pool")
             .chain(subcommand[..index].iter().copied())
@@ -65,6 +65,19 @@ fn daemon_only_options_are_rejected_with_subcommands() {
         let matches = command()
             .try_get_matches_from(["g2pool", "--no-tui", "wallet", subcommand])
             .unwrap();
+        assert!(validate_daemon_options(&matches).is_err());
+    }
+    for args in [
+        &["g2pool", "--wallet-passphrase-file", "wallet.pass", "status"][..],
+        &[
+            "g2pool",
+            "--wallet-passphrase-file",
+            "wallet.pass",
+            "wallet",
+            "withdraw",
+        ],
+    ] {
+        let matches = command().try_get_matches_from(args).unwrap();
         assert!(validate_daemon_options(&matches).is_err());
     }
 }

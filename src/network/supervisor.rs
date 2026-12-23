@@ -325,7 +325,7 @@ impl Network {
 
     async fn supervise(
         &mut self,
-        mut accepted: mpsc::Receiver<(TcpStream, SocketAddr)>,
+        mut accepted: Option<mpsc::Receiver<(TcpStream, SocketAddr)>>,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let mut refill = tokio::time::interval(Duration::from_secs(1));
@@ -339,7 +339,12 @@ impl Network {
                     self.fill(Instant::now(), just_aborted);
                 }
                 _ = refill.tick() => self.fill(Instant::now(), None),
-                accepted = accepted.recv() => {
+                accepted = async {
+                    match accepted.as_mut() {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
                     let Some((socket, address)) = accepted else {
                         if *shutdown.borrow() || shutdown.has_changed().is_err() {
                             return Ok(());
@@ -354,7 +359,7 @@ impl Network {
 
     async fn run(
         mut self,
-        accepted: mpsc::Receiver<(TcpStream, SocketAddr)>,
+        accepted: Option<mpsc::Receiver<(TcpStream, SocketAddr)>>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let result = self.supervise(accepted, shutdown).await;
@@ -418,7 +423,7 @@ async fn listen(
     }
 }
 
-pub(super) fn bind(address: SocketAddr) -> io::Result<std::net::TcpListener> {
+pub(crate) fn bind(address: SocketAddr) -> io::Result<std::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(
         Domain::for_address(address),
@@ -436,23 +441,7 @@ pub(super) fn bind(address: SocketAddr) -> io::Result<std::net::TcpListener> {
     Ok(socket.into())
 }
 
-pub(crate) fn start_on(
-    runtime: &Handle,
-    addresses: &[SocketAddr],
-    node: Arc<Mutex<Node>>,
-    stop: Arc<AtomicBool>,
-    shutdown: watch::Receiver<bool>,
-    max_inbound: usize,
-) -> Result<Vec<JoinHandle<Result<()>>>> {
-    let listeners = addresses
-        .iter()
-        .copied()
-        .map(bind)
-        .collect::<io::Result<Vec<_>>>()?;
-    start_bound_on(runtime, listeners, node, stop, shutdown, max_inbound)
-}
-
-pub(super) fn start_bound_on(
+pub(crate) fn start_bound_on(
     runtime: &Handle,
     listeners: Vec<std::net::TcpListener>,
     node: Arc<Mutex<Node>>,
@@ -460,11 +449,13 @@ pub(super) fn start_bound_on(
     shutdown: watch::Receiver<bool>,
     max_inbound: usize,
 ) -> Result<Vec<JoinHandle<Result<()>>>> {
-    let listen_port = listeners
-        .first()
-        .ok_or(Error::Invalid("pool listener address is required"))?
-        .local_addr()?
-        .port();
+    let listen_port = if let Some(first) = listeners.first() {
+        first.local_addr()?.port()
+    } else if max_inbound == 0 {
+        0
+    } else {
+        return Err(Error::Invalid("pool listener address is required"));
+    };
     let listeners = {
         let _runtime = runtime.enter();
         listeners
@@ -473,11 +464,16 @@ pub(super) fn start_bound_on(
             .collect::<io::Result<Vec<_>>>()?
     };
     let network = Network::new(node, stop, listen_port, max_inbound)?;
-    let (accepted, receiver) = mpsc::channel(1);
-    let mut workers: Vec<_> = listeners
-        .into_iter()
-        .map(|listener| runtime.spawn(listen(listener, accepted.clone(), shutdown.clone())))
-        .collect();
+    let (mut workers, receiver) = if listeners.is_empty() {
+        (Vec::new(), None)
+    } else {
+        let (accepted, receiver) = mpsc::channel(1);
+        let workers = listeners
+            .into_iter()
+            .map(|listener| runtime.spawn(listen(listener, accepted.clone(), shutdown.clone())))
+            .collect();
+        (workers, Some(receiver))
+    };
     workers.push(runtime.spawn(network.run(receiver, shutdown)));
     Ok(workers)
 }

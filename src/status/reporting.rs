@@ -81,6 +81,19 @@ impl Reporting {
             None => conditions.remove(component).is_some(),
         }
     }
+
+    pub fn conditions_snapshot(&self) -> Vec<crate::status::runtime::ConditionSnapshot> {
+        let conditions = self.conditions.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        conditions
+            .iter()
+            .map(|(component, condition)| crate::status::runtime::ConditionSnapshot {
+                component: (*component).to_owned(),
+                message: condition.message.clone(),
+                secs: now.duration_since(condition.since).as_secs(),
+            })
+            .collect()
+    }
 }
 
 struct LogFilter {

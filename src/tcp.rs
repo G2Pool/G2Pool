@@ -20,7 +20,7 @@ pub(crate) async fn serve<F: Future<Output = ()> + Send + 'static>(
             tokio::select! {
                 biased;
                 changed = stop.changed() => {
-                    if changed.is_err() {
+                    if changed.is_err() || *stop.borrow_and_update() {
                         break;
                     }
                 },
@@ -37,7 +37,11 @@ pub(crate) async fn serve<F: Future<Output = ()> + Send + 'static>(
                     Err(error) => {
                         log::warn!("listener accept failed: {error}");
                         tokio::select! {
-                            _ = stop.changed() => break,
+                            changed = stop.changed() => {
+                                if changed.is_err() || *stop.borrow_and_update() {
+                                    break;
+                                }
+                            }
                             _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
                         }
                     },

@@ -84,7 +84,13 @@ fn pool_target_submissions_are_kept_across_selection_and_native_advances() {
     );
     let tip = node.lock().unwrap().revision().unwrap().tip.unwrap();
     assert_eq!(result.submitted.work_id, tip);
-    assert!(matches!(mining.current_work(), Err(Error::View)));
+    assert!(matches!(
+        mining.current_work_on(
+            &mining.native_mining_head().unwrap(),
+            &node.lock().unwrap().published.read().unwrap(),
+        ),
+        Err(Error::View)
+    ));
 
     let result = submit(&late).unwrap();
     assert!(!result.block_found);
@@ -318,14 +324,12 @@ async fn per_connection_vardiff_and_worker_telemetry_isolate_fast_and_slow_rigs(
     assert_eq!(accepted["result"], "ok");
     let measured_at = Instant::now();
     let before_retry = mining.telemetry().snapshot_at(measured_at);
-    assert_eq!(
-        stratum_request(&mut slow_r, &mut slow_w, submit_low(slow_job_id)).await,
-        accepted
-    );
-    assert_eq!(
-        stratum_request(&mut fast_r, &mut fast_w, submit_low(new_job_id)).await,
-        accepted
-    );
+    let duplicate_slow =
+        stratum_request(&mut slow_r, &mut slow_w, submit_low(slow_job_id)).await;
+    assert_eq!(duplicate_slow["error"]["code"], -32502);
+    let duplicate_fast =
+        stratum_request(&mut fast_r, &mut fast_w, submit_low(new_job_id)).await;
+    assert_eq!(duplicate_fast["error"]["code"], -32502);
     let fast_status = stratum_request(
         &mut fast_r,
         &mut fast_w,
@@ -335,7 +339,7 @@ async fn per_connection_vardiff_and_worker_telemetry_isolate_fast_and_slow_rigs(
     assert_eq!(fast_status["result"]["height"], low_proof.height);
     assert_eq!(fast_status["result"]["difficulty"], 2);
     assert_eq!(fast_status["result"]["accepted"], 5);
-    assert_eq!(fast_status["result"]["rejected"], 2);
+    assert_eq!(fast_status["result"]["rejected"], 3);
     let slow_status = stratum_request(
         &mut slow_r,
         &mut slow_w,
@@ -345,10 +349,11 @@ async fn per_connection_vardiff_and_worker_telemetry_isolate_fast_and_slow_rigs(
     assert_eq!(slow_status["result"]["height"], low_proof.height);
     assert_eq!(slow_status["result"]["difficulty"], 1);
     assert_eq!(slow_status["result"]["accepted"], 0);
+    assert_eq!(slow_status["result"]["rejected"], 1);
     let snap = mining.telemetry().snapshot_at(measured_at);
     assert_eq!(snap.accepted_pool_shares, 0);
     assert_eq!(snap.accepted_local_shares, 5);
-    assert_eq!(snap.rejected_shares, 2);
+    assert_eq!(snap.rejected_shares, 4);
     assert_eq!(snap.stale_shares, 0);
     assert_eq!(snap.estimated_gps_5m, before_retry.estimated_gps_5m);
     assert_eq!(snap.estimated_gps_15m, before_retry.estimated_gps_15m);
