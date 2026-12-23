@@ -96,24 +96,26 @@ fn run(
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     let mut last_head = None;
+    let mut last_recovering = payments.catalogue_recovery_pending();
     let mut refresh_retry = Instant::now();
     let mut rebroadcast_retry = None;
     let mut last_failure = None;
-    let publish = |state, error: Option<String>, last_failure: &mut Option<String>| -> Result<()> {
-        if let Some(error) = &error {
-            if last_failure.as_ref() != Some(error) {
-                log::warn!("wallet service: {error}");
+    let publish =
+        |state: &str, error: Option<String>, last_failure: &mut Option<String>| -> Result<()> {
+            let status = payments.status_snapshot(profile, state, error.clone())?;
+            if let Some(error) = &error {
+                if last_failure.as_ref() != Some(error) {
+                    log::warn!("wallet service: {error}");
+                }
+                *last_failure = Some(error.clone());
+            } else if matches!(status.state.as_str(), "ready" | "recovering") {
+                *last_failure = None;
             }
-            *last_failure = Some(error.clone());
-        } else if state == "ready" {
-            *last_failure = None;
-        }
-        *snapshot
-            .write()
-            .map_err(|_| Error::Invalid("wallet status poisoned"))? =
-            payments.status_snapshot(profile, state, error)?;
-        Ok(())
-    };
+            *snapshot
+                .write()
+                .map_err(|_| Error::Invalid("wallet status poisoned"))? = status;
+            Ok(())
+        };
     while !stop.load(Ordering::Acquire) {
         let head = if sync.is_syncing() {
             None
@@ -162,7 +164,15 @@ fn run(
                     &mut last_failure,
                 )?;
                 last_head = head;
+                last_recovering = payments.catalogue_recovery_pending();
             }
+        } else if head.is_some()
+            && head == last_head
+            && payments.catalogue_recovery_pending() != last_recovering
+            && !stop.load(Ordering::Acquire)
+        {
+            publish("ready", last_failure.clone(), &mut last_failure)?;
+            last_recovering = payments.catalogue_recovery_pending();
         }
         match receive.recv_timeout(Duration::from_secs(1)) {
             Ok(request) => {

@@ -95,7 +95,7 @@ fn mnemonic_restore_reserves_unmined_catalogue_keys_before_allocating() {
         .unwrap()
         .wallet_inst()
         .unwrap()
-        .next_child(recovered.mask.as_ref())
+        .next_child(None)
         .unwrap();
     assert_eq!(change.to_path().last_path_index(), expected_child);
     drop(wallet);

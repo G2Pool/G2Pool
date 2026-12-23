@@ -411,7 +411,7 @@ fn offer_receive_pack<S: NodeClient + 'static, R: NodeClient + 'static>(
     };
     let offer_slate = owner::slate_from_slatepack_message(
         sender.wallet.clone(),
-        sender.mask.as_ref(),
+        None,
         offer,
         vec![],
     )
@@ -419,11 +419,11 @@ fn offer_receive_pack<S: NodeClient + 'static, R: NodeClient + 'static>(
     let reply = {
         let mut wallet = receiver.wallet.lock();
         let backend = wallet.lc_provider().unwrap().wallet_inst().unwrap();
-        foreign::receive_tx(backend, receiver.mask.as_ref(), &offer_slate, None, false).unwrap()
+        foreign::receive_tx(backend, None, &offer_slate, None, false).unwrap()
     };
     let packed = owner::create_slatepack_message(
         receiver.wallet.clone(),
-        receiver.mask.as_ref(),
+        None,
         &reply,
         None,
         vec![],
@@ -454,7 +454,7 @@ fn max_withdrawal_spends_the_largest_batch_at_the_weight_limit_without_change() 
     wallet
         .with_backend(|backend| {
             let parent = backend.parent_key_id();
-            let mut batch = backend.batch(wallet.mask.as_ref())?;
+            let mut batch = backend.batch(None)?;
             for child in 0..=max_inputs {
                 batch.save(OutputData {
                     root_key_id: parent.clone(),
@@ -496,7 +496,7 @@ fn max_withdrawal_spends_the_largest_batch_at_the_weight_limit_without_change() 
     assert_eq!(slate.fee_fields.fee(), fee);
     wallet
         .with_backend(|backend| {
-            let context = backend.get_private_context(wallet.mask.as_ref(), slate.id.as_bytes())?;
+            let context = backend.get_private_context(None, slate.id.as_bytes())?;
             assert_eq!(context.input_ids.len(), max_inputs as usize);
             assert!(context.output_ids.is_empty());
             let remaining: Vec<_> = backend
@@ -610,15 +610,15 @@ fn withdrawal_round_trip_recovers_crashes_and_guards_stale_head() {
     // its log entry and deleting the signing context.
     sender
         .with_backend(|backend| {
-            let context = backend.get_private_context(sender.mask.as_ref(), reply.id.as_bytes())?;
-            owner::finalize_tx(backend, sender.mask.as_ref(), &reply)?;
+            let context = backend.get_private_context(None, reply.id.as_bytes())?;
+            owner::finalize_tx(backend, None, &reply)?;
             let parent = backend.parent_key_id();
             let mut entry =
                 retrieve_txs(backend, None, Some(reply.id), None, Some(&parent), false)?.remove(0);
             assert_ne!(entry.kernel_excess, pre_finalization_excess);
             entry.kernel_excess = pre_finalization_excess;
             entry.tx_slate_state = Some(SlateState::Standard1);
-            let mut batch = backend.batch(sender.mask.as_ref())?;
+            let mut batch = backend.batch(None)?;
             batch.save_tx_log_entry(entry, &parent)?;
             batch.save_private_context(reply.id.as_bytes(), &context)?;
             batch.commit()?;
@@ -638,7 +638,7 @@ fn withdrawal_round_trip_recovers_crashes_and_guards_stale_head() {
     );
     assert!(sender
         .with_backend(|backend| Ok(
-            backend.get_private_context(sender.mask.as_ref(), reply.id.as_bytes())?
+            backend.get_private_context(None, reply.id.as_bytes())?
         ))
         .is_err());
 
@@ -673,7 +673,7 @@ fn withdrawal_round_trip_recovers_crashes_and_guards_stale_head() {
     sender
         .with_backend(|backend| {
             let parent = backend.parent_key_id();
-            let mut batch = backend.batch(sender.mask.as_ref())?;
+            let mut batch = backend.batch(None)?;
             batch.save_child_index(&parent, u32::MAX)?;
             batch.commit()?;
             Ok(())
@@ -733,7 +733,7 @@ fn reorged_confirmed_withdrawal_keeps_its_coinbase_locked_and_rebroadcasts() {
     // The SDK committed the output, but refresh has yet to save the scan checkpoint.
     grin_wallet_libwallet::scan(
         sender.wallet.clone(),
-        sender.mask.as_ref(),
+        None,
         false,
         height,
         height,
@@ -785,7 +785,7 @@ fn reorged_confirmed_withdrawal_keeps_its_coinbase_locked_and_rebroadcasts() {
     let entry = || {
         let (_, mut entries) = owner::retrieve_txs(
             sender.wallet.clone(),
-            sender.mask.as_ref(),
+            None,
             &None,
             false,
             None,
@@ -892,7 +892,7 @@ fn interrupted_scan_reconciles_committed_outputs_for_each_parent() {
         let mut lock = wallet.wallet.lock();
         let backend = lock.lc_provider().unwrap().wallet_inst().unwrap();
         assert_eq!(backend.current_child_index(&parent).unwrap(), 0);
-        let mut batch = backend.batch(wallet.mask.as_ref()).unwrap();
+        let mut batch = backend.batch(None).unwrap();
         batch
             .save_init_status(WalletInitStatus::InitNeedsScanning)
             .unwrap();

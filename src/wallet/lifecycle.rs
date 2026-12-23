@@ -65,7 +65,20 @@ impl WalletSeed {
         if !super::exists(data)? {
             return Err(Error::Invalid("Grin wallet seed is missing"));
         }
-        let bytes = crate::secure_file::read_regular(&super::seed_path(data), 4096, false)?;
+        let path = super::seed_path(data);
+        let bytes = crate::secure_file::read_regular(&path, 4096, false)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::symlink_metadata(&path)
+                .is_ok_and(|metadata| metadata.permissions().mode() & 0o077 != 0)
+            {
+                log::warn!(
+                    "wallet.seed is accessible by other users; run `chmod 600 {}`",
+                    path.display()
+                );
+            }
+        }
         let encrypted: EncryptedSeed = serde_json::from_slice(&bytes)?;
         let decode = |hex: &str| {
             if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -106,7 +119,7 @@ pub(super) fn open<C: NodeClient + 'static>(
     client: C,
     create: bool,
     passphrase: ZeroingString,
-) -> Result<(Wallet<C>, Option<SecretKey>)> {
+) -> Result<Wallet<C>> {
     let directory = super::dir(data).join("wallet_data");
     let directory = directory
         .to_str()
@@ -139,11 +152,10 @@ pub(super) fn open<C: NodeClient + 'static>(
     }
     let keychain =
         ExtKeychain::from_seed(&seed.0, global::is_testnet()).map_err(WalletError::from)?;
-    let mask = backend.set_keychain(keychain, true, false)?;
-    Ok((
-        Arc::new(grin_util::Mutex::new(Box::new(Lifecycle(backend)))),
-        mask,
-    ))
+    let _ = backend.set_keychain(keychain, false, false)?;
+    Ok(Arc::new(grin_util::Mutex::new(Box::new(Lifecycle(
+        backend,
+    )))))
 }
 
 // The SDK's owner and scan APIs access an open wallet through these traits.

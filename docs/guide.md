@@ -123,6 +123,8 @@ g2pool wallet restore --data-dir /path/to/new-data
 
 The wallet seed is stored in an encrypted file. Without a supplied passphrase, it uses an empty passphrase and the daemon logs a warning. To protect the seed with a passphrase, store it in a private file (`0600` on Unix) and pass `--wallet-passphrase-file /path/to/wallet.pass` when creating, restoring, opening, or exporting the wallet mnemonic. The file must contain a nonempty UTF-8 passphrase after trailing line endings are removed. Reopening the wallet requires the passphrase used when it was created or restored.
 
+`wallet.seed` uses the upstream `grin-wallet` encryption format with 100 PBKDF2 rounds, so a strong passphrase and `0600` file permissions matter.
+
 ### Withdrawing GRIN via Slatepack
 
 Grin transfers are interactive and exchanged as copy-paste text blocks called **Slatepacks** (`BEGINSLATEPACK...ENDSLATEPACK`).
