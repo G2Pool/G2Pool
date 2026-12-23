@@ -23,6 +23,7 @@ fn speculative_tip_screening_precedes_peer_work_and_acquisition_pins() {
     )
     .unwrap();
     receiver.profile.extend_finance_fixture(70);
+    receiver.profile.overrides.unit_budget = Some(8);
     let (old_incumbent, _) = share_at(
         &mut receiver,
         &signer,
@@ -73,7 +74,7 @@ fn speculative_tip_screening_precedes_peer_work_and_acquisition_pins() {
         ));
         receiver.release_abandoned();
     }
-    let ((work, _), _) = receiver.retained_scores[&old_incumbent].at(low).unwrap();
+    let (work, _) = receiver.retained_scores[&old_incumbent].at(low).unwrap();
     assert_eq!(work, 0);
     let staged = prepare_stale(&receiver).unwrap().unwrap().run().unwrap();
     let (incumbent, _) = share(&mut receiver, &signer, &payments);

@@ -73,7 +73,6 @@ pub struct Node {
     reorg_epoch: u64,
     pending_heads: VecDeque<(Id, Id)>,
 }
-type ForkRank = (u128, Reverse<Id>);
 /// Assigned work by Grin anchor, from a completed evaluation on this chain.
 struct ForkScore {
     tip: Id,
@@ -129,7 +128,7 @@ impl ForkScore {
         })
     }
 
-    fn at(&self, low: u64) -> Option<(ForkRank, bool)> {
+    fn at(&self, low: u64) -> Option<(u128, bool)> {
         let skip = usize::try_from(low.checked_sub(self.low)?).unwrap_or(usize::MAX);
         let work = self
             .work
@@ -140,7 +139,7 @@ impl ForkScore {
             .map(|(offset, work)| Profile::score_weight(offset as u64) * work)
             .sum();
         Some((
-            (work, Reverse(self.tip)),
+            work,
             self.incomplete_at.is_none_or(|height| height < low),
         ))
     }
@@ -157,12 +156,14 @@ impl ForkScore {
         Ok(match (left_complete, right_complete) {
             (true, true) => left > right,
             (false, true) if left > right => true,
-            (true, false) if right > left => false,
-            _ => branch.common_primary(other_branch).is_some_and(|(i, j)| {
-                let left = (branch.anchored_suffix_work(i, low), left.1);
-                let right = (other_branch.anchored_suffix_work(j, low), right.1);
-                left > right
-            }),
+            (true, false) if right >= left => false,
+            _ => match branch.common_primary(other_branch) {
+                Some((i, j)) => {
+                    branch.anchored_suffix_work(i, low)
+                        > other_branch.anchored_suffix_work(j, low)
+                }
+                None => left > right,
+            },
         })
     }
 }
@@ -373,7 +374,7 @@ impl Node {
                 .best
                 .and_then(|tip| self.retained_scores.get(&tip))
                 .and_then(|score| score.at(low))
-                .is_some_and(|((work, _), _)| work > 0)
+                .is_some_and(|(work, _)| work > 0)
         {
             low
         } else {
@@ -423,14 +424,14 @@ impl Node {
         else {
             return true;
         };
-        if rank.0 == 0 {
+        if rank == 0 {
             return true;
         }
         match job.parent {
             Parent::Root => {
                 let work =
                     Profile::score_weight(job.anchor.height - low) * u128::from(job.difficulty);
-                (work, Reverse(tip)) > rank
+                work > rank
                     || self.matches_recent_sibling(tip, job, facts, best_tip.id(), head.height)
             }
             Parent::Receipt(parent) => {
@@ -441,7 +442,7 @@ impl Node {
                     return true;
                 }
                 let tip_diff = u128::from(best_tip.job().difficulty);
-                let avg_diff = rank.0 / (16 * 384);
+                let avg_diff = rank / (16 * 384);
                 let min_diff = (tip_diff.min(avg_diff) / 64) as u64;
                 job.difficulty >= min_diff
             }
@@ -499,10 +500,10 @@ impl Node {
         }
         let low = self.profile.work_low(anchor.height);
         match (score.at(low), incumbent.at(low)) {
-            (Some((rank, true)), Some((proven, _))) if rank < proven => {
+            (Some((rank, true)), Some((proven, _))) if rank <= proven => {
                 // Positive work in the scoring window proves the tip is still
                 // within the finance window. Check older tips from storage.
-                rank.0 > 0
+                rank > 0
                     || self
                         .store
                         .read(Key::new(Kind::Core, tip))
@@ -598,7 +599,7 @@ impl Node {
                             && heads.iter().any(|head| head.tip == old.tip)
                     })
                     .filter_map(|old| match old.at(low) {
-                        Some((rank, true)) if rank < proven => Some(rank),
+                        Some((rank, true)) if rank < proven => Some((rank, Reverse(old.tip))),
                         _ => None,
                     })
                     .min()

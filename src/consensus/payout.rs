@@ -311,7 +311,7 @@ impl<S: Source> Validator<'_, '_, S> {
                 .entry(w.job.account)
                 .and_modify(|allocation| allocation.renew(&w, &inventory))
                 .or_insert_with(|| AccountAllocation::new(w.clone(), inventory));
-            a.work += credited * if class == 0 { 5 } else { 4 };
+            a.work += credited * if class == 0 { 20 } else { 16 };
             if class == 0 {
                 primary_owner = Some(w.job.account);
             } else {
@@ -323,7 +323,7 @@ impl<S: Source> Validator<'_, '_, S> {
         }
         // Current work has a fixed final interval independent of the
         // finder's account and the uncles named by the current job.
-        let current_weight = 5 * current;
+        let current_weight = 20 * current;
         let total = current_weight + accounts.values().map(|account| account.work).sum::<u128>();
         let mut allocate = apportion(units, &anchor.hash, total);
         for account in accounts.values_mut() {

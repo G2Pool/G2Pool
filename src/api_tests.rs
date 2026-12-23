@@ -267,6 +267,7 @@ async fn http_contract_and_routes_without_node_lock() {
 #[tokio::test]
 async fn active_window_and_winning_share_report_consensus_payouts() {
     let (mut prior, prior_signer, prior_wallet, dir) = setup_with_difficulty(Some(10_240));
+    prior.profile.overrides.share_divisor = Some(400);
     let funding = 530_100;
     for child in funding..funding + 3 {
         let block = native_block(&prior, &prior.chain.head_header().unwrap(), child);

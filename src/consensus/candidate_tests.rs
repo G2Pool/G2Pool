@@ -1,5 +1,5 @@
 use super::*;
-use crate::{mining::Template, node::Node, storage::Object, wallet::Signer};
+use crate::{mining::Template, storage::Object, wallet::Signer};
 use grin_core::core::hash::Hash;
 
 #[test]
@@ -119,59 +119,6 @@ fn losing_share_rejects_inflated_finder_fees_without_matching_hidden_kernels() {
     ));
 }
 
-fn stage_losing_share_with_hidden_kernel(
-    node: &mut Node,
-    signer: &Signer,
-    template: &mut Template,
-    hidden: TxKernel,
-) -> Id {
-    use crate::node::tests::mine_losing_template;
-
-    let view = node.view().unwrap();
-    let parent = view.anchor(&template.job.anchor).unwrap();
-    let peaks = view.parent_peaks(&parent).unwrap();
-    let old_append = template
-        .material
-        .iter_mut()
-        .find(|object| object.key.kind == Kind::RewardAppend)
-        .unwrap();
-    let previous: RewardAppend = decode(&old_append.bytes).unwrap();
-    let outputs = template.block.outputs().to_vec();
-    let proof = RewardAppend::from_parts(
-        &parent,
-        &outputs,
-        &outputs,
-        &[hidden],
-        Hash::from_vec(&previous.bitmap_root),
-    )
-    .unwrap();
-    *old_append = Object::content(&proof).unwrap();
-    template.job.reward_append = old_append.key.id;
-    let reward: Reward = decode(
-        &template
-            .material
-            .iter()
-            .find(|obj| obj.key.kind == Kind::Finder)
-            .unwrap()
-            .bytes,
-    )
-    .unwrap();
-    let finder = native::parse(&reward.kernel.0).unwrap();
-    bind_losing_header(
-        signer,
-        template,
-        &proof,
-        (&parent, &peaks),
-        &outputs,
-        finder,
-        &[hidden],
-    );
-    let (tip, objects) = mine_losing_template(template);
-    let staged = node.prepare_staging(objects, crate::node::StageOrigin::Local).unwrap().unwrap().run().unwrap();
-    node.finish_stage(staged).unwrap();
-    tip
-}
-
 fn bind_losing_header(
     signer: &Signer,
     template: &mut Template,
@@ -199,60 +146,6 @@ fn bind_losing_header(
         outputs,
         &[binding[0], binding[1], finder],
     );
-}
-
-#[test]
-fn losing_share_checks_nrd_against_its_native_parent() {
-    use crate::native::candidate_tests::{
-        mine_kernel_test_block, nrd_features, transfer_with_shared_excess, NrdEnabled,
-    };
-    use crate::node::tests::{prepare_template, setup_with_difficulty};
-    use grin_core::core::{FeeFields, KernelFeatures, NRDRelativeHeight};
-    use grin_util::secp::key::ONE_KEY;
-
-    let _nrd = NrdEnabled::new();
-    let (mut node, signer, payments, _dir) = setup_with_difficulty(Some(10_240));
-    let first_key = 96_600;
-    // NRD activates at header version 4, the third testing hard fork.
-    let activation = 3 * grin_core::consensus::TESTING_HARD_FORK_INTERVAL;
-    let spend_key = first_key + u32::try_from(activation - 1).unwrap();
-    let mut parent = node.chain.head_header().unwrap();
-    for key in first_key..spend_key {
-        parent = mine_kernel_test_block(&node, &parent, key, &[]);
-    }
-    let tx = transfer_with_shared_excess(first_key, nrd_features(2));
-    mine_kernel_test_block(&node, &parent, spend_key, &[tx]);
-
-    for relative_height in [1, 2] {
-        let mut template =
-            prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
-        let hidden = crate::wallet::kernel(
-            ONE_KEY,
-            KernelFeatures::NoRecentDuplicate {
-                fee: FeeFields::zero(),
-                relative_height: NRDRelativeHeight::new(relative_height).unwrap(),
-            },
-        )
-        .unwrap();
-        let tip = stage_losing_share_with_hidden_kernel(&mut node, &signer, &mut template, hidden);
-        let view = node.view().unwrap();
-        let mut state = EvalState::default();
-        let mut validator = Validator::bounded(
-            &node.store,
-            &view,
-            node.limits.clone(),
-            node.cancel.clone(),
-            &mut state,
-        );
-        if relative_height == 1 {
-            assert!(matches!(validator.full_check(tip), Ok(None)));
-        } else {
-            assert!(matches!(
-                validator.full_check(tip),
-                Err(Error::CandidateRejected("NRD kernel"))
-            ));
-        }
-    }
 }
 
 #[test]

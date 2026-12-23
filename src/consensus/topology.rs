@@ -54,7 +54,7 @@ where
                     spine[index - 1].job.difficulty
                 };
                 restart = Some((newer_height, seed));
-            } else if remaining > 0 {
+            } else if remaining > 0 || sampled < 2 {
                 let uncles = work.job.uncles.0.len();
                 remaining = remaining.saturating_sub(1 + uncles);
                 sampled += 1;
@@ -77,15 +77,12 @@ where
     let mut samples = Vec::with_capacity(sampled);
     for (index, work) in spine[..sampled].iter().enumerate().rev() {
         let job = work.job();
+        let timestamp =
+            u64::try_from(job.timestamp).map_err(|_| Error::CandidateRejected("timestamp"))?;
         let ancestors = &spine[index + 1..(index + 1 + depth).min(spine.len())];
-        let primary = samples.len();
         let mut primary_work = cumulative[index + 1]
             .checked_add(u128::from(job.difficulty))
             .ok_or(Error::CandidateRejected("retarget work overflow"))?;
-        samples.push((
-            u64::try_from(job.timestamp).map_err(|_| Error::CandidateRejected("timestamp"))?,
-            primary_work,
-        ));
         for uncle in job.uncles.0.iter().copied() {
             if !credited.insert(uncle) {
                 return Err(Error::CandidateRejected("retarget duplicate uncle"));
@@ -117,22 +114,12 @@ where
             if uj.anchor.height < oldest_height {
                 continue;
             }
-            // The sibling is at index + 1 + sibling. Its parent is one
-            // position older and may lie outside the sampled window.
-            let uncle_parent = cumulative.get(parent_index).copied().unwrap_or(0);
-            let uncle_cumulative = uncle_parent
-                .checked_add(u128::from(uj.difficulty))
-                .ok_or(Error::CandidateRejected("retarget work overflow"))?;
-            samples.push((
-                u64::try_from(uj.timestamp).map_err(|_| Error::CandidateRejected("timestamp"))?,
-                uncle_cumulative,
-            ));
             primary_work = primary_work
                 .checked_add(u128::from(uj.difficulty))
                 .ok_or(Error::CandidateRejected("retarget work overflow"))?;
         }
         cumulative[index] = primary_work;
-        samples[primary].1 = primary_work;
+        samples.push((timestamp, primary_work));
     }
     let starting_target = restart.map(|(_, seed)| seed).or_else(|| {
         // A full retarget window has enough work to drop the root prior.

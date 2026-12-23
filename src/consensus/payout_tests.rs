@@ -17,7 +17,7 @@ fn payout_clips_boundary_work_before_splitting_uncle_credit() {
     view.profile.overrides.payout_receipts = Some(5);
     // A one-to-one match between units and weighted work removes rounding.
     view.profile.overrides.maturity = Some(grin_core::consensus::COINBASE_MATURITY);
-    view.profile.overrides.unit_budget = Some(100);
+    view.profile.overrides.unit_budget = Some(400);
     let head = &view.head;
     let genesis = Anchor {
         height: 0,
@@ -70,23 +70,24 @@ fn payout_clips_boundary_work_before_splitting_uncle_credit() {
         );
     }
     let mut state = EvalState::default();
-    let mut validator = Validator::bounded(
-        &node.store,
-        &view,
-        node.limits.clone(),
-        node.cancel.clone(),
-        &mut state,
-    );
-    validator.seed(&facts);
-    validator.present.extend(facts.pins());
-
     let target = 10;
-    let work_limit = view.profile.payout_work_limit(target);
-    for (current, expected_receipts, expected_weights) in [
-        (10, vec![(4, 0, 12)], vec![(4, 50)]),
-        // The clipped uncle credits 3 work, split into 12 and 3 weight.
-        (5, vec![(4, 0, 12), (3, 1, 9)], vec![(3, 12), (4, 63)]),
+    for (current, budget, expected_receipts, expected_weights) in [
+        (10, 400u16, vec![(4, 0, 12)], vec![(4, 200)]),
+        // The clipped uncle credits 3 work, split into 48 uncle weight and
+        // 3 inclusion bonus (391 total weighted work including current).
+        (5, 391u16, vec![(4, 0, 12), (3, 1, 9)], vec![(3, 48), (4, 243)]),
     ] {
+        view.profile.overrides.unit_budget = Some(budget);
+        let head = &view.head;
+        let mut validator = Validator::bounded(
+            &node.store,
+            &view,
+            node.limits.clone(),
+            node.cancel.clone(),
+            &mut state,
+        );
+        validator.seed(&facts);
+        validator.present.extend(facts.pins());
         let mut record = PayoutRecord {
             anchor: head.clone(),
             parent: parent.clone(),
@@ -119,7 +120,7 @@ fn payout_clips_boundary_work_before_splitting_uncle_credit() {
         assert_eq!(receipts, expected_receipts);
         assert_eq!(weights, expected_weights);
         let total = record.current_units + weights.iter().map(|&(_, weight)| weight).sum::<u16>();
-        assert_eq!(u128::from(total), 5 * work_limit);
+        assert_eq!(total, budget);
     }
 }
 

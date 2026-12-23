@@ -267,30 +267,29 @@ impl Profile {
         };
         let delta_index = high_index.saturating_sub(low_index).max(1) as u64;
         let delta_t = last.saturating_sub(first).max(delta_index);
-        let (low_work, high_work) = history
-            .iter()
-            .filter(|(timestamp, _)| *timestamp >= first && *timestamp <= last)
-            .fold((u128::MAX, 0u128), |(low, high), (_, work)| {
-                (low.min(*work), high.max(*work))
-            });
-        if low_work == u128::MAX {
-            return Err(Error::Invalid("share timestamp window"));
-        }
-        let work = high_work
-            .checked_sub(low_work)
+        let work = history[high_index]
+            .1
+            .checked_sub(history[low_index].1)
             .ok_or(Error::Invalid("share work regression"))?;
         let scaled_work = u128::from(target_seconds)
             .checked_mul(work)
             .ok_or(Error::Invalid("share retarget overflow"))?;
         let elapsed = u128::from(delta_t);
-        let expected = scaled_work / elapsed;
         let expected = match starting_target.map(u128::from) {
-            Some(seed) if expected > seed => {
-                // Four target intervals at the first assigned difficulty
-                // restrain upward estimates from very short samples.
-                seed + (scaled_work - seed * elapsed) / (elapsed + 4 * u128::from(target_seconds))
+            Some(seed) => {
+                let prior = u128::from(target_seconds)
+                    .checked_mul(18)
+                    .ok_or(Error::Invalid("share retarget overflow"))?;
+                let numerator = seed
+                    .checked_mul(prior)
+                    .and_then(|base| base.checked_add(scaled_work))
+                    .ok_or(Error::Invalid("share retarget overflow"))?;
+                let denominator = prior
+                    .checked_add(elapsed)
+                    .ok_or(Error::Invalid("share retarget overflow"))?;
+                numerator / denominator
             }
-            _ => expected,
+            None => scaled_work / elapsed,
         };
         Ok(expected.max(u128::from(graph)).min(u128::from(u64::MAX)) as u64)
     }

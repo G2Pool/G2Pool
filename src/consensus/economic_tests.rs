@@ -143,17 +143,18 @@ fn real_uncle_payout_apportions_adjusted_owner_work() {
     );
     let accounts = &financial.record.accounts;
     assert_eq!(accounts.len(), 2);
-    // The child contributes six to the signer (five own work and one
-    // inclusion bonus). The prospective primary takes the last interval.
-    let signer_weight = if primary == a { 11 } else { 10 };
+    // The child contributes 21 to the signer (20 own work and one inclusion
+    // bonus) when it extends the signer's primary. The prospective primary
+    // takes the last interval.
+    let signer_weight = if primary == a { 41 } else { 37 };
     let difficulty = u128::from(rows[0].difficulty);
     let native = view.target(&view.head).unwrap().difficulty.to_num();
-    let current_weight = 5 * u128::from(financial.record.difficulty.min(native));
+    let current_weight = 20 * u128::from(financial.record.difficulty.min(native));
     let weights = BTreeMap::from([
         (signer.account(), signer_weight * difficulty),
-        (other_signer.account(), (15 - signer_weight) * difficulty),
+        (other_signer.account(), (57 - signer_weight) * difficulty),
     ]);
-    let mut allocate = apportion(9, &view.head.hash, 15 * difficulty + current_weight);
+    let mut allocate = apportion(9, &view.head.hash, 57 * difficulty + current_weight);
     let expected: BTreeMap<_, _> = weights
         .into_iter()
         .map(|(owner, weight)| (owner, allocate(weight)))

@@ -157,7 +157,7 @@ fn transaction_kernel_codec_requires_complete_sorted_non_coinbase_kernels() {
 }
 
 #[test]
-fn append_extracts_nrd_lookbacks_and_rejects_duplicate_excesses_at_relative_height_one() {
+fn append_checks_nrd_kernels_and_rejects_duplicate_excesses_at_relative_height_one() {
     let _nrd = NrdEnabled::new();
     let (node, _, _, _dir) = setup();
     let parent = node.chain.head_header().unwrap();
@@ -200,13 +200,11 @@ fn append_extracts_nrd_lookbacks_and_rejects_duplicate_excesses_at_relative_heig
         proof.apply_roots_for_test(&parent, &peaks, &mut header, &outputs, &kernels);
         proof
             .verify(&parent, &peaks, &header, &outputs, &kernels)
-            .map(|append| (append.hidden_fees, append.nrd_lookbacks))
+            .map(|append| append.hidden_fees)
     };
-    let (fees, lookbacks) = verify(vec![once], HeaderVersion(4)).unwrap();
+    let fees = verify(vec![once], HeaderVersion(4)).unwrap();
     assert_eq!(fees, tx_fee(1, 1, 1));
-    assert!(lookbacks.is_empty());
-    let (_, lookbacks) = verify(vec![twice, plain], HeaderVersion(4)).unwrap();
-    assert_eq!(lookbacks, [(twice.excess, 2)]);
+    assert!(verify(vec![twice, plain], HeaderVersion(4)).is_ok());
     for result in [
         verify(vec![once], HeaderVersion(3)),
         verify(vec![once, duplicate_once], HeaderVersion(4)),
