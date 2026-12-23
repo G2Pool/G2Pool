@@ -28,6 +28,7 @@ pub(crate) struct Published {
     pub validation_anchor: Option<Anchor>,
     pub heads: Vec<Id>,
     pub recovering: bool,
+    pub payout_record: Option<Arc<crate::consensus::PayoutRecord>>,
     pub payout_estimate: Option<crate::status::payout::Estimate>,
     pub wallet_catalogue_history: Option<(Point, Arc<crate::wallet::CatalogueHistory>)>,
 }
@@ -262,20 +263,21 @@ impl Node {
         };
         let recovering = self.best.is_none() && !stored.is_empty();
         let account = self.store.wallet_account()?;
-        let payout_estimate = match (revision.as_ref(), self.warm.as_ref(), self.best, account) {
-            (Some(revision), Some((anchor, facts)), Some(tip), Some(account))
+        let plan = match (revision.as_ref(), self.warm.as_ref(), self.best) {
+            (Some(revision), Some((anchor, facts)), Some(tip))
                 if revision.tip == Some(tip) && *anchor == revision.anchor =>
             {
-                facts
-                    .zero_fee_plan()
-                    .filter(|plan| {
-                        plan.record.anchor == revision.anchor
-                            && plan.record.parent == Parent::Receipt(tip)
-                    })
-                    .map(|plan| crate::status::payout::Estimate::from_plan(plan, account))
+                facts.zero_fee_plan().filter(|plan| {
+                    plan.record.anchor == revision.anchor
+                        && plan.record.parent == Parent::Receipt(tip)
+                })
             }
             _ => None,
         };
+        let payout_record = plan.map(|plan| plan.record.clone());
+        let payout_estimate = plan
+            .zip(account)
+            .map(|(plan, account)| crate::status::payout::Estimate::from_plan(plan, account));
         let wallet_catalogue_history = account
             .zip(
                 self.validation_anchor
@@ -327,6 +329,7 @@ impl Node {
             validation_anchor: self.validation_anchor.clone(),
             heads,
             recovering,
+            payout_record,
             payout_estimate,
             wallet_catalogue_history,
         };

@@ -252,12 +252,16 @@ impl Status {
     }
     pub fn snapshot(&self) -> Result<Snapshot> {
         self.snapshot_with_publication()
-            .map(|(snapshot, _)| snapshot)
+            .map(|(snapshot, _, _)| snapshot)
     }
 
     pub(crate) fn snapshot_with_publication(
         &self,
-    ) -> Result<(Snapshot, Option<crate::storage::Revision>)> {
+    ) -> Result<(
+        Snapshot,
+        Option<crate::storage::Revision>,
+        Option<Arc<crate::consensus::PayoutRecord>>,
+    )> {
         let publication = self
             .published
             .read()
@@ -325,7 +329,7 @@ impl Status {
             database_limit_bytes: self.database.byte_limit(),
             database_allocated_bytes: self.database.allocated_bytes()?,
         };
-        Ok((snapshot, publication.revision))
+        Ok((snapshot, publication.revision, publication.payout_record))
     }
 }
 

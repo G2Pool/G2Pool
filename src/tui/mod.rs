@@ -127,6 +127,8 @@ pub(crate) fn run(
             let _shutdown = Shutdown(&shutdown);
             let mut pending: Option<std::thread::ScopedJoinHandle<'_, Result<WithdrawalResult>>> =
                 None;
+            let mut dirty = true;
+            let mut last_event: Option<(chrono::DateTime<chrono::Local>, usize)> = None;
             while !finished() {
                 if pending.as_ref().is_some_and(|worker| worker.is_finished()) {
                     let result = pending.take().unwrap().join().unwrap_or_else(|_| {
@@ -134,6 +136,7 @@ pub(crate) fn run(
                     });
                     screen.withdrawal.complete(result);
                     next = Instant::now();
+                    dirty = true;
                 }
                 if Instant::now() >= next {
                     let sources = reporting
@@ -154,15 +157,30 @@ pub(crate) fn run(
                             .and_then(Snapshot::pending_withdrawal),
                     );
                     next = Instant::now() + Duration::from_secs(1);
+                    dirty = true;
                 }
-                terminal.draw(|frame| {
-                    screen.draw(frame, config, reporting, stop.load(Ordering::Acquire))
-                })?;
+                if screen.tab == EVENTS_TAB {
+                    let latest_event = {
+                        let events = reporting.events.lock().unwrap_or_else(|e| e.into_inner());
+                        events.back().map(|event| (event.time, events.len()))
+                    };
+                    if latest_event != last_event {
+                        last_event = latest_event;
+                        dirty = true;
+                    }
+                }
+                if dirty {
+                    terminal.draw(|frame| {
+                        screen.draw(frame, config, reporting, stop.load(Ordering::Acquire))
+                    })?;
+                    dirty = false;
+                }
                 if event::poll(Duration::from_millis(200))? {
                     let event = event::read()?;
                     if matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Release) {
                         continue;
                     }
+                    dirty = true;
                     if matches!(&event, Event::Key(key) if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
                     {
                         shutdown();

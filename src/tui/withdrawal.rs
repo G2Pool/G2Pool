@@ -38,6 +38,7 @@ struct Preview {
 pub(super) struct Panel {
     editor: Option<Editor>,
     preview: Option<Preview>,
+    confirm_cancel: Option<String>,
     estimating_max: bool,
     pub busy: bool,
     message: Option<Line<'static>>,
@@ -52,17 +53,50 @@ impl Panel {
         {
             self.editor = None;
         }
+        if matches!(&self.confirm_cancel, Some(id) if pending.is_none_or(|p| p.id != *id)) {
+            self.confirm_cancel = None;
+        }
         if pending.is_some() {
             self.preview = None;
+        } else {
+            self.confirm_cancel = None;
+            self.show_offer = false;
+            self.offer_scroll = 0;
         }
     }
 
+    pub fn viewing_offer(&self) -> bool {
+        self.show_offer
+    }
+
     pub fn editing(&self) -> bool {
-        (self.editor.is_some() || self.preview.is_some()) && !self.busy
+        (self.editor.is_some()
+            || self.preview.is_some()
+            || self.confirm_cancel.is_some()
+            || self.show_offer)
+            && !self.busy
+    }
+
+    fn copy_offer(&mut self, pending: &Withdrawal) {
+        self.message = Some(
+            match execute!(
+                std::io::stdout(),
+                CopyToClipboard::to_clipboard_from(&pending.outgoing)
+            ) {
+                Ok(()) => Line::raw(
+                    "Copy requested. Your terminal must support clipboard access (OSC 52).",
+                ),
+                Err(error) => Line::styled(
+                    format!("Could not copy offer: {error}"),
+                    Style::default().fg(Color::Red),
+                ),
+            },
+        );
     }
 
     pub fn complete(&mut self, result: Result<WithdrawalResult>) {
         self.busy = false;
+        self.confirm_cancel = None;
         self.offer_scroll = 0;
         match result {
             Ok(value) => {
@@ -104,9 +138,54 @@ impl Panel {
         if key.is_some_and(|key| key.code == KeyCode::Esc) {
             self.editor = None;
             self.preview = None;
+            self.confirm_cancel = None;
             self.show_offer = false;
             self.offer_scroll = 0;
             self.message = None;
+            return None;
+        }
+        if let Some(id) = self.confirm_cancel.clone() {
+            match key.map(|key| key.code) {
+                Some(KeyCode::Char('y' | 'Y')) => {
+                    self.confirm_cancel = None;
+                    return Some(WorkerAction::Cancel(Some(id)));
+                }
+                Some(KeyCode::Char('n' | 'N')) => {
+                    self.confirm_cancel = None;
+                    self.message = None;
+                }
+                _ => {}
+            }
+            return None;
+        }
+        if self.show_offer {
+            match key.map(|key| key.code) {
+                Some(KeyCode::Char('v')) => {
+                    self.show_offer = false;
+                    self.offer_scroll = 0;
+                    self.message = None;
+                }
+                Some(KeyCode::Char('k') | KeyCode::Up) => {
+                    self.offer_scroll = self.offer_scroll.saturating_sub(1);
+                }
+                Some(KeyCode::Char('j') | KeyCode::Down) => {
+                    self.offer_scroll = self.offer_scroll.saturating_add(1);
+                }
+                Some(KeyCode::PageUp) => {
+                    self.offer_scroll = self.offer_scroll.saturating_sub(10);
+                }
+                Some(KeyCode::PageDown) => {
+                    self.offer_scroll = self.offer_scroll.saturating_add(10);
+                }
+                Some(KeyCode::Home) => self.offer_scroll = 0,
+                Some(KeyCode::End) => self.offer_scroll = u16::MAX,
+                Some(KeyCode::Char('c')) => {
+                    if let Some(pending) = pending {
+                        self.copy_offer(pending);
+                    }
+                }
+                _ => {}
+            }
             return None;
         }
         if self.preview.is_some() {
@@ -216,45 +295,44 @@ impl Panel {
                 self.message = None;
             }
             Some(KeyCode::Char('c')) if pending.is_some() => {
-                self.message = Some(
-                    match execute!(
-                        std::io::stdout(),
-                        CopyToClipboard::to_clipboard_from(&pending.unwrap().outgoing)
-                    ) {
-                        Ok(()) => Line::raw(
-                            "Copy requested. Your terminal must support clipboard access (OSC 52).",
-                        ),
-                        Err(error) => Line::styled(
-                            format!("Could not copy offer: {error}"),
-                            Style::default().fg(Color::Red),
-                        ),
-                    },
-                );
+                self.copy_offer(pending.unwrap());
             }
             Some(KeyCode::Char('v')) if pending.is_some() => {
-                self.show_offer = !self.show_offer;
+                self.show_offer = true;
                 self.offer_scroll = 0;
+                self.message = None;
             }
-            Some(KeyCode::Char('k')) if self.show_offer && pending.is_some() => {
-                self.offer_scroll = self.offer_scroll.saturating_sub(1);
-            }
-            Some(KeyCode::Char('j')) if self.show_offer && pending.is_some() => {
-                self.offer_scroll = self.offer_scroll.saturating_add(1);
-            }
-            Some(KeyCode::Char('x')) => {
-                return pending.map(|pending| WorkerAction::Cancel(Some(pending.id.clone())));
+            Some(KeyCode::Char('x')) if pending.is_some() => {
+                self.confirm_cancel = pending.map(|pending| pending.id.clone());
+                self.message = None;
             }
             _ => {}
         }
         None
     }
 
+    pub fn draw_offer(&mut self, frame: &mut Frame<'_>, area: Rect, pending: &Withdrawal) {
+        let mut footer = vec![Line::styled(
+            "j/k/Up/Down/PgUp/PgDn: scroll   c: copy   v/Esc: close",
+            Style::default().fg(Color::Cyan),
+        )];
+        footer.extend(self.message.clone());
+        let footer = Paragraph::new(footer).wrap(Wrap { trim: true });
+        let footer_height = footer.line_count(area.width.max(1)).min(u16::MAX as usize) as u16;
+        let [offer_area, footer_area] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(footer_height)]).areas(area);
+        let offer = Paragraph::new(pending.outgoing.as_str()).wrap(Wrap { trim: false });
+        let max_scroll = offer
+            .line_count(offer_area.width.max(1))
+            .saturating_sub(usize::from(offer_area.height))
+            .min(u16::MAX as usize) as u16;
+        self.offer_scroll = self.offer_scroll.min(max_scroll);
+        frame.render_widget(offer.scroll((self.offer_scroll, 0)), offer_area);
+        frame.render_widget(footer, footer_area);
+    }
+
     pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, pending: Option<&Withdrawal>) {
         self.sync_pending(pending);
-        self.show_offer &= pending.is_some();
-        if !self.show_offer {
-            self.offer_scroll = 0;
-        }
         let inner = Block::bordered()
             .padding(Padding::horizontal(1))
             .inner(area);
@@ -291,15 +369,14 @@ impl Panel {
         };
         let help = if self.busy {
             "You can change tabs while the wallet finishes."
+        } else if self.confirm_cancel.is_some() {
+            "Cancel unsigned withdrawal? y: confirm   Esc/n: keep"
         } else if self.preview.is_some() {
             "Enter: create offer   Esc: cancel"
         } else {
             match (&self.editor, pending) {
                 (Some(Editor::Amount(_)), _) => "Enter: preview fee   Esc: cancel",
                 (Some(Editor::Reply { .. }), _) => "Ctrl+S: submit reply   Esc: close",
-                (None, Some(_)) if self.show_offer => {
-                    "j/k: scroll   c: copy   v: hide   p: paste reply   x: cancel"
-                }
                 (None, Some(_)) => "c: copy   v: view   p: paste reply   x: cancel",
                 (None, None) => "w: withdraw",
             }
@@ -309,13 +386,13 @@ impl Panel {
         let summary = Paragraph::new(lines).wrap(Wrap { trim: true });
         let footer = Paragraph::new(footer).wrap(Wrap { trim: true });
         let [summary_area, editor, footer_area] = Layout::vertical([
-            Constraint::Max(summary.line_count(inner.width).min(u16::MAX as usize) as u16),
-            Constraint::Min(if self.editor.is_some() || self.show_offer {
-                3
-            } else {
-                0
-            }),
-            Constraint::Length(footer.line_count(inner.width).min(u16::MAX as usize) as u16),
+            Constraint::Max(
+                summary
+                    .line_count(inner.width.max(1))
+                    .min(u16::MAX as usize) as u16,
+            ),
+            Constraint::Min(if self.editor.is_some() { 3 } else { 0 }),
+            Constraint::Length(footer.line_count(inner.width.max(1)).min(u16::MAX as usize) as u16),
         ])
         .areas(inner);
         frame.render_widget(
@@ -347,18 +424,10 @@ impl Panel {
             };
             let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
             let scroll = paragraph
-                .line_count(content.width)
+                .line_count(content.width.max(1))
                 .saturating_sub(usize::from(content.height))
                 .min(u16::MAX as usize) as u16;
             frame.render_widget(paragraph.block(block).scroll((scroll, 0)), editor);
-        } else if let Some(pending) = pending.filter(|_| self.show_offer) {
-            let offer = Paragraph::new(pending.outgoing.as_str()).wrap(Wrap { trim: false });
-            let max_scroll = offer
-                .line_count(editor.width)
-                .saturating_sub(usize::from(editor.height))
-                .min(u16::MAX as usize) as u16;
-            self.offer_scroll = self.offer_scroll.min(max_scroll);
-            frame.render_widget(offer.scroll((self.offer_scroll, 0)), editor);
         }
         frame.render_widget(footer, footer_area);
     }

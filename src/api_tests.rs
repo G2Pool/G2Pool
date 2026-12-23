@@ -216,7 +216,7 @@ async fn http_contract_and_routes_without_node_lock() {
         .request("POST /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await;
     denied.assert_error(405);
-    assert_eq!(denied.headers["allow"], "GET, HEAD");
+    assert_eq!(denied.headers["allow"], "GET, HEAD, OPTIONS");
 
     for target in [
         "/v1/share/01",
