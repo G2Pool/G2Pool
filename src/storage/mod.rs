@@ -1,14 +1,15 @@
 use crate::{
     codec::*,
     consensus::Evaluation,
-    objects::{Key, Kind, Source, StoredObject},
+    objects::{Key, Kind, Source, StoredObject, KEY_BYTES},
     Error, Result,
 };
+use grin_util::Mutex;
 use heed::{types::Bytes, Database, DatabaseStat, Env, EnvOpenOptions, RoTxn, RwTxn, WithoutTls};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 mod auxiliary;
@@ -30,7 +31,6 @@ const SOLUTION_PREFIX: &[u8] = b"solution/";
 const UNREFERENCED: &[u8] = b"unreferenced/";
 const PEERS: &[u8] = b"peers";
 const OBJECT_HEADER_BYTES: usize = 32;
-const KEY_BYTES: usize = 33;
 
 type Table = Database<Bytes, Bytes>;
 
@@ -149,27 +149,12 @@ pub struct Snapshot {
     deadline: Instant,
 }
 
-fn key_bytes(key: Key) -> [u8; KEY_BYTES] {
-    let mut bytes = [0; KEY_BYTES];
-    bytes[0] = key.kind as u8;
-    bytes[1..].copy_from_slice(&key.id);
-    bytes
-}
-fn decode_key(bytes: &[u8]) -> Result<Key> {
-    if bytes.len() != KEY_BYTES {
-        return Err(Error::Invalid("stored object key"));
-    }
-    Ok(Key::new(
-        Kind::from_byte(bytes[0])?,
-        bytes[1..].try_into().unwrap(),
-    ))
-}
 fn keys(bytes: &[u8]) -> Result<impl Iterator<Item = Result<Key>> + '_> {
     let (chunks, remainder) = bytes.as_chunks::<KEY_BYTES>();
     if !remainder.is_empty() {
         return Err(Error::Invalid("stored key list"));
     }
-    Ok(chunks.iter().map(|chunk| decode_key(chunk)))
+    Ok(chunks.iter().map(|chunk| Key::from_bytes(chunk)))
 }
 fn prefixed_key(prefix: &[u8], tail: &[u8]) -> Vec<u8> {
     [prefix, tail].concat()
@@ -404,7 +389,7 @@ impl Store {
         let extra_bytes = if solution { SOLUTION_RESERVE_BYTES } else { 0 };
         let mut inserted = false;
         for object in objects {
-            let key = key_bytes(object.key);
+            let key = object.key.to_bytes();
             let digest = physical_digest(&object.bytes);
             if let Some(previous) = self.reader.objects.get(tx, &key)? {
                 if previous.get(..OBJECT_HEADER_BYTES) != Some(digest.as_slice())
@@ -485,7 +470,7 @@ impl Store {
         value.extend(result.anchor.height.to_be_bytes());
         value.extend(result.anchor.hash);
         for &key in &result.required {
-            value.extend(key_bytes(key));
+            value.extend(key.to_bytes());
         }
         self.reader.heads.put(&mut tx, &result.tip, &value)?;
         for tip in retire {
@@ -525,21 +510,21 @@ impl Store {
     fn inventory_pages(&self, tx: &RoTxn<'_>, key: Key) -> Result<Option<Inventory>> {
         self.reader
             .objects
-            .get(tx, &key_bytes(key))?
+            .get(tx, &key.to_bytes())?
             .map(|value| decode(verified_bytes(key, value)?))
             .transpose()
     }
     fn inventory_pages_unchecked(&self, tx: &RoTxn<'_>, key: Key) -> Result<Option<Inventory>> {
         self.reader
             .objects
-            .get(tx, &key_bytes(key))?
+            .get(tx, &key.to_bytes())?
             .map(|value| decode(object_record(key, value)?.1))
             .transpose()
     }
     fn check_closure(&self, tx: &mut RwTxn<'_>, required: &BTreeSet<Key>) -> Result<()> {
         let mut pages = HashSet::new();
         for &key in required {
-            let encoded = key_bytes(key);
+            let encoded = key.to_bytes();
             if key.kind == Kind::Inventory {
                 let inventory = self
                     .inventory_pages(tx, key)?
@@ -551,7 +536,7 @@ impl Store {
             self.reader.aux.delete(tx, &unreferenced_key(&encoded))?;
         }
         for key in pages {
-            let encoded = key_bytes(key);
+            let encoded = key.to_bytes();
             if self.reader.objects.get(tx, &encoded)?.is_none() {
                 return Err(Error::Unavailable(key));
             }
@@ -591,7 +576,7 @@ impl Store {
         let mut remove = Vec::new();
         for row in self.reader.objects.iter(&tx)? {
             let (encoded, _) = row?;
-            let key = decode_key(encoded)?;
+            let key = Key::from_bytes(encoded)?;
             let timestamp = self.reader.aux.get(&tx, &unreferenced_key(encoded))?;
             if live.contains(&key) {
                 if timestamp.is_some() {
@@ -625,7 +610,7 @@ impl Store {
         for chunk in plan.mark.chunks(COLLECT_BATCH_KEYS) {
             let mut tx = self.reader.env.write_txn()?;
             for &key in chunk {
-                let encoded = key_bytes(key);
+                let encoded = key.to_bytes();
                 let unref = unreferenced_key(&encoded);
                 if self.reader.objects.get(&tx, &encoded)?.is_some()
                     && self.reader.aux.get(&tx, &unref)?.is_none()
@@ -640,7 +625,7 @@ impl Store {
             for &key in chunk {
                 self.reader
                     .aux
-                    .delete(&mut tx, &unreferenced_key(&key_bytes(key)))?;
+                    .delete(&mut tx, &unreferenced_key(&key.to_bytes()))?;
             }
             tx.commit()?;
         }
@@ -656,7 +641,7 @@ impl Store {
                     if live.contains(&key) {
                         continue;
                     }
-                    let encoded = key_bytes(key);
+                    let encoded = key.to_bytes();
                     let unref = unreferenced_key(&encoded);
                     let Some(timestamp) = self.reader.aux.get(&tx, &unref)? else {
                         continue;
@@ -736,7 +721,7 @@ impl SnapshotReader {
     fn get_object<'a>(&self, tx: &'a RoTxn<'_>, key: Key) -> Result<(Id, &'a [u8])> {
         let value = self
             .objects
-            .get(tx, &key_bytes(key))?
+            .get(tx, &key.to_bytes())?
             .ok_or(Error::Unavailable(key))?;
         object_record(key, value)
     }
@@ -782,10 +767,7 @@ impl Snapshot {
     }
     fn inspect<T>(&self, operation: impl FnOnce(&RoTxn<'_>) -> Result<T>) -> Result<T> {
         self.check_deadline()?;
-        let tx = self
-            .txn
-            .lock()
-            .map_err(|_| Error::Invalid("snapshot poisoned"))?;
+        let tx = self.txn.lock();
         let result = operation(&tx)?;
         self.check_deadline()?;
         Ok(result)

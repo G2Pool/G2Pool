@@ -1,5 +1,7 @@
 use super::{normalize, peers, transport, OUTBOUND_PEERS};
 use crate::{node::Node, Error, Result};
+use grin_util::Mutex;
+use rand::Rng;
 use std::{
     cmp::Reverse,
     collections::HashMap,
@@ -7,7 +9,7 @@ use std::{
     net::SocketAddr,
     sync::{
         atomic::{AtomicBool, AtomicI64, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -64,11 +66,11 @@ fn inbound_victim(
 }
 
 fn rotation_interval() -> Duration {
-    Duration::from_secs(rand::random_range(600..=900))
+    Duration::from_secs(rand::thread_rng().gen_range(600..=900))
 }
 
 fn feeler_interval() -> Duration {
-    Duration::from_secs(rand::random_range(30..=60))
+    Duration::from_secs(rand::thread_rng().gen_range(30..=60))
 }
 
 struct Network {
@@ -110,7 +112,6 @@ impl Network {
             self.server
                 .peers
                 .write()
-                .unwrap_or_else(|e| e.into_inner())
                 .attempted(address, crate::unix_now_i64());
         }
         let open = Arc::new(AtomicBool::new(true));
@@ -212,12 +213,7 @@ impl Network {
         let unix_now = crate::unix_now_i64();
         if slots > 0 {
             addresses.extend(just_aborted);
-            let targets = self
-                .server
-                .peers
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .targets(unix_now, &addresses, slots);
+            let targets = self.server.peers.read().targets(unix_now, &addresses, slots);
             for address in targets {
                 self.spawn(address, None, Role::Outbound);
                 addresses.push(address);
@@ -225,13 +221,9 @@ impl Network {
         }
         if slots == 0 && now >= self.next_rotation {
             self.next_rotation = now + rotation_interval();
-            let book = self.server.peers.read().unwrap_or_else(|e| e.into_inner());
+            let book = self.server.peers.read();
             if !book.targets(unix_now, &addresses, 1).is_empty() {
-                let verified = self
-                    .server
-                    .verified_outbound
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
+                let verified = self.server.verified_outbound.read();
                 let outbound = || {
                     self.active
                         .values()
@@ -269,7 +261,6 @@ impl Network {
                 .server
                 .peers
                 .read()
-                .unwrap_or_else(|e| e.into_inner())
                 .feeler_target(unix_now, &addresses);
             if let Some(address) = target {
                 self.spawn(address, None, Role::Feeler);
@@ -294,7 +285,6 @@ impl Network {
             self.server
                 .verified_outbound
                 .write()
-                .unwrap_or_else(|e| e.into_inner())
                 .retain(|&address| address != peer.address);
         }
         let failed = match peer.role {
@@ -309,7 +299,6 @@ impl Network {
             self.server
                 .peers
                 .write()
-                .unwrap_or_else(|e| e.into_inner())
                 .outcome(peer.address, false, crate::unix_now_i64());
         }
         match result {
@@ -364,11 +353,7 @@ impl Network {
     ) -> Result<()> {
         let result = self.supervise(accepted, shutdown).await;
         self.tasks.shutdown().await;
-        self.server
-            .verified_outbound
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.server.verified_outbound.write().clear();
         result
     }
 }

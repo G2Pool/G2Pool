@@ -55,7 +55,7 @@ impl WalletSeed {
     pub(super) fn save(&self, data: &Path, passphrase: &str) -> Result<()> {
         let path = super::seed_path(data);
         let parent = path.parent().ok_or(Error::Invalid("wallet seed path"))?;
-        fs::create_dir(parent)?;
+        crate::secure_file::create_private_dir(parent)?;
         let bytes = self.encrypt(passphrase, rand::random(), rand::random())?;
         crate::secure_file::publish_atomic(&path, &bytes, false)?;
         crate::secure_file::sync_directory(&super::dir(data))

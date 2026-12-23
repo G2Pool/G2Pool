@@ -49,12 +49,10 @@ use grin_core::{
     libtx::{aggsig, proof},
 };
 use grin_keychain::{ExtKeychain, Identifier, Keychain, SwitchCommitmentType};
-use grin_util::{secp, static_secp_instance};
+use grin_util::{secp, static_secp_instance, Mutex};
 use grin_wallet_libwallet::{NodeClient, WalletBackend};
-use std::{
-    collections::BTreeSet,
-    sync::{atomic::Ordering, Mutex},
-};
+use rand::Rng;
+use std::{collections::BTreeSet, sync::atomic::Ordering};
 
 pub struct Signer {
     keychain: ExtKeychain,
@@ -93,7 +91,7 @@ impl<C: NodeClient + 'static> payments::Payments<C> {
         if account != self.account {
             return Err(Error::Invalid("reward signer account"));
         }
-        let mut finder = self.finder.lock().unwrap_or_else(|e| e.into_inner());
+        let mut finder = self.finder.lock();
         self.with_backend(|backend| {
             let parent = WalletBackend::<C, ExtKeychain>::default_path();
             let next = backend.current_child_index(&parent)?;
@@ -175,7 +173,7 @@ impl<C: NodeClient + 'static> payments::Payments<C> {
         if signer.account() != self.account {
             return Err(crate::Error::Invalid("finder signer and wallet differ"));
         }
-        let mut cached = self.finder.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cached = self.finder.lock();
         self.require_child_indices_reconciled()
             .map_err(|error| crate::Error::NativeUnavailable(error.to_string()))?;
         if let Some((parent, amount, reward)) = cached.as_ref() {
@@ -278,7 +276,8 @@ impl CatalogueDraft {
             && !payments.restore_gap_applied.load(Ordering::Acquire)
         {
             // Unpublished coupons can still be live beyond the scanned floor.
-            let gap = RESTORE_DERIVATION_GAP + rand::random_range(0..RESTORE_DERIVATION_GAP);
+            let gap =
+                RESTORE_DERIVATION_GAP + rand::thread_rng().gen_range(0..RESTORE_DERIVATION_GAP);
             let floor = payments
                 .catalogue_next_child()?
                 .checked_add(gap)
@@ -403,10 +402,7 @@ impl Signer {
         pages: &BTreeSet<Id>,
         trusted_local: &BTreeSet<Id>,
     ) -> Result<Option<u32>> {
-        let mut rewound = self
-            .rewound_pages
-            .lock()
-            .map_err(|_| Error::Invalid("wallet catalogue rewind cache poisoned"))?;
+        let mut rewound = self.rewound_pages.lock();
         let parent = ExtKeychain::derive_key_id(2, 0, 0, 0, 0);
         let builder = proof::ProofBuilder::new(&self.keychain);
         // Consecutive inventories can share most of their pages. Keep the

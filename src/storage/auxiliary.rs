@@ -141,7 +141,7 @@ impl Store {
         let mut record = Vec::with_capacity(4 + KEY_BYTES * required.len() + bytes.len());
         record.extend((required.len() as u32).to_be_bytes());
         for &key in &required {
-            record.extend(key_bytes(key));
+            record.extend(key.to_bytes());
         }
         record.extend_from_slice(bytes);
         let mut count = 0;
@@ -179,7 +179,7 @@ impl Store {
                 Ok(SolutionIntent {
                     bytes: block.to_vec(),
                     // Only locally verified native-only winners pin just their Core.
-                    native_only: required == key_bytes(Key::new(Kind::Core, id)),
+                    native_only: required == Key::new(Kind::Core, id).to_bytes(),
                 })
             })
             .transpose()

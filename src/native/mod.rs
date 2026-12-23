@@ -32,11 +32,14 @@ use grin_core::ser::{
 };
 use grin_core::{consensus, global, pow, ser};
 use grin_keychain::BlindingFactor;
-use grin_util::secp::{self, pedersen::Commitment};
+use grin_util::{
+    secp::{self, pedersen::Commitment},
+    Mutex,
+};
 use std::{
     collections::{hash_map::Entry, BTreeMap, HashMap, HashSet},
     io::{self, Cursor},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock},
 };
 
 pub(crate) const OUTPUT_LOOKUP_BATCH: usize = 256;
@@ -425,10 +428,7 @@ impl<'a> View<'a> {
     ) -> Result<T> {
         // Lineage batches commonly verify several cores on the same native
         // anchor. One entry avoids repeated Grin reads with fixed memory.
-        let mut cached = self
-            .work_anchor
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut cached = self.work_anchor.lock();
         if let Some(context) = &mut *cached {
             if context.anchor == *anchor {
                 self.check_anchor_view()?;
@@ -577,7 +577,6 @@ impl<'a> View<'a> {
                 let delta = self
                     .output_deltas
                     .lock()
-                    .unwrap_or_else(|error| error.into_inner())
                     .delta(self.chain, height, hash)?;
                 delta.rewind(&mut presence);
                 hash = delta.parent;

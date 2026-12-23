@@ -15,10 +15,11 @@ use crate::{
     Error, Result,
 };
 use grin_chain::Chain;
+use grin_util::{Mutex, RwLock};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{atomic::AtomicBool, Arc, Mutex, RwLock},
+    sync::{atomic::AtomicBool, Arc},
     time::Instant,
 };
 
@@ -290,10 +291,7 @@ impl Node {
                     Arc::new(self.wallet_catalogue_history(account, anchor)),
                 )
             });
-        let mut published = self
-            .published
-            .write()
-            .map_err(|_| Error::Invalid("publication snapshot poisoned"))?;
+        let mut published = self.published.write();
         let heads_changed = published.heads != heads
             || published.revision != revision
             || published.validation_anchor != self.validation_anchor
@@ -728,13 +726,7 @@ impl Node {
             keep.insert(Key::new(Kind::Inventory, registration.inventory));
         }
         for task in self.tasks.values() {
-            keep.extend(
-                task.acquired
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .iter()
-                    .copied(),
-            );
+            keep.extend(task.acquired.lock().iter().copied());
         }
         Ok(keep)
     }

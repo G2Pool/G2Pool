@@ -43,9 +43,9 @@ fn payout_status_uses_the_published_plan_and_hides_stale_native_context() {
         status.snapshot().unwrap().payout_estimate,
         Some(estimate.clone())
     );
-    node.published.write().unwrap().recovering = true;
+    node.published.write().recovering = true;
     assert!(status.snapshot().unwrap().payout_estimate.is_none());
-    node.published.write().unwrap().recovering = false;
+    node.published.write().recovering = false;
     let block = native_block(&node, &node.chain.head_header().unwrap(), 99421);
     node.chain
         .process_block(block, grin_chain::Options::MINE)

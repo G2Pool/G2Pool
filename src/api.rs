@@ -17,13 +17,14 @@ use grin_core::{
     core::{hash::Hashed, BlockHeader},
     global::{self, ChainTypes},
 };
+use grin_util::Mutex;
 use serde::Serialize;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     io, str,
-    sync::{atomic::AtomicBool, Arc, Mutex},
+    sync::{atomic::AtomicBool, Arc},
     time::Duration,
 };
 use tokio::{
@@ -219,7 +220,7 @@ pub(crate) struct Service {
 impl Service {
     pub(crate) fn new(node: Arc<Mutex<Node>>, status: Status) -> Result<Self> {
         let (limits, cancel) = {
-            let node = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+            let node = node.lock();
             (node.limits.clone(), node.cancel.clone())
         };
         Ok(Self {
@@ -874,7 +875,6 @@ fn payouts(service: &Service, id: Id) -> Result<Option<Payouts>> {
     let facts = service
         .node
         .try_lock()
-        .ok()
         .and_then(|node| node.verified_facts(&job.anchor).cloned());
     let plan = (|| {
         let view = View::pin(&status.chain, status.profile.clone(), crate::unix_now_i64())?;

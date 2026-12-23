@@ -1,4 +1,3 @@
-use super::super::lock;
 use super::*;
 use crate::{codec::Id, network::Message};
 use std::thread;
@@ -99,22 +98,11 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
 }
 
 fn seed(node: &Arc<Mutex<Node>>, address: SocketAddr) {
-    lock(node)
-        .unwrap()
-        .peers
-        .write()
-        .unwrap()
-        .seed(address)
-        .unwrap();
+    node.lock().peers.write().seed(address).unwrap();
 }
 
 fn verified(node: &Arc<Mutex<Node>>, address: SocketAddr) -> bool {
-    lock(node)
-        .unwrap()
-        .verified_outbound
-        .read()
-        .unwrap()
-        .contains(&address)
+    node.lock().verified_outbound.read().contains(&address)
 }
 
 #[test]
@@ -137,7 +125,7 @@ fn syncing_or_stale_provider_cannot_qualify_and_answers_busy() {
     ));
     assert!(!verified(&left, address));
     {
-        let provider = lock(&provider).unwrap();
+        let provider = provider.lock();
         let parent = provider.chain.head_header().unwrap();
         let block = native_block(&provider, &parent, 98_700);
         provider
@@ -153,7 +141,7 @@ fn syncing_or_stale_provider_cannot_qualify_and_answers_busy() {
         Message::Busy
     ));
     assert!(!verified(&left, address));
-    lock(&provider).unwrap().ensure_view().unwrap();
+    provider.lock().ensure_view().unwrap();
     assert!(
         matches!(servers.request(&mut socket, Message::Heads), Message::Tips(tips) if tips.is_empty())
     );
@@ -179,24 +167,22 @@ fn newcomer_follows_new_work_over_a_discovered_route_after_its_only_seed_stops()
     let seed_address = bootstrap.start(seed_node.clone(), [127, 50, 0, 1]);
     let relay_address = servers.start(relay.clone(), [127, 51, 0, 1]);
     seed(&seed_node, relay_address);
-    wait_until(|| {
-        verified(&seed_node, relay_address) && lock(&relay).unwrap().selected_tip() == Some(tip)
-    });
+    wait_until(|| verified(&seed_node, relay_address) && relay.lock().selected_tip() == Some(tip));
     seed(&newcomer, seed_address);
     servers.start(newcomer.clone(), [127, 52, 0, 1]);
     wait_until(|| {
         verified(&newcomer, seed_address)
             && verified(&newcomer, relay_address)
-            && lock(&newcomer).unwrap().selected_tip() == Some(tip)
+            && newcomer.lock().selected_tip() == Some(tip)
     });
     drop(bootstrap);
     wait_until(|| !verified(&newcomer, seed_address));
-    let (child, template) = share(&mut lock(&relay).unwrap(), &relay_signer, &relay_wallet);
+    let (child, template) = share(&mut relay.lock(), &relay_signer, &relay_wallet);
     assert_eq!(template.job.parent, Parent::Receipt(tip));
-    wait_until(|| lock(&newcomer).unwrap().selected_tip() == Some(child));
+    wait_until(|| newcomer.lock().selected_tip() == Some(child));
     assert!(verified(&newcomer, relay_address));
     let job = prepare_template(
-        &mut lock(&newcomer).unwrap(),
+        &mut newcomer.lock(),
         &newcomer_signer,
         &newcomer_wallet,
         Transaction::empty(),
@@ -220,18 +206,18 @@ fn concurrent_inbound_and_outbound_peer_tasks_sync_and_stop_promptly() {
     let mut relay_server = Servers::new();
     let relay_address = relay_server.start(relay.clone(), [127, 45, 0, 2]);
     wait_until(|| verified(&relay, seed_address));
-    assert!(lock(&relay).unwrap().knows_head(tip));
+    assert!(relay.lock().knows_head(tip));
     seed(&leaf, relay_address);
     servers.start(leaf.clone(), [127, 45, 0, 3]);
-    wait_until(|| lock(&leaf).unwrap().knows_head(tip));
-    let child = share(&mut lock(&leaf).unwrap(), &leaf_signer, &leaf_wallet).0;
-    wait_until(|| lock(&relay).unwrap().knows_head(child));
-    assert!(lock(&relay).unwrap().connected.load(Ordering::Acquire) >= 2);
+    wait_until(|| leaf.lock().knows_head(tip));
+    let child = share(&mut leaf.lock(), &leaf_signer, &leaf_wallet).0;
+    wait_until(|| relay.lock().knows_head(child));
+    assert!(relay.lock().connected.load(Ordering::Acquire) >= 2);
     assert!(verified(&relay, seed_address));
     relay_server.shutdown();
-    let relay = lock(&relay).unwrap();
+    let relay = relay.lock();
     assert_eq!(relay.connected.load(Ordering::Acquire), 0);
-    assert!(relay.verified_outbound.read().unwrap().is_empty());
+    assert!(relay.verified_outbound.read().is_empty());
 }
 
 #[test]
@@ -245,7 +231,7 @@ fn serving_worker_returns_linked_lineage_without_the_node_mutex() {
     let provider = Arc::new(Mutex::new(provider));
     let mut servers = Servers::new();
     let address = servers.start(provider.clone(), [127, 0, 0, 1]);
-    let _guard = lock(&provider).unwrap();
+    let _guard = provider.lock();
     let mut socket = servers.connect(address, pool_id);
     let Message::Reply {
         objects,

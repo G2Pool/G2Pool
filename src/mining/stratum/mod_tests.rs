@@ -59,7 +59,7 @@ fn pool_target_submissions_are_kept_across_selection_and_native_advances() {
     };
     for object in &material {
         assert!(matches!(
-            node.lock().unwrap().store.read(object.key),
+            node.lock().store.read(object.key),
             Err(Error::Unavailable(key)) if key == object.key
         ));
     }
@@ -71,7 +71,7 @@ fn pool_target_submissions_are_kept_across_selection_and_native_advances() {
     assert!(!result.block_found);
     assert!(result.submitted.pool_accepted);
     for object in &material {
-        let stored = node.lock().unwrap().store.read(object.key);
+        let stored = node.lock().store.read(object.key);
         if object.key.kind == crate::objects::Kind::Transaction {
             assert!(matches!(stored, Err(Error::Unavailable(key)) if key == object.key));
         } else {
@@ -82,12 +82,12 @@ fn pool_target_submissions_are_kept_across_selection_and_native_advances() {
         result.submitted.block_hash,
         crate::native::hash_bytes(first.hash())
     );
-    let tip = node.lock().unwrap().revision().unwrap().tip.unwrap();
+    let tip = node.lock().revision().unwrap().tip.unwrap();
     assert_eq!(result.submitted.work_id, tip);
     assert!(matches!(
         mining.current_work_on(
             &mining.native_mining_head().unwrap(),
-            &node.lock().unwrap().published.read().unwrap(),
+            &node.lock().published.read(),
         ),
         Err(Error::View)
     ));
@@ -97,19 +97,19 @@ fn pool_target_submissions_are_kept_across_selection_and_native_advances() {
     assert!(result.submitted.pool_accepted);
     let late = result.submitted.work_id;
     {
-        let node = node.lock().unwrap();
+        let node = node.lock();
         assert_eq!(node.chain.head().unwrap().height, 0);
         let block = native_block(&node, &node.chain.head_header().unwrap(), 83_001);
         node.chain
             .process_block(block, grin_chain::Options::MINE)
             .unwrap();
     }
-    node.lock().unwrap().ensure_view().unwrap();
+    node.lock().ensure_view().unwrap();
     let result = submit(&after_native_advance).unwrap();
     assert!(!result.block_found);
     assert!(result.submitted.pool_accepted);
     let after_native_advance = result.submitted.work_id;
-    let mut node = node.lock().unwrap();
+    let mut node = node.lock();
     let next = prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
     // The three jobs contributed equal work on the same anchor. Local
     // first-seen tie-breaking keeps the first admitted receipt as parent.

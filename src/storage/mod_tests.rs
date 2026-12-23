@@ -32,7 +32,7 @@ impl Store {
         offset: Option<usize>,
     ) -> Result<()> {
         let mut tx = self.reader.env.write_txn()?;
-        let row = key_bytes(key);
+        let row = key.to_bytes();
         let mut value = self
             .reader
             .objects

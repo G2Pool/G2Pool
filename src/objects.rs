@@ -80,6 +80,8 @@ impl Job {
     }
 }
 
+pub const KEY_BYTES: usize = 33;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key {
     pub kind: Kind,
@@ -88,6 +90,21 @@ pub struct Key {
 impl Key {
     pub const fn new(kind: Kind, id: Id) -> Self {
         Self { kind, id }
+    }
+    pub fn to_bytes(self) -> [u8; KEY_BYTES] {
+        let mut bytes = [0; KEY_BYTES];
+        bytes[0] = self.kind as u8;
+        bytes[1..].copy_from_slice(&self.id);
+        bytes
+    }
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != KEY_BYTES {
+            return Err(Error::Invalid("object key length"));
+        }
+        Ok(Self::new(
+            Kind::from_byte(bytes[0])?,
+            bytes[1..].try_into().unwrap(),
+        ))
     }
     pub fn checked(kind: Kind, id: Id, bytes: &[u8]) -> Result<Self> {
         if bytes.len() > kind.ceiling() {

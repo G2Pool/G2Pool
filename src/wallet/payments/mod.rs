@@ -12,7 +12,7 @@ use grin_core::{
 use grin_keychain::{ExtKeychain, Identifier, Keychain, SwitchCommitmentType};
 use grin_util::{
     secp::pedersen::Commitment,
-    ToHex, ZeroingString,
+    Mutex, ToHex, ZeroingString,
 };
 use grin_wallet_libwallet::api_impl::owner;
 use grin_wallet_libwallet::{
@@ -25,10 +25,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 pub mod cli;
@@ -132,13 +129,7 @@ pub(crate) fn wallet_restore(
     let seed = lifecycle::WalletSeed::from_mnemonic(&ZeroingString::from(words.join(" ")))?;
     drop(mnemonic);
 
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.recursive(true).create(data)?;
+    crate::secure_file::create_private_dir(data)?;
     let lock_path = data.join("node.lock");
     let lock = crate::secure_file::open_lock(&lock_path)?;
     fs2::FileExt::try_lock_exclusive(&lock).map_err(|error| {
@@ -146,6 +137,12 @@ pub(crate) fn wallet_restore(
     })?;
 
     let directory = super::dir(data);
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
     match builder.recursive(false).create(&directory) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -181,17 +178,10 @@ impl<C: NodeClient + 'static> Payments<C> {
     fn initialize(data: &Path, client: C, create: bool, passphrase: ZeroingString) -> Result<Self> {
         let directory = super::dir(data);
         if create {
-            fs::create_dir_all(&directory)?;
+            crate::secure_file::create_private_dir(&directory)?;
+        } else {
+            crate::secure_file::check_private_dir(&directory)?;
         }
-        let meta = fs::symlink_metadata(&directory)?;
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            return Err(Error::Invalid("invalid wallet directory"));
-        }
-        #[cfg(unix)]
-        fs::set_permissions(&directory, {
-            use std::os::unix::fs::PermissionsExt;
-            fs::Permissions::from_mode(0o700)
-        })?;
         let wallet = lifecycle::open(data, client, create, passphrase)?;
         let mut lock = wallet.lock();
         let backend = lock.lc_provider()?.wallet_inst()?;
@@ -365,7 +355,7 @@ impl<C: NodeClient + 'static> Payments<C> {
         }
         if !self.child_indices_reconciled.load(Ordering::Acquire) {
             // Keep finder allocation and cache invalidation under the same lock.
-            let mut finder = self.finder.lock().unwrap_or_else(|e| e.into_inner());
+            let mut finder = self.finder.lock();
             self.with_backend(|backend| {
                 Self::require_refreshed_tip(backend, &tip)?;
                 let floors = Self::reconcile_child_indices(backend)?;
@@ -639,10 +629,7 @@ impl<C: NodeClient + 'static> Payments<C> {
                     self.clear_intent()?;
                 }
                 if entry.confirmed {
-                    self.missing_since
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .remove(&id);
+                    self.missing_since.lock().remove(&id);
                     return Ok(());
                 }
                 if let Some(tx) = self.recover_signed_transaction(&mut entry)? {
@@ -682,17 +669,11 @@ impl<C: NodeClient + 'static> Payments<C> {
                                 return Ok(Check::Invalidated(unspent));
                             }
                             if !missing_input {
-                                self.missing_since
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner())
-                                    .remove(&id);
+                                self.missing_since.lock().remove(&id);
                                 return Ok(Check::Transient);
                             }
                             let first_missing = {
-                                let mut map = self
-                                    .missing_since
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner());
+                                let mut map = self.missing_since.lock();
                                 let since = map.entry(id).or_insert(tip_before.0);
                                 if tip_before.0 < *since {
                                     *since = tip_before.0;
@@ -707,17 +688,11 @@ impl<C: NodeClient + 'static> Payments<C> {
                         })();
                         match check {
                             Ok(Check::Confirmed) => {
-                                self.missing_since
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner())
-                                    .remove(&id);
+                                self.missing_since.lock().remove(&id);
                                 return Ok(());
                             }
                             Ok(Check::Invalidated(unspent)) => {
-                                self.missing_since
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner())
-                                    .remove(&id);
+                                self.missing_since.lock().remove(&id);
                                 log::warn!(
                                     "withdrawal {id}: transaction is expired or its inputs were spent past safe depth; stopping rebroadcast"
                                 );
@@ -740,10 +715,7 @@ impl<C: NodeClient + 'static> Payments<C> {
                             }
                         }
                     }
-                    self.missing_since
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .remove(&id);
+                    self.missing_since.lock().remove(&id);
                 }
                 Ok(())
             })();

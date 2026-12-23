@@ -11,13 +11,7 @@ use super::test_support::TestNetwork as Link;
 impl Link {
     fn connect_nodes(&mut self, target: &Arc<Mutex<Node>>, donor: &Arc<Mutex<Node>>) {
         let address = self.start(donor.clone(), [127, 0, 0, 1]);
-        lock(target)
-            .unwrap()
-            .peers
-            .write()
-            .unwrap()
-            .seed(address)
-            .unwrap();
+        target.lock().peers.write().seed(address).unwrap();
         self.start(target.clone(), [127, 0, 0, 1]);
     }
 }
@@ -59,10 +53,7 @@ fn a_cold_node_follows_a_moving_branch_from_an_independent_root() {
     let stamp = chain.genesis().timestamp.timestamp() + 60;
     let (incumbent, _) = tests::share_at(&mut other, &other_signer, &other_wallet, Some(stamp));
     synchronize_over_loopback(other, &target, incumbent);
-    assert_eq!(
-        lock(&target).unwrap().parent().unwrap(),
-        Parent::Receipt(incumbent)
-    );
+    assert_eq!(target.lock().parent().unwrap(), Parent::Receipt(incumbent));
 
     // Mine the branch up front and advertise progressively newer tips
     // while the receiver is acquiring it.
@@ -92,7 +83,7 @@ fn a_cold_node_follows_a_moving_branch_from_an_independent_root() {
     let published = donor.published.clone();
     let heads_wake = donor.heads_wake.clone();
     let advertise = |tip| {
-        let mut snapshot = published.write().unwrap();
+        let mut snapshot = published.write();
         snapshot.heads = vec![tip];
         drop(snapshot);
         heads_wake.notify_waiters();
@@ -103,8 +94,8 @@ fn a_cold_node_follows_a_moving_branch_from_an_independent_root() {
     link.connect_nodes(&target, &donor);
     let wait_core = |tip| {
         let deadline = Instant::now() + Duration::from_secs(60);
-        while lock(&target)
-            .unwrap()
+        while target
+            .lock()
             .store
             .byte_length(Key::new(Kind::Core, tip))
             .is_err()
@@ -121,7 +112,7 @@ fn a_cold_node_follows_a_moving_branch_from_an_independent_root() {
     wait_core(middle_advertised);
     advertise(tip);
     synchronize(&target, tip);
-    let mut target = lock(&target).unwrap();
+    let mut target = target.lock();
     assert_eq!(target.parent().unwrap(), Parent::Receipt(tip));
     assert_eq!(
         target
@@ -198,8 +189,7 @@ fn cold_join_losing_shares_without_transaction_objects() {
     for transaction in [Transaction::empty(), spend] {
         let inputs = transaction.inputs().len();
         let mut template =
-            tests::prepare_template(&mut lock(&donor).unwrap(), &signer, &wallet, transaction)
-                .unwrap();
+            tests::prepare_template(&mut donor.lock(), &signer, &wallet, transaction).unwrap();
         assert_eq!(template.block.inputs().len(), inputs);
         let (id, _) = tests::mine_losing_template(&mut template);
         let submitted = solutions
@@ -219,7 +209,7 @@ fn cold_join_losing_shares_without_transaction_objects() {
     assert_eq!(transactions.len(), 2);
     let tip = tip.unwrap();
     let (anchor, expected_payout, expected_keys) = {
-        let donor = lock(&donor).unwrap();
+        let donor = donor.lock();
         for &id in &transactions {
             assert_no_transaction(&donor.store, id);
         }
@@ -248,7 +238,7 @@ fn cold_join_losing_shares_without_transaction_objects() {
     synchronize(&target, tip);
 
     {
-        let target = lock(&target).unwrap();
+        let target = target.lock();
         assert_eq!(target.parent().unwrap(), Parent::Receipt(tip));
         assert_eq!(
             target
@@ -282,7 +272,7 @@ fn cold_join_losing_shares_without_transaction_objects() {
     )
     .unwrap();
     let (winner_tip, winner_template) = {
-        let mut donor = lock(&donor).unwrap();
+        let mut donor = donor.lock();
         let mut template =
             tests::prepare_template(&mut donor, &signer, &wallet, winner_spend).unwrap();
         let (id, _) = tests::mine_winning_template(&mut template);
@@ -292,7 +282,7 @@ fn cold_join_losing_shares_without_transaction_objects() {
     let winner = winner_template.block.hash();
     let winner_transaction = Key::new(Kind::Transaction, winner_template.job.transaction_only);
     {
-        let target = lock(&target).unwrap();
+        let target = target.lock();
         assert!(!target.chain.block_exists(winner).unwrap());
         assert!(matches!(
             target.store.byte_length(winner_transaction),
@@ -313,7 +303,7 @@ fn cold_join_losing_shares_without_transaction_objects() {
 
     let deadline = Instant::now() + Duration::from_secs(60);
     while {
-        let target = lock(&target).unwrap();
+        let target = target.lock();
         !(target.knows_head(winner_tip) && target.chain.head_header().unwrap().hash() == winner)
     } {
         assert!(
@@ -322,7 +312,7 @@ fn cold_join_losing_shares_without_transaction_objects() {
         );
         thread::sleep(Duration::from_millis(10));
     }
-    let target = lock(&target).unwrap();
+    let target = target.lock();
     assert_eq!(target.selected_tip(), Some(winner_tip));
     assert!(target.store.byte_length(winner_transaction).is_ok());
     for id in transactions {
@@ -370,9 +360,9 @@ fn cold_join_losing_shares_without_transaction_objects() {
 
 fn synchronize(target: &Arc<Mutex<Node>>, tip: Id) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !lock(target).unwrap().knows_head(tip) {
+    while !target.lock().knows_head(tip) {
         if Instant::now() >= deadline {
-            let guard = lock(target).unwrap();
+            let guard = target.lock();
             panic!(
                 "partition synchronization timed out for tip {} selected {:?} acquisitions {:?}",
                 crate::objects::hex(&tip),
@@ -478,49 +468,37 @@ fn partition_heals_to_stronger_branch_over_transport_and_survives_restart_collec
         let mut link = Link::new();
         link.connect_nodes(&weak, &strong);
         synchronize(&weak, common);
-        assert_eq!(
-            lock(&weak).unwrap().parent().unwrap(),
-            Parent::Receipt(common)
-        );
+        assert_eq!(weak.lock().parent().unwrap(), Parent::Receipt(common));
     }
 
-    let weak_tip = share(&mut lock(&weak).unwrap());
-    let strong_first = share(&mut lock(&strong).unwrap());
+    let weak_tip = share(&mut weak.lock());
+    let strong_first = share(&mut strong.lock());
     assert_ne!(weak_tip, strong_first);
 
     // Both pool nodes follow the same advancing Grin chain while their pool
     // branches remain disconnected. Native P2P healing is outside this test.
     let block = {
-        let node = lock(&strong).unwrap();
+        let node = strong.lock();
         crate::node::tests::native_block(&node, &chain.head_header().unwrap(), 95_001)
     };
     chain
         .process_block(block, grin_chain::Options::MINE)
         .unwrap();
-    recover(&mut lock(&weak).unwrap());
-    let strong_tip = share(&mut lock(&strong).unwrap());
-    assert_eq!(
-        lock(&weak).unwrap().parent().unwrap(),
-        Parent::Receipt(weak_tip)
-    );
-    assert!(!lock(&weak).unwrap().knows_head(strong_tip));
-    assert!(!lock(&strong).unwrap().knows_head(weak_tip));
+    recover(&mut weak.lock());
+    let strong_tip = share(&mut strong.lock());
+    assert_eq!(weak.lock().parent().unwrap(), Parent::Receipt(weak_tip));
+    assert!(!weak.lock().knows_head(strong_tip));
+    assert!(!strong.lock().knows_head(weak_tip));
 
     {
         let mut link = Link::new();
         link.connect_nodes(&weak, &strong);
         synchronize(&weak, strong_tip);
-        assert_eq!(
-            lock(&weak).unwrap().parent().unwrap(),
-            Parent::Receipt(strong_tip)
-        );
-        assert_eq!(
-            lock(&strong).unwrap().parent().unwrap(),
-            Parent::Receipt(strong_tip)
-        );
+        assert_eq!(weak.lock().parent().unwrap(), Parent::Receipt(strong_tip));
+        assert_eq!(strong.lock().parent().unwrap(), Parent::Receipt(strong_tip));
     }
 
-    let weak = Arc::try_unwrap(weak).ok().unwrap().into_inner().unwrap();
+    let weak = Arc::try_unwrap(weak).ok().unwrap().into_inner();
     drop(weak);
     let reopen = || {
         Node::start(

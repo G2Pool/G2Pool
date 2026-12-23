@@ -1,12 +1,13 @@
 use super::peers;
 use crate::{Error, Result};
-use rand::seq::SliceRandom;
+use grin_util::RwLock;
+use rand::{seq::SliceRandom, Rng};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     net::{IpAddr, SocketAddr},
     str::FromStr,
-    sync::{Arc, RwLock},
+    sync::Arc,
     time::Duration,
 };
 
@@ -122,7 +123,7 @@ pub(crate) fn validate(
 }
 
 fn underconnected_interval() -> Duration {
-    Duration::from_secs(rand::random_range(300..=450))
+    Duration::from_secs(rand::thread_rng().gen_range(300..=450))
 }
 
 pub(crate) async fn maintain_async(
@@ -134,8 +135,9 @@ pub(crate) async fn maintain_async(
     sync_wake: Arc<Notify>,
 ) -> Result<()> {
     let refresh = async {
-        if book.read().unwrap_or_else(|e| e.into_inner()).has_verified() {
-            tokio::time::sleep(Duration::from_secs(rand::random_range(10..=20))).await;
+        if book.read().has_verified() {
+            let delay = Duration::from_secs(rand::thread_rng().gen_range(10..=20));
+            tokio::time::sleep(delay).await;
         }
         let mut next_underconnected = Instant::now() + underconnected_interval();
         loop {
@@ -148,21 +150,13 @@ pub(crate) async fn maintain_async(
                 }
                 wake.await;
             }
-            let verified = verified_outbound
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .len();
+            let verified = verified_outbound.read().len();
             if verified == 0
                 || (verified < super::OUTBOUND_PEERS / 2 && Instant::now() >= next_underconnected)
             {
-                names.shuffle(&mut rand::rng());
+                names.shuffle(&mut rand::thread_rng());
                 for (host, port) in &names {
-                    if verified_outbound
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .len()
-                        >= super::OUTBOUND_PEERS / 2
-                    {
+                    if verified_outbound.read().len() >= super::OUTBOUND_PEERS / 2 {
                         break;
                     }
                     match tokio::time::timeout(
@@ -173,8 +167,8 @@ pub(crate) async fn maintain_async(
                     {
                         Ok(Ok(addresses)) => {
                             let mut addresses: Vec<_> = addresses.collect();
-                            addresses.shuffle(&mut rand::rng());
-                            let mut book = book.write().unwrap_or_else(|e| e.into_inner());
+                            addresses.shuffle(&mut rand::thread_rng());
+                            let mut book = book.write();
                             addresses.retain(|address| !book.contains(*address));
                             for address in addresses {
                                 book.learn_dns(address);
@@ -185,7 +179,8 @@ pub(crate) async fn maintain_async(
                 }
                 next_underconnected = Instant::now() + underconnected_interval();
             }
-            tokio::time::sleep(Duration::from_secs(rand::random_range(45..=75))).await;
+            let delay = Duration::from_secs(rand::thread_rng().gen_range(45..=75));
+            tokio::time::sleep(delay).await;
         }
     };
     tokio::select! {

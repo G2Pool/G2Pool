@@ -11,6 +11,7 @@ use crate::{
     },
     node::Node,
     objects::hex,
+    secure_file::create_private_dir,
     storage::{StorageLimits, Store},
     wallet::payments::{load_passphrase, DirectNodeClient, Payments},
     Error, Result,
@@ -21,15 +22,14 @@ use grin_core::{
     global::{self, ChainTypes},
 };
 use grin_servers::{Server, ServerConfig};
-use grin_util::ZeroingString;
+use grin_util::{Mutex, ZeroingString};
 use std::io::IsTerminal;
 use std::{
-    fs,
     net::{IpAddr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     thread,
     time::{Duration, Instant},
@@ -374,16 +374,16 @@ async fn maintain(
     let (critical, native_sync, heads_wake, acquisition_wake) = {
         let node = node.clone();
         tokio::task::spawn_blocking(move || {
-            let node = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
-            Ok::<_, Error>((
+            let node = node.lock();
+            (
                 node.critical.clone(),
                 node.native_sync.clone(),
                 node.heads_wake.clone(),
                 node.acquisition_wake.clone(),
-            ))
+            )
         })
         .await
-        .map_err(|_| Error::Invalid("recovery initialization panicked"))??
+        .map_err(|_| Error::Invalid("recovery initialization panicked"))?
     };
     let mut recovery_retry = Some(Instant::now());
     let mut acquisition_retry = Some(Instant::now());
@@ -398,15 +398,10 @@ async fn maintain(
         let now = Instant::now();
         if woke_heads || recovery_retry.is_some_and(|retry| now >= retry) {
             let result = (|| -> Result<Option<bool>> {
-                let critical_guard = match critical.try_lock() {
-                    Ok(guard) => guard,
-                    Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
-                    Err(_) => return Err(Error::Invalid("critical validation poisoned")),
+                let Some(critical_guard) = critical.try_lock() else {
+                    return Ok(None);
                 };
-                let turn = node
-                    .lock()
-                    .map_err(|_| Error::Invalid("node poisoned"))?
-                    .prepare_pending_head()?;
+                let turn = node.lock().prepare_pending_head()?;
                 let Some(turn) = turn else {
                     return Ok(Some(false));
                 };
@@ -419,9 +414,7 @@ async fn maintain(
                 if let Some((chain, block)) = ready {
                     crate::mining::submission::submit_journaled_winner(&chain, block);
                 }
-                node.lock()
-                    .map_err(|_| Error::Invalid("node poisoned"))?
-                    .finish_turn(turn, outcome)?;
+                node.lock().finish_turn(turn, outcome)?;
                 Ok(Some(progressed))
             })();
             recovery_retry = match result {
@@ -436,7 +429,6 @@ async fn maintain(
                 Ok(Some(false)) | Err(Error::View) => {
                     reporting.condition("Pool recovery", None);
                     node.lock()
-                        .map_err(|_| Error::Invalid("node poisoned"))?
                         .has_pending_heads()
                         .then(|| Instant::now() + Duration::from_secs(1))
                 }
@@ -459,10 +451,7 @@ async fn maintain(
             && !stop.load(Ordering::Acquire)
         {
             let result = (|| -> Result<bool> {
-                let turn = node
-                    .lock()
-                    .map_err(|_| Error::Invalid("node poisoned"))?
-                    .prepare_acquisition_continuation()?;
+                let turn = node.lock().prepare_acquisition_continuation()?;
                 let Some(turn) = turn else {
                     return Ok(false);
                 };
@@ -473,7 +462,6 @@ async fn maintain(
                     crate::mining::submission::submit_journaled_winner(&chain, block);
                 }
                 node.lock()
-                    .map_err(|_| Error::Invalid("node poisoned"))?
                     .finish_turn(turn, outcome)
                     .map(|_| progressed)
             })();
@@ -482,12 +470,10 @@ async fn maintain(
                 Ok(false) => {
                     acquisition_retry = node
                         .lock()
-                        .map_err(|_| Error::Invalid("node poisoned"))?
                         .next_acquisition_retry()
                         .map(|retry| retry.max(Instant::now() + Duration::from_millis(200)));
                 }
                 Err(Error::Cancelled) if stop.load(Ordering::Acquire) => return Ok(None),
-                Err(error @ Error::Invalid("node poisoned")) => return Err(error),
                 Err(error) => {
                     if !preparation_deferred(&error) {
                         log::warn!("pool acquisition continuation: {error}");
@@ -542,20 +528,18 @@ async fn maintain(
                 let (store, keep) = {
                     // Publication holds the node lock while it registers a job.
                     // Take the live job roots under that same lock.
-                    let mut guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+                    let mut guard = node.lock();
                     let job_roots = mining.job_roots()?;
                     guard.prepare_collect(&job_roots)?
                 };
                 let plan = store.plan_collect(&keep, collect_now)?;
                 let removed = store.apply_collect(plan, collect_now, |commit| {
-                    let guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+                    let guard = node.lock();
                     let job_roots = mining.job_roots()?;
                     let roots = guard.live_collection_roots(&job_roots)?;
                     commit(&roots)
                 })?;
-                node.lock()
-                    .map_err(|_| Error::Invalid("node poisoned"))?
-                    .finish_collect()?;
+                node.lock().finish_collect()?;
                 Ok(removed)
             })();
             let finished = Instant::now();
@@ -629,10 +613,7 @@ async fn maintain(
 }
 
 fn persist_peer_book(book: &SharedBook) -> Result<()> {
-    let snapshot = book
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .snapshot_for_persist()?;
+    let snapshot = book.read().snapshot_for_persist()?;
     if let Some((store, bytes)) = snapshot {
         store.write_peers(&bytes)?;
     }
@@ -754,13 +735,22 @@ impl Drop for Runtime {
 
 pub fn run(config: Config, interactive: bool) -> Result<()> {
     config.validate_listeners()?;
-    let interactive =
+    let interactive_tty =
         interactive && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    #[cfg(feature = "tui")]
+    let interactive = interactive_tty;
+    #[cfg(not(feature = "tui"))]
+    let (tui_requested, interactive) = (interactive_tty, false);
     let reporting = Arc::new(crate::status::reporting::Reporting::new(interactive)?);
+    #[cfg(not(feature = "tui"))]
+    if tui_requested {
+        log::info!("built without tui feature; running headless");
+    }
     let (shutdown, stop_rx) = Shutdown::new();
     let signal = shutdown.clone();
     ctrlc::set_handler(move || signal.request()).map_err(|_| Error::Invalid("signal handler"))?;
     global::set_local_chain_type(config.network);
+    #[cfg(feature = "tui")]
     if interactive {
         struct ShutdownOnDrop<'a>(&'a Shutdown);
         impl Drop for ShutdownOnDrop<'_> {
@@ -798,18 +788,6 @@ fn check_tcp_bind(address: SocketAddr, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn create_private_dir(path: &Path) -> Result<()> {
-    let mut directories = fs::DirBuilder::new();
-    directories.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directories.mode(0o700);
-    }
-    directories.create(path)?;
-    Ok(())
-}
-
 fn run_node(
     config: &Config,
     reporting: Arc<crate::status::reporting::Reporting>,
@@ -826,7 +804,7 @@ fn run_node(
         let result = run_services(config, reporting.clone(), &mut runtime, stop_rx).await;
         (result, runtime.finish().await)
     });
-    *reporting.sources.write().unwrap_or_else(|e| e.into_inner()) = None;
+    *reporting.sources.write() = None;
     services.shutdown_timeout(Duration::from_secs(5));
     let native_result = runtime.finish_native();
     let service_failed = result?;
@@ -998,7 +976,7 @@ async fn run_services(
         false,
         &fixed_seeds,
     )?;
-    *node.peers.write().unwrap_or_else(|e| e.into_inner()) = book;
+    *node.peers.write() = book;
     log::info!(
         "pool={} pool-id={} account={}",
         pool.name,
@@ -1028,10 +1006,7 @@ async fn run_services(
             .server
             .as_ref()
             .ok_or(Error::Invalid("native server stopped"))?,
-        node.lock()
-            .map_err(|_| Error::Invalid("node poisoned"))?
-            .profile
-            .pool_id,
+        node.lock().profile.pool_id,
         stop.clone(),
     )
     .map_err(|error| Error::NativeUnavailable(format!("wallet service: {error}")))?;
@@ -1043,7 +1018,7 @@ async fn run_services(
         move || native_peers.iter().connected().count()
     })?);
     let (status, published) = {
-        let guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+        let guard = node.lock();
         (
             crate::status::runtime::Status::new(
                 &guard,
@@ -1088,7 +1063,7 @@ async fn run_services(
         wallet: payment_worker,
         mining: mining.clone(),
     };
-    *reporting.sources.write().unwrap_or_else(|e| e.into_inner()) = Some(sources);
+    *reporting.sources.write() = Some(sources);
 
     runtime.async_workers.extend(crate::network::start_bound_on(
         &handle,
@@ -1165,11 +1140,7 @@ async fn run_services(
                 }
                 Ok(None) => prep.finish_ok(false, refresh_interval, now),
                 Err(Error::View) => {
-                    let current_revision = published
-                        .read()
-                        .map_err(|_| Error::Invalid("publication snapshot poisoned"))?
-                        .revision
-                        .clone();
+                    let current_revision = published.read().revision.clone();
                     prep.finish_view_error(&current_revision, head, now);
                 }
                 Err(Error::Cancelled) if stop.load(Ordering::Acquire) => break,
@@ -1186,9 +1157,7 @@ async fn run_services(
             if let Some(mining_head) = mining_head {
                 let now = Instant::now();
                 let (recovering, heads, revision, validation_anchor, current) = {
-                    let snapshot = published
-                        .read()
-                        .map_err(|_| Error::Invalid("publication snapshot poisoned"))?;
+                    let snapshot = published.read();
                     let current = if snapshot.recovering || now >= prep.next_job_refresh {
                         None
                     } else {
@@ -1271,9 +1240,7 @@ async fn run_services(
                             else {
                                 return Ok(None);
                             };
-                            let mut guard = node
-                                .lock()
-                                .map_err(|_| Error::Invalid("node poisoned"))?;
+                            let mut guard = node.lock();
                             let template = prepared.finish(&mut guard)?;
                             mining.publish(template).map(Some)
                         });

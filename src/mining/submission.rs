@@ -11,9 +11,10 @@ use grin_core::{
     core::{hash::Hashed, Block, BlockHeader},
     pow::Proof,
 };
+use grin_util::Mutex;
 use std::{
     collections::BTreeSet,
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{atomic::Ordering, Arc},
 };
 
 pub(super) struct VerifiedProof<'a> {
@@ -213,9 +214,7 @@ impl Store {
             let saved = self.save_local(template, &block, pool_share);
             match &saved {
                 Ok((_, keys)) if !keys.is_empty() => {
-                    node.lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .wake_waiting_keys(keys.iter().copied());
+                    node.lock().wake_waiting_keys(keys.iter().copied());
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -228,10 +227,7 @@ impl Store {
         };
         let native = native.map_err(|error| {
             if saved {
-                node.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .heads_wake
-                    .notify_waiters();
+                node.lock().heads_wake.notify_waiters();
             }
             Error::NativeUnavailable(error.to_string())
         })?;
@@ -256,10 +252,7 @@ impl Store {
                         "native solution {solution} accepted; pool accounting failed: {error}"
                     );
                     if saved {
-                        node.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .heads_wake
-                            .notify_waiters();
+                        node.lock().heads_wake.notify_waiters();
                     }
                     return Ok((submitted, block_found));
                 }
@@ -268,17 +261,14 @@ impl Store {
         if saved {
             if let Err(error) = self.finish_solution(id) {
                 log::error!("could not clear native solution {solution} from the journal: {error}");
-                node.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .heads_wake
-                    .notify_waiters();
+                node.lock().heads_wake.notify_waiters();
             }
         }
         Ok((submitted, block_found))
     }
     pub(crate) fn replay_solutions(&self, node: &Arc<Mutex<Node>>) -> Result<()> {
         let (chain, cancel) = {
-            let node = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+            let node = node.lock();
             (node.chain.clone(), node.cancel.clone())
         };
         let mut pending_error = None;
@@ -330,7 +320,7 @@ impl Store {
                 Err(Error::View) => {
                     let parent_height = header.height.saturating_sub(1);
                     let parent_hash = native::hash_bytes(header.prev_hash);
-                    let guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+                    let guard = node.lock();
                     let view = guard.view()?;
                     if parent_height <= view.head.height {
                         match view.body_header(parent_height) {
@@ -463,18 +453,12 @@ pub(crate) fn material(template: &Template, header: &BlockHeader) -> Result<Vec<
 fn account(node: &Arc<Mutex<Node>>, id: Id, objects: Vec<Object>) -> Result<()> {
     use crate::consensus::EvaluationProgress;
 
-    let critical = node
-        .lock()
-        .map_err(|_| Error::Invalid("node poisoned"))?
-        .critical
-        .clone();
+    let critical = node.lock().critical.clone();
     let mut objects = Some(objects);
     loop {
-        let critical_guard = critical
-            .lock()
-            .map_err(|_| Error::Invalid("critical validation poisoned"))?;
+        let critical_guard = critical.lock();
         let recovery = {
-            let mut guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+            let mut guard = node.lock();
             guard.ensure_view()?;
             match guard.parent() {
                 Ok(_) => None,
@@ -487,7 +471,7 @@ fn account(node: &Arc<Mutex<Node>>, id: Id, objects: Vec<Object>) -> Result<()> 
         if let Some(turn) = recovery {
             let (turn, outcome) = turn.run();
             let progressed = turn.progressed(&outcome);
-            let mut guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+            let mut guard = node.lock();
             guard.finish_turn(turn, outcome)?;
             if !progressed && guard.parent().is_err() {
                 return Err(Error::View);
@@ -498,17 +482,14 @@ fn account(node: &Arc<Mutex<Node>>, id: Id, objects: Vec<Object>) -> Result<()> 
         if let Some(objects) = objects.take() {
             let stage = node
                 .lock()
-                .map_err(|_| Error::Invalid("node poisoned"))?
                 .prepare_staging(objects, crate::node::StageOrigin::Local)?
                 .ok_or(Error::Cancelled)?;
             let checked = stage.run()?;
-            node.lock()
-                .map_err(|_| Error::Invalid("node poisoned"))?
-                .finish_stage(checked)?;
+            node.lock().finish_stage(checked)?;
         }
 
         let turn = {
-            let mut guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+            let mut guard = node.lock();
             if guard.cancel.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
@@ -526,11 +507,7 @@ fn account(node: &Arc<Mutex<Node>>, id: Id, objects: Vec<Object>) -> Result<()> 
             }
         };
         let (turn, outcome) = turn.run();
-        match node
-            .lock()
-            .map_err(|_| Error::Invalid("node poisoned"))?
-            .finish_turn(turn, outcome)?
-        {
+        match node.lock().finish_turn(turn, outcome)? {
             EvaluationProgress::Known | EvaluationProgress::Ready(_) => return Ok(()),
             EvaluationProgress::Pending => {}
             EvaluationProgress::Missing(key) => return Err(Error::Unavailable(key)),

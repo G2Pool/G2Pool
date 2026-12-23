@@ -117,7 +117,7 @@ fn remote_native_winner_is_journaled_before_view_fencing() {
     assert_eq!(solutions.pending_solutions().unwrap(), vec![id]);
     let target = Arc::new(Mutex::new(target));
     solutions.replay_solutions(&target).unwrap();
-    assert!(target.lock().unwrap().chain.get_block(&hash).is_ok());
+    assert!(target.lock().chain.get_block(&hash).is_ok());
     assert!(solutions.pending_solutions().unwrap().is_empty());
 }
 
@@ -204,7 +204,6 @@ fn pending_solution_retains_dependencies_through_collection_and_restart() {
     assert!(solutions.solution_keys_for_test(id).unwrap().is_none());
     assert!(node
         .lock()
-        .unwrap()
         .store
         .heads()
         .unwrap()
@@ -242,7 +241,6 @@ fn corrupt_solution_material_keeps_the_journal_entry_for_replay() {
         assert_eq!(solutions.solution(id).unwrap().unwrap(), original);
         assert!(node
             .lock()
-            .unwrap()
             .chain
             .get_block(&template.block.hash())
             .is_ok());
@@ -276,13 +274,12 @@ fn rejected_pool_accounting_removes_entry_and_does_not_block_a_valid_saved_winne
     let node = Arc::new(Mutex::new(node));
     solutions.replay_solutions(&node).unwrap();
     assert!(solutions.pending_solutions().unwrap().is_empty());
-    assert!(node.lock().unwrap().chain.get_block(&bad_hash).is_ok());
+    assert!(node.lock().chain.get_block(&bad_hash).is_ok());
     for id in [good_id, bad_id] {
         assert!(solutions.solution_keys_for_test(id).unwrap().is_none());
     }
     assert!(node
         .lock()
-        .unwrap()
         .store
         .heads()
         .unwrap()

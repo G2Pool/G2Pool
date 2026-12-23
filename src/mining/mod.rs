@@ -1,5 +1,5 @@
 pub mod stratum;
-pub mod submission;
+pub(crate) mod submission;
 use crate::{
     codec::*,
     consensus::{Facts, Validator},
@@ -18,12 +18,12 @@ use grin_core::{
     },
     pow::{Proof, ProofOfWork},
 };
-use grin_util::secp::pedersen::Commitment;
+use grin_util::{secp::pedersen::Commitment, Mutex};
 use std::{
     collections::BTreeSet,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -175,7 +175,7 @@ impl NodeAccess<'_> {
     fn with<T>(&mut self, f: impl FnOnce(&mut Node) -> Result<T>) -> Result<T> {
         match self {
             Self::Mutex(node) => {
-                let mut node = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+                let mut node = node.lock();
                 f(&mut node)
             }
             #[cfg(test)]
@@ -218,9 +218,7 @@ fn prepare_catalogue<C: grin_wallet_libwallet::NodeClient + 'static>(
             return Err(Error::Cancelled);
         }
         {
-            let snapshot = published
-                .read()
-                .map_err(|_| Error::Invalid("publication snapshot poisoned"))?;
+            let snapshot = published.read();
             if snapshot.validation_anchor.as_ref() == Some(&anchor)
                 && snapshot
                     .wallet_catalogue_history
@@ -331,12 +329,7 @@ fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        if native_sync.is_syncing()
-            || !published
-                .read()
-                .map_err(|_| Error::Invalid("publication snapshot poisoned"))?
-                .selects(&revision)
-        {
+        if native_sync.is_syncing() || !published.read().selects(&revision) {
             return Err(Error::View);
         }
         Ok(())

@@ -44,7 +44,7 @@ fn evicted_acquisition_cannot_stage_a_late_download_reply() {
         Err(Error::Cancelled)
     ));
     assert!(matches!(
-        lock(&node).unwrap().store.read(key),
+        node.lock().store.read(key),
         Err(Error::Unavailable(_))
     ));
 }

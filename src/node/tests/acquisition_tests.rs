@@ -71,7 +71,7 @@ fn authenticated_acquisition_completes_offline_after_last_dependency_arrives() {
     } else {
         (append, finder)
     };
-    assert!(target.published.read().unwrap().heads.is_empty());
+    assert!(target.published.read().heads.is_empty());
     assert!(
         matches!(target.prepare_peer_turn(tip).unwrap(), PeerTurn::Fetch(key)
         if key == first_dep.key)
@@ -138,7 +138,7 @@ fn authenticated_acquisition_completes_offline_after_last_dependency_arrives() {
         }
     }
     assert_eq!(target.parent().unwrap(), Parent::Receipt(tip));
-    assert_eq!(target.published.read().unwrap().heads, vec![tip]);
+    assert_eq!(target.published.read().heads, vec![tip]);
     assert!(matches!(
         target.prepare_peer_turn(tip).unwrap(),
         PeerTurn::Idle
@@ -312,7 +312,7 @@ fn expired_download_cannot_restart_or_attach_to_a_replaced_acquisition() {
     assert!(target.active_acquisition_pins().is_empty());
     drop(request);
     acquire(&source, &mut target, tip);
-    assert!(target.published.read().unwrap().heads.contains(&tip));
+    assert!(target.published.read().heads.contains(&tip));
     assert!(matches!(
         target.reserve_download(
             tip,
@@ -379,7 +379,7 @@ fn stalled_headers_cannot_fence_local_accounting_or_recovery() {
     let _second = node.peer_work.acquire().unwrap();
     let solutions = node.store.clone();
     let chain = node.chain.clone();
-    let node = Arc::new(std::sync::Mutex::new(node));
+    let node = Arc::new(grin_util::Mutex::new(node));
     let result = solutions
         .submit(
             &chain,
@@ -390,7 +390,7 @@ fn stalled_headers_cannot_fence_local_accounting_or_recovery() {
         )
         .unwrap();
     assert!(result.native_accepted && result.pool_accepted);
-    let mut node = node.lock().unwrap();
+    let mut node = node.lock();
     assert!(matches!(
         node.check_download(stalled[0], &request),
         Err(Error::Cancelled)
