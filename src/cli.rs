@@ -70,12 +70,12 @@ pub(crate) fn config(matches: &ArgMatches) -> crate::Result<daemon::Config> {
     );
     config.grin_api = matches.get_one::<SocketAddr>("grin-api-listen").copied();
     config.pool_api = matches.get_one::<SocketAddr>("pool-api-listen").copied();
+    if let Some(&max_inbound) = matches.get_one::<usize>("pool-max-inbound") {
+        config.max_inbound = max_inbound;
+    }
     config.validate_listeners()?;
     if let Some(seeds) = matches.get_many::<Seed>("pool-seed") {
         config.pool_seeds.extend(seeds.cloned());
-    }
-    if let Some(&max_inbound) = matches.get_one::<usize>("pool-max-inbound") {
-        config.max_inbound = max_inbound;
     }
     if let Some(gib) = matches.get_one::<u32>("pool-database-gib") {
         config.storage.bytes = u64::from(*gib) << 30;
@@ -102,6 +102,18 @@ fn validate_daemon_options(matches: &ArgMatches) -> Result<()> {
     {
         return Err(Error::Invalid(
             "daemon options apply only when starting the daemon",
+        ));
+    }
+    let passphrase_allowed = match matches.subcommand() {
+        None => true,
+        Some(("wallet", args)) => matches!(args.subcommand_name(), Some("mnemonic" | "restore")),
+        _ => false,
+    };
+    if matches.value_source("wallet-passphrase-file") == Some(ValueSource::CommandLine)
+        && !passphrase_allowed
+    {
+        return Err(Error::Invalid(
+            "--wallet-passphrase-file applies only to the daemon, wallet mnemonic, and wallet restore",
         ));
     }
     Ok(())

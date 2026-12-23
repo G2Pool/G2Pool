@@ -238,6 +238,42 @@ fn prepare_catalogue<C: grin_wallet_libwallet::NodeClient + 'static>(
     Ok((registration, freshness))
 }
 
+fn publish_catalogue<C: grin_wallet_libwallet::NodeClient + 'static>(
+    node: &mut Node,
+    payments: &crate::wallet::payments::Payments<C>,
+    registration: &CataloguePlan,
+    freshness: &CatalogueFreshness,
+) -> Result<(WalletCatalogue, Revision, bool)> {
+    let catalogue: WalletCatalogue = decode(&registration.bytes)?;
+    node.ensure_view()?;
+    let view = node.view()?;
+    let revision = node.revision()?;
+    // Wallet proofs only need the native state and previous registration.
+    // Commit them before choosing a sharechain parent.
+    if catalogue.birth != view.head
+        || catalogue.pool_id != view.profile.pool_id
+        || node.store.wallet_catalogue()? != registration.previous
+        || freshness.invalidated_by(&node.wallet_catalogue_history(catalogue.owner, &view.head))
+    {
+        return Err(Error::View);
+    }
+    let revision_is_current = view.head == revision.anchor;
+    view.anchor(&catalogue.birth)?;
+    view.check()?;
+    if node.cancel.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    if registration.previous.as_deref() != Some(registration.bytes.as_slice())
+        || payments.catalogue_recovery_pending()
+        || registration.derivation_floor.is_some()
+    {
+        node.store.publish_wallet_catalogue(registration)?;
+        payments.pending_catalogue.store(false, Ordering::Release);
+        node.wake_waiting_keys(registration.objects.iter().map(|object| object.key));
+    }
+    Ok((catalogue, revision, revision_is_current))
+}
+
 fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
     mut node: NodeAccess<'_>,
     wallet: &Signer,
@@ -267,33 +303,8 @@ fn prepare_template<C: grin_wallet_libwallet::NodeClient + 'static>(
         facts,
         limits,
     ) = node.with(|node| {
-        let catalogue: WalletCatalogue = decode(&registration.bytes)?;
-        node.ensure_view()?;
-        let view = node.view()?;
-        let revision = node.revision()?;
-        // Wallet proofs only need the native state and previous registration.
-        // Commit them before choosing a sharechain parent.
-        if catalogue.birth != view.head
-            || catalogue.pool_id != view.profile.pool_id
-            || node.store.wallet_catalogue()? != registration.previous
-            || freshness.invalidated_by(&node.wallet_catalogue_history(catalogue.owner, &view.head))
-        {
-            return Err(Error::View);
-        }
-        let revision_is_current = view.head == revision.anchor;
-        view.anchor(&catalogue.birth)?;
-        view.check()?;
-        if node.cancel.load(Ordering::Acquire) {
-            return Err(Error::Cancelled);
-        }
-        if registration.previous.as_deref() != Some(registration.bytes.as_slice())
-            || payments.catalogue_recovery_pending()
-            || registration.derivation_floor.is_some()
-        {
-            node.store.publish_wallet_catalogue(&registration)?;
-            payments.pending_catalogue.store(false, Ordering::Release);
-            node.wake_waiting_keys(registration.objects.iter().map(|object| object.key));
-        }
+        let (catalogue, revision, revision_is_current) =
+            publish_catalogue(node, payments, &registration, &freshness)?;
         if !revision_is_current {
             return Err(Error::View);
         }
@@ -646,6 +657,35 @@ fn finish_block(
 }
 
 impl Template {
+    pub(crate) fn prepare_catalogue_unpublished<
+        C: grin_wallet_libwallet::NodeClient + 'static,
+    >(
+        node: &Mutex<Node>,
+        wallet: &Signer,
+        payments: &crate::wallet::payments::Payments<C>,
+    ) -> Result<()> {
+        let mut access = NodeAccess::Mutex(node);
+        let already_current = access.with(|node| {
+            node.ensure_view()?;
+            let head = node.view()?.head;
+            Ok(node
+                .store
+                .wallet_catalogue()?
+                .as_deref()
+                .map(decode::<WalletCatalogue>)
+                .transpose()?
+                .is_some_and(|registration| registration.birth == head))
+        })?;
+        if already_current {
+            return Ok(());
+        }
+        let (registration, freshness) = prepare_catalogue(&mut access, wallet, payments)?;
+        access.with(|node| {
+            publish_catalogue(node, payments, &registration, &freshness)?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn prepare_unpublished<C: grin_wallet_libwallet::NodeClient + 'static>(
         node: &Mutex<Node>,
         wallet: &Signer,

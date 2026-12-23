@@ -46,7 +46,7 @@ pub(crate) fn normalize(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
-pub(crate) use supervisor::start_on;
+pub(crate) use supervisor::{bind, start_bound_on};
 
 #[derive(Clone, Copy)]
 enum HeadsRefresh {
@@ -294,10 +294,13 @@ fn prepare_peer_request(
         PeerTurn::Validate(turn) => {
             let (mut turn, outcome) = (*turn).run();
             let ready = turn.take_ready_block();
-            // Complete owned validation even if the peer disconnects.
-            let result = lock(node)?.finish_turn(turn, outcome);
+            let relayed = ready.is_some();
             if let Some((chain, block)) = ready {
                 crate::mining::submission::submit_journaled_winner(&chain, block);
+            }
+            // Complete owned validation even if the peer disconnects.
+            let result = lock(node)?.finish_turn(turn, outcome);
+            if relayed {
                 heads_wake.notify_waiters();
             }
             match result {

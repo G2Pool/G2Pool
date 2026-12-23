@@ -43,7 +43,6 @@ const VARDIFF_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) const JOB_RETENTION: Duration = Duration::from_secs(120);
 const MAX_JOBS: usize = 64;
 const CONNECTION_JOB_HISTORY: usize = 64;
-const CREDITED_SHARE_HISTORY: usize = 65_536;
 const MAX_WORKER_NAME_LEN: usize = 64;
 
 #[derive(Clone, Copy, Default)]
@@ -94,6 +93,7 @@ fn estimated_gps(
 struct ShareTotals {
     accepted_pool: u64,
     accepted_local: u64,
+    blocks_found: u64,
     rejected: u64,
     stale: u64,
     work: [WorkBucket; GPS_BUCKETS],
@@ -104,6 +104,7 @@ impl Default for ShareTotals {
         Self {
             accepted_pool: 0,
             accepted_local: 0,
+            blocks_found: 0,
             rejected: 0,
             stale: 0,
             work: [WorkBucket::default(); GPS_BUCKETS],
@@ -112,13 +113,23 @@ impl Default for ShareTotals {
 }
 
 impl ShareTotals {
-    fn accept(&mut self, pool_share: bool, elapsed_secs: u64, difficulty: u64, proof_size: u64) {
-        let counter = if pool_share {
-            &mut self.accepted_pool
-        } else {
-            &mut self.accepted_local
-        };
-        *counter = counter.saturating_add(1);
+    fn accept(
+        &mut self,
+        pool_share: bool,
+        consensus_share: bool,
+        block_found: bool,
+        elapsed_secs: u64,
+        difficulty: u64,
+        proof_size: u64,
+    ) {
+        if pool_share {
+            self.accepted_pool = self.accepted_pool.saturating_add(1);
+        } else if !consensus_share {
+            self.accepted_local = self.accepted_local.saturating_add(1);
+        }
+        if block_found {
+            self.blocks_found = self.blocks_found.saturating_add(1);
+        }
         record_work(&mut self.work, elapsed_secs, difficulty, proof_size);
     }
 
@@ -161,6 +172,7 @@ impl RigTotals {
             reporting_difficulty: self.reporting_difficulty,
             accepted_pool_shares: self.shares.accepted_pool,
             accepted_local_shares: self.shares.accepted_local,
+            blocks_found: self.shares.blocks_found,
             rejected_shares: self.shares.rejected,
             stale_shares: self.shares.stale,
             estimated_gps_5m: estimated_gps(&self.shares.work, now, self.started, GPS_5M),
@@ -253,6 +265,8 @@ impl Telemetry {
         &self,
         rig: Option<&str>,
         pool_share: bool,
+        consensus_share: bool,
+        block_found: bool,
         reporting_difficulty: u64,
         proof_size: u64,
     ) {
@@ -260,6 +274,8 @@ impl Telemetry {
         let now = Instant::now();
         totals.shares.accept(
             pool_share,
+            consensus_share,
+            block_found,
             now.duration_since(self.started).as_secs(),
             reporting_difficulty,
             proof_size,
@@ -267,6 +283,8 @@ impl Telemetry {
         if let Some(rig) = rig.and_then(|name| totals.rigs.get_mut(name)) {
             rig.shares.accept(
                 pool_share,
+                consensus_share,
+                block_found,
                 now.duration_since(rig.started).as_secs(),
                 reporting_difficulty,
                 proof_size,
@@ -301,6 +319,7 @@ impl Telemetry {
             connections: totals.connections,
             accepted_pool_shares: totals.shares.accepted_pool,
             accepted_local_shares: totals.shares.accepted_local,
+            blocks_found: totals.shares.blocks_found,
             rejected_shares: totals.shares.rejected,
             stale_shares: totals.shares.stale,
             estimated_gps_5m: estimated_gps(&totals.shares.work, now, self.started, GPS_5M),
@@ -329,6 +348,7 @@ impl Vardiff {
         }
     }
 
+    #[cfg(test)]
     fn seed(&mut self, difficulty: u64) {
         self.current = difficulty;
     }
@@ -446,7 +466,6 @@ impl<'a> ConnectionState<'a> {
             .or_insert_with(|| RigTotals::new(now));
         rig.connections += 1;
         rig.last_disconnected = None;
-        let difficulty = rig.reporting_difficulty.unwrap_or(1);
         let changed = self.rig.as_ref() != Some(&name);
         if changed && rig.connections == 1 {
             log::info!("Stratum rig '{name}' connected");
@@ -454,13 +473,8 @@ impl<'a> ConnectionState<'a> {
         self.rig = Some(name);
         if changed {
             self.vardiff = Vardiff::new(now);
-            self.vardiff.seed(difficulty);
-            if self
-                .advertised
-                .back()
-                .is_some_and(|job| job.difficulty == difficulty)
-            {
-                rig.reporting_difficulty = Some(difficulty);
+            if let Some(job) = self.advertised.back() {
+                rig.reporting_difficulty = Some(job.difficulty);
             }
         }
     }
@@ -566,16 +580,7 @@ fn request_call(request: &Map<String, Value>) -> Result<(&str, Option<String>)> 
                     .and_then(sanitize_worker_name),
             ))
         }
-        "submit" => Ok((method, None)),
-        "getjobtemplate" | "status" | "keepalive" => {
-            if params.as_object().is_some_and(Map::is_empty)
-                || params.as_array().is_some_and(Vec::is_empty)
-            {
-                Ok((method, None))
-            } else {
-                Err(invalid())
-            }
-        }
+        "submit" | "getjobtemplate" | "status" | "keepalive" => Ok((method, None)),
         _ if params.is_object() || params.is_array() => Ok((method, None)),
         _ => Err(invalid()),
     }
@@ -586,6 +591,7 @@ fn rpc_error(error: &Error) -> Value {
         Error::Invalid("submitted difficulty") => (-32501, "Share rejected due to low difficulty"),
         Error::Invalid(
             "submitted cycle"
+            | "duplicate share"
             | "submit profile"
             | "proof length"
             | "proof order"
@@ -646,6 +652,7 @@ impl Submission {
 }
 pub(crate) struct AdmittedSubmission {
     template: Arc<Template>,
+    seen: Arc<Mutex<HashSet<Id>>>,
     nonce: u64,
     proof: Proof,
 }
@@ -653,36 +660,7 @@ pub(crate) struct AdmittedSubmission {
 pub(crate) struct SubmitReply {
     pub(crate) submitted: Submitted,
     pub(crate) block_found: bool,
-    accepted_at: Option<(u64, u64)>,
-}
-
-#[derive(Default)]
-struct CreditEntries {
-    credited: HashSet<Id>,
-    order: VecDeque<Id>,
-}
-
-impl CreditEntries {
-    fn reserve(&mut self, id: Id, meets_target: bool) -> Result<bool> {
-        if self.credited.contains(&id) {
-            return Ok(false);
-        }
-        if !meets_target {
-            return Err(Error::Invalid("submitted difficulty"));
-        }
-        if self.order.len() == CREDITED_SHARE_HISTORY {
-            let oldest = self.order.pop_front().expect("full credit history");
-            self.credited.remove(&oldest);
-        }
-        self.credited.insert(id);
-        self.order.push_back(id);
-        Ok(true)
-    }
-
-    fn forget(&mut self, id: Id) {
-        self.credited.remove(&id);
-        self.order.retain(|credited| *credited != id);
-    }
+    accepted_at: (u64, u64),
 }
 
 fn miner_difficulty(assigned: u64, native: u64, weight: u64) -> Result<u64> {
@@ -697,6 +675,7 @@ struct JobLease {
     id: u64,
     expires: Instant,
     template: Arc<Template>,
+    seen: Arc<Mutex<HashSet<Id>>>,
 }
 
 struct Jobs {
@@ -713,11 +692,13 @@ impl Jobs {
         }
     }
 
-    fn template(&self, id: u64) -> Option<&Arc<Template>> {
+    fn lease(&self, id: u64) -> Option<&JobLease> {
         let index = id.checked_sub(self.templates.front()?.id)?;
-        self.templates
-            .get(usize::try_from(index).ok()?)
-            .map(|job| &job.template)
+        self.templates.get(usize::try_from(index).ok()?)
+    }
+
+    fn template(&self, id: u64) -> Option<&Arc<Template>> {
+        self.lease(id).map(|job| &job.template)
     }
 }
 struct CurrentTemplate {
@@ -735,7 +716,6 @@ pub struct Mining {
     jobs: Mutex<Jobs>,
     updates: watch::Sender<()>,
     telemetry: Telemetry,
-    credits: Mutex<CreditEntries>,
     pub(crate) store: crate::storage::Store,
 }
 impl Mining {
@@ -768,7 +748,6 @@ impl Mining {
             }),
             updates: watch::channel(()).0,
             telemetry: Telemetry::new(Instant::now()),
-            credits: Mutex::default(),
         })
     }
 
@@ -809,6 +788,7 @@ impl Mining {
             id,
             expires,
             template: Arc::new(template),
+            seen: Arc::new(Mutex::new(HashSet::new())),
         });
         jobs.next = next;
         jobs.current = Some((id, published_at));
@@ -840,22 +820,7 @@ impl Mining {
             ));
         }
         let unavailable = |error: grin_chain::Error| Error::NativeUnavailable(error.to_string());
-        let head = self.native.head().map_err(unavailable)?;
-        // Grin can exit sync when it loses its last peer during catch-up.
-        // The header chain still records the better work already seen.
-        if self
-            .native
-            .header_head()
-            .map_err(unavailable)?
-            .total_difficulty
-            > head.total_difficulty
-            && connected == 0
-        {
-            return Err(Error::NativeUnavailable(
-                "Grin has newer headers but no connected peers to fetch the blocks".into(),
-            ));
-        }
-        Ok(head)
+        self.native.head().map_err(unavailable)
     }
     fn usable_job(
         &self,
@@ -884,8 +849,23 @@ impl Mining {
         let (difficulty, pool, _) = self.reporting_difficulty(&template, target)?;
         Ok((current.id, template, difficulty, pool))
     }
-    pub(crate) fn current_work(&self) -> Result<Arc<Template>> {
-        let (_, template, _, _) = self.usable_job(self.current_template()?, u64::MAX)?;
+    pub(crate) fn current_work_on(
+        &self,
+        head: &grin_chain::Tip,
+        snapshot: &crate::node::Published,
+    ) -> Result<Arc<Template>> {
+        let current = self
+            .current_template()?
+            .ok_or(Error::Capacity("no prepared mining job"))?;
+        let template = current
+            .template
+            .ok_or(Error::Capacity("current mining job expired"))?;
+        if !snapshot.selects(&template.revision)
+            || head.height != template.job.anchor.height
+            || crate::native::hash_bytes(head.last_block_h) != template.job.anchor.hash
+        {
+            return Err(Error::View);
+        }
         Ok(template)
     }
 
@@ -953,10 +933,9 @@ impl Mining {
             .lock()
             .map_err(|_| Error::Invalid("job registry poisoned"))?;
         jobs.expire(Instant::now());
-        let template = jobs
-            .template(advertised.template_id)
-            .cloned()
-            .ok_or(Error::Expired)?;
+        let lease = jobs.lease(advertised.template_id).ok_or(Error::Expired)?;
+        let template = lease.template.clone();
+        let seen = lease.seen.clone();
         let proof = submission.proof(&template)?;
         jobs.active.retain(|job| job.strong_count() > 0);
         let weak = Arc::downgrade(&template);
@@ -966,6 +945,7 @@ impl Mining {
         Ok((
             AdmittedSubmission {
                 template,
+                seen,
                 nonce,
                 proof,
             },
@@ -980,70 +960,84 @@ impl Mining {
     ) -> Result<SubmitReply> {
         (|| {
             let template = &submission.template;
-            let proof = VerifiedProof::new(template, submission.nonce, submission.proof)?;
+            let (header, work_id) =
+                VerifiedProof::candidate(template, submission.nonce, submission.proof)?;
+            if submission
+                .seen
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains(&work_id)
+            {
+                return Err(Error::Invalid("duplicate share"));
+            }
+            let proof = VerifiedProof::verify(template, header, work_id)?;
             let (difficulty, pool, weight) =
                 self.reporting_difficulty(template, advertised_difficulty)?;
             let pool_share = proof.meets_pool_target();
             let consensus_share = pool_share || proof.meets_native_target();
+            if !consensus_share && proof.difficulty < difficulty.saturating_mul(weight) {
+                return Err(Error::Invalid("submitted difficulty"));
+            }
+            if !submission
+                .seen
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(work_id)
+            {
+                return Err(Error::Invalid("duplicate share"));
+            }
             let mut submitted = Submitted {
                 work_id: proof.submitted.work_id,
                 block_hash: proof.submitted.block_hash,
                 native_accepted: false,
                 pool_accepted: false,
             };
-            let mut accepted_at = None;
             let mut block_found = false;
-            let credited = self
-                .credits
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .reserve(
-                    submitted.work_id,
-                    consensus_share || proof.difficulty >= difficulty.saturating_mul(weight),
-                )?;
-            if credited {
-                if consensus_share {
-                    let result = self
-                        .store
-                        .submit_verified(&self.native, &self.node, proof)
-                        .and_then(|(submitted, block_found)| {
-                            if submitted.pool_accepted || submitted.native_accepted {
-                                Ok((submitted, block_found))
-                            } else {
-                                Err(Error::Invalid("native solution rejected"))
-                            }
-                        });
-                    (submitted, block_found) = result.inspect_err(|_| {
-                        self.credits
+            if consensus_share {
+                let result = self
+                    .store
+                    .submit_verified(&self.native, &self.node, proof)
+                    .and_then(|(submitted, block_found)| {
+                        if submitted.pool_accepted || submitted.native_accepted {
+                            Ok((submitted, block_found))
+                        } else {
+                            Err(Error::Invalid("native solution rejected"))
+                        }
+                    });
+                (submitted, block_found) = result.inspect_err(|error| {
+                    if !matches!(error, Error::Invalid("native solution rejected")) {
+                        submission
+                            .seen
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())
-                            .forget(submitted.work_id);
-                    })?;
-                }
-                self.telemetry.accepted_for(
-                    rig,
-                    submitted.pool_accepted,
-                    difficulty,
-                    template.block.header.pow.proof.proof_size() as u64,
+                            .remove(&work_id);
+                    }
+                })?;
+            }
+            self.telemetry.accepted_for(
+                rig,
+                submitted.pool_accepted,
+                consensus_share,
+                block_found,
+                difficulty,
+                template.block.header.pow.proof.proof_size() as u64,
+            );
+            if submitted.pool_accepted {
+                log::info!(
+                    "pool share accepted from '{}' ({})",
+                    rig.unwrap_or(UNNAMED_RIG),
+                    hex(&submitted.work_id[..6]),
                 );
-                accepted_at = Some((difficulty, pool));
-                if submitted.pool_accepted {
-                    log::info!(
-                        "pool share accepted from '{}' ({})",
-                        rig.unwrap_or(UNNAMED_RIG),
-                        hex(&submitted.work_id[..6]),
-                    );
-                } else if !consensus_share {
-                    log::debug!(
-                        "local Vardiff share accepted from '{}' (diff {difficulty})",
-                        rig.unwrap_or(UNNAMED_RIG),
-                    );
-                }
+            } else if !consensus_share {
+                log::debug!(
+                    "local Vardiff share accepted from '{}' (diff {difficulty})",
+                    rig.unwrap_or(UNNAMED_RIG),
+                );
             }
             Ok(SubmitReply {
                 submitted,
                 block_found,
-                accepted_at,
+                accepted_at: (difficulty, pool),
             })
         })()
         .inspect_err(|error| self.telemetry.failed_for(rig, error))
@@ -1072,7 +1066,7 @@ pub(crate) async fn serve_async(
             tokio::select! {
                 biased;
                 changed = stop.changed() => {
-                    if changed.is_err() {
+                    if changed.is_err() || *stop.borrow_and_update() {
                         break;
                     }
                 },
@@ -1095,7 +1089,11 @@ pub(crate) async fn serve_async(
                     Err(error) => {
                         log::warn!("Stratum accept failed: {error}");
                         tokio::select! {
-                            _ = stop.changed() => break,
+                            changed = stop.changed() => {
+                                if changed.is_err() || *stop.borrow_and_update() {
+                                    break;
+                                }
+                            }
                             _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                         }
                     },
@@ -1210,11 +1208,8 @@ async fn connection(
             .ok_or(Error::Invalid("Stratum request"))
             .and_then(request_call);
         let response_method = call.as_ref().ok().map(|(method, _)| *method);
-        if call.is_ok() {
-            request_deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-            if matches!(response_method, Some("getjobtemplate" | "submit")) && state.rig.is_none() {
-                state.attach(UNNAMED_RIG.to_owned(), Instant::now());
-            }
+        if matches!(response_method, Some("getjobtemplate" | "submit")) && state.rig.is_none() {
+            state.attach(UNNAMED_RIG.to_owned(), Instant::now());
         }
         let result = match call {
             Err(error) => Err(error),
@@ -1273,12 +1268,11 @@ async fn connection(
                     .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
                     delivery?;
                     result.map(|reply| {
-                        if let Some((used_diff, pool_diff)) = reply.accepted_at {
-                            state.accepted = state.accepted.saturating_add(1);
-                            state
-                                .vardiff
-                                .record_accepted(used_diff, pool_diff, Instant::now());
-                        }
+                        let (used_diff, pool_diff) = reply.accepted_at;
+                        state.accepted = state.accepted.saturating_add(1);
+                        state
+                            .vardiff
+                            .record_accepted(used_diff, pool_diff, Instant::now());
                         if reply.block_found {
                             json!(format!("blockfound - {}", hex(&reply.submitted.block_hash)))
                         } else {
@@ -1291,6 +1285,13 @@ async fn connection(
             Ok(("keepalive", _)) => Ok(json!("ok")),
             Ok(_) => Err(Error::Invalid("unknown Stratum method")),
         };
+        if match response_method {
+            Some("login" | "getjobtemplate" | "status" | "keepalive") => true,
+            Some("submit") => result.is_ok() || matches!(result, Err(Error::Expired)),
+            _ => false,
+        } {
+            request_deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+        }
         let response = match result {
             Ok(result) => {
                 json!({"jsonrpc":"2.0","id":id,"method":response_method,"result":result,"error":null})

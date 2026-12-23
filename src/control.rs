@@ -71,6 +71,8 @@ pub struct StatusValue {
     pub wallet: runtime::WalletSnapshot,
     pub mining: runtime::MiningSnapshot,
     pub stratum: runtime::StratumSnapshot,
+    #[serde(default)]
+    pub conditions: Vec<runtime::ConditionSnapshot>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,9 +83,17 @@ struct Endpoint {
 pub fn endpoint_path(data: &Path) -> PathBuf {
     data.join(ENDPOINT_FILE)
 }
+struct EndpointGuard(PathBuf);
+
+impl Drop for EndpointGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 pub struct Listener {
     listener: TcpListener,
-    endpoint: PathBuf,
+    endpoint: EndpointGuard,
     token: String,
 }
 impl Listener {
@@ -100,15 +110,9 @@ impl Listener {
         crate::secure_file::publish_atomic(&path, &bytes, true)?;
         Ok(Self {
             listener,
-            endpoint: path,
+            endpoint: EndpointGuard(path),
             token,
         })
-    }
-}
-
-impl Drop for Listener {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.endpoint);
     }
 }
 
@@ -187,10 +191,15 @@ pub(crate) async fn serve_async(
     stop: watch::Receiver<bool>,
     handler: impl Fn(Request) -> Response + Send + Sync + 'static,
 ) -> Result<()> {
-    let token = Arc::<str>::from(listener.token.as_str());
+    let Listener {
+        listener,
+        endpoint: _endpoint,
+        token,
+    } = listener;
+    let token = Arc::<str>::from(token);
     let handler = Arc::new(handler);
     crate::tcp::serve(
-        listener.listener.try_clone()?,
+        listener,
         stop,
         MAX_CONNECTIONS,
         "control handler panicked",
@@ -208,8 +217,22 @@ fn read_endpoint(path: &Path) -> Result<Endpoint> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 pub fn call(data: &Path, command: Command) -> Result<Response> {
-    let endpoint = read_endpoint(&endpoint_path(data))?;
-    let mut stream = TcpStream::connect(&endpoint.address)?;
+    let endpoint = match read_endpoint(&endpoint_path(data)) {
+        Ok(endpoint) => endpoint,
+        Err(crate::Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(crate::Error::Message(
+                "G2Pool daemon is not running (no control endpoint found)".into(),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let mut stream = TcpStream::connect(&endpoint.address).map_err(|error| {
+        if error.kind() == io::ErrorKind::ConnectionRefused {
+            crate::Error::Message("G2Pool daemon is not running".into())
+        } else {
+            error.into()
+        }
+    })?;
     let timeout = if matches!(command, Command::Status) {
         Some(std::time::Duration::from_secs(5))
     } else {
@@ -237,17 +260,20 @@ pub struct Service {
     status: crate::status::runtime::Status,
     payments: Arc<crate::wallet::payments::PaymentWorker>,
     mining: Arc<crate::mining::stratum::Mining>,
+    conditions: Box<dyn Fn() -> Vec<runtime::ConditionSnapshot> + Send + Sync>,
 }
 impl Service {
     pub fn new(
         status: crate::status::runtime::Status,
         payments: Arc<crate::wallet::payments::PaymentWorker>,
         mining: Arc<crate::mining::stratum::Mining>,
+        conditions: impl Fn() -> Vec<runtime::ConditionSnapshot> + Send + Sync + 'static,
     ) -> Self {
         Self {
             status,
             payments,
             mining,
+            conditions: Box::new(conditions),
         }
     }
     pub fn handle(&self, request: Request) -> Response {
@@ -262,6 +288,7 @@ impl Service {
                             wallet,
                             mining: self.mining.status(),
                             stratum: self.mining.telemetry().snapshot(),
+                            conditions: (self.conditions)(),
                         })),
                     },
                     (Err(error), _) => Self::error("status_unavailable", error),

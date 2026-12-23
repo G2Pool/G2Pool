@@ -21,7 +21,8 @@ impl Store {
         nonce: u64,
         proof: Proof,
     ) -> Result<Submitted> {
-        self.submit_verified(chain, node, VerifiedProof::new(template, nonce, proof)?)
+        let (header, work_id) = VerifiedProof::candidate(template, nonce, proof)?;
+        self.submit_verified(chain, node, VerifiedProof::verify(template, header, work_id)?)
             .map(|(submitted, _)| submitted)
     }
 }

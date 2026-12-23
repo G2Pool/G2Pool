@@ -213,6 +213,6 @@ The API accepts HTTP/1.1 `GET` and `HEAD` with paths beginning with `/`. `/v1/he
 ### Common situations
 
 - When mining waits after startup, check Grin sync in the Pool tab or under `result.value.node.native_sync_status` in `g2pool status`. Stratum publishes work once the node can build a job on the synchronized head.
-- If jobs pause mid-run, check Grin peer connectivity and sync. A header chain ahead of the validated blocks puts mining on hold while Grin catches up.
+- If jobs pause mid-run, check Grin peer connectivity and sync. Losing all Grin peers or entering Grin sync puts mining on hold until Grin reconnects and catches up.
 - If startup reports a missing wallet seed, verify `--data-dir` and `--network`. G2Pool refuses to replace missing seeds in existing wallet data or sharechain data already bound to an account. Use `g2pool wallet restore` with a fresh wallet directory to restore from the recovery phrase.
 - For disk warnings, check available space. For repeated sharechain budget warnings, set `--pool-database-gib` on restart to raise the database limit.
