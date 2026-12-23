@@ -13,10 +13,12 @@ use crate::{
     storage::Object,
     Error, Result,
 };
+use grin_util::{Mutex, RwLock};
+use rand::Rng;
 use std::{
     collections::{BTreeSet, VecDeque},
     net::SocketAddr,
-    sync::{atomic::AtomicBool, Arc, Mutex},
+    sync::{atomic::AtomicBool, Arc},
     time::{Duration, Instant},
 };
 pub use wire::Message;
@@ -35,13 +37,9 @@ pub(crate) fn default_port(network: grin_core::global::ChainTypes) -> u16 {
 }
 
 fn peer_interval() -> Duration {
-    Duration::from_secs(rand::random_range(60..=120))
+    Duration::from_secs(rand::thread_rng().gen_range(60..=120))
 }
 
-fn lock(node: &Arc<Mutex<Node>>) -> Result<std::sync::MutexGuard<'_, Node>> {
-    node.lock()
-        .map_err(|_| Error::Invalid("node sequencer poisoned"))
-}
 pub(crate) fn normalize(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(address.ip().to_canonical(), address.port())
 }
@@ -132,13 +130,15 @@ fn stage_download(
         return Err(Error::Capacity("disk reserve"));
     }
     let (tip, lease) = download;
-    let stage = lock(node)?.prepare_staging(objects, StageOrigin::Download { tip, lease })?;
+    let stage = node
+        .lock()
+        .prepare_staging(objects, StageOrigin::Download { tip, lease })?;
     let Some(stage) = stage else { return Ok(false) };
     let checked = stage.run()?;
-    lock(node)?.finish_stage(checked)
+    node.lock().finish_stage(checked)
 }
 struct Serving {
-    published: Arc<std::sync::RwLock<crate::node::Published>>,
+    published: Arc<RwLock<crate::node::Published>>,
     store: crate::storage::Store,
     profile: crate::native::Profile,
     heads_wake: Arc<tokio::sync::Notify>,
@@ -167,7 +167,7 @@ impl Serving {
     }
 
     fn heads(&self) -> Option<Vec<Id>> {
-        let snapshot = self.published.read().ok()?;
+        let snapshot = self.published.read();
         self.can_advertise(&snapshot)
             .then(|| snapshot.heads.clone())
     }
@@ -287,7 +287,7 @@ fn prepare_peer_request(
     cooldowns: &download::Cooldowns,
     heads_wake: &tokio::sync::Notify,
 ) -> Result<PeerTurnOutcome> {
-    let turn = lock(node)?.prepare_peer_turn(tip)?;
+    let turn = node.lock().prepare_peer_turn(tip)?;
     let missing = match turn {
         PeerTurn::Idle => return Ok(PeerTurnOutcome::Idle),
         PeerTurn::Fetch(key) => key,
@@ -299,7 +299,7 @@ fn prepare_peer_request(
                 crate::mining::submission::submit_journaled_winner(&chain, block);
             }
             // Complete owned validation even if the peer disconnects.
-            let result = lock(node)?.finish_turn(turn, outcome);
+            let result = node.lock().finish_turn(turn, outcome);
             if relayed {
                 heads_wake.notify_waiters();
             }
@@ -318,7 +318,10 @@ fn prepare_peer_request(
             }
         }
     };
-    match lock(node)?.request_missing(tip, address, missing, cooldowns) {
+    match node
+        .lock()
+        .request_missing(tip, address, missing, cooldowns)
+    {
         Ok(Some((request, lease))) => Ok(PeerTurnOutcome::Fetch(Box::new(request), lease)),
         Ok(None) | Err(Error::Cancelled) => Ok(PeerTurnOutcome::Idle),
         Err(error) => Err(error),
@@ -332,10 +335,10 @@ fn observation_verified(guard: &Node, observation: Option<Option<Id>>) -> bool {
             !guard.has_pending_heads()
                 && guard.selected_tip().is_none()
                 && guard.acquisition_heads().is_empty()
-                && guard
-                    .published
-                    .read()
-                    .is_ok_and(|published| !published.recovering && published.heads.is_empty())
+                && {
+                    let published = guard.published.read();
+                    !published.recovering && published.heads.is_empty()
+                }
         }
         None => false,
     }
@@ -401,7 +404,7 @@ async fn acquire_turns_async(
     let mut pending = std::mem::take(&mut session.pending);
     let (epoch, needs_refresh, queue_and_verified, pending) =
         run_peer_work(kind, move || {
-            let guard = lock(&local)?;
+            let guard = local.lock();
             let epoch = guard.reorg_epoch();
             let reorg = prev_epoch.is_some_and(|old| old != epoch);
             let verified = noticed && observation_verified(&guard, observed);
@@ -440,7 +443,7 @@ async fn acquire_turns_async(
         let mut pending = std::mem::take(&mut session.pending);
         let observation = session.observed_selection;
         let (queue, verified, pending) = run_peer_work(kind, move || -> Result<_> {
-            let guard = lock(&local)?;
+            let guard = local.lock();
             let (queue, verified) =
                 build_peer_queue(&guard, tips, &mut pending, observation, false, inbound);
             Ok((queue, verified, pending))

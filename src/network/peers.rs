@@ -1,12 +1,13 @@
 use super::wire::MAX_PEER_ADDRESSES;
 use crate::{codec::Id, storage::Store, Error, Result};
+use grin_util::RwLock;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
-    sync::{Arc, RwLock},
+    sync::Arc,
 };
 pub(crate) const MAX_SEEDS: usize = 64;
 const MAX_PEERS: usize = 256;
@@ -327,7 +328,7 @@ impl Book {
             })
             .map(|(addr, _)| *addr)
             .collect();
-        addresses.shuffle(&mut rand::rng());
+        addresses.shuffle(&mut rand::thread_rng());
         addresses.truncate(MAX_PEER_ADDRESSES);
         addresses
     }
@@ -350,7 +351,7 @@ impl Book {
                     && !self.bans.contains(addr.ip())
             })
             .collect();
-        peers.shuffle(&mut rand::rng());
+        peers.shuffle(&mut rand::thread_rng());
         peers.sort_by_key(|(_, peer)| {
             let verified = peer.last_success > 0;
             // Prefer configured seeds before verification and independent routes afterward.
@@ -393,7 +394,7 @@ impl Book {
                     && !self.bans.contains(addr.ip())
             })
             .collect();
-        candidates.shuffle(&mut rand::rng());
+        candidates.shuffle(&mut rand::thread_rng());
         candidates
             .into_iter()
             .min_by_key(|(_, peer)| peer.last_attempt)

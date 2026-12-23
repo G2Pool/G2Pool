@@ -1,9 +1,10 @@
 use super::{direct::wallet_head, DaemonPayments, WithdrawalResult};
 use crate::{Error, Result};
+use grin_util::{Mutex, RwLock};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex, RwLock,
+        mpsc, Arc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -60,13 +61,11 @@ impl PaymentWorker {
     }
     pub fn call(&self, action: WorkerAction) -> Result<WithdrawalResult> {
         let _active = if matches!(action, WorkerAction::Cancel(_)) {
-            self.active
-                .lock()
-                .map_err(|_| Error::Invalid("withdrawal service poisoned"))?
+            self.active.lock()
         } else {
             self.active
                 .try_lock()
-                .map_err(|_| Error::Invalid("withdrawal service is busy"))?
+                .ok_or(Error::Invalid("withdrawal service is busy"))?
         };
         self.exchange(action)
     }
@@ -80,11 +79,7 @@ impl PaymentWorker {
             .map_err(|_| Error::Invalid("payment worker stopped"))?
     }
     pub fn snapshot(&self) -> Result<crate::status::runtime::WalletSnapshot> {
-        Ok(self
-            .snapshot
-            .read()
-            .map_err(|_| Error::Invalid("wallet status poisoned"))?
-            .clone())
+        Ok(self.snapshot.read().clone())
     }
 }
 fn run(
@@ -111,9 +106,7 @@ fn run(
             } else if matches!(status.state.as_str(), "ready" | "recovering") {
                 *last_failure = None;
             }
-            *snapshot
-                .write()
-                .map_err(|_| Error::Invalid("wallet status poisoned"))? = status;
+            *snapshot.write() = status;
             Ok(())
         };
     while !stop.load(Ordering::Acquire) {

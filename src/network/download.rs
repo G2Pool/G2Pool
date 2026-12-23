@@ -1,9 +1,10 @@
 use super::wire::{reply_entry_ceiling, FRAME, REPLY_HEADER_BYTES};
 use crate::objects::Key;
+use grin_util::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 const IN_FLIGHT_KEYS: usize = 384;
@@ -71,7 +72,7 @@ impl Downloads {
         if keys.iter().copied().collect::<BTreeSet<_>>().len() != keys.len() {
             return None;
         }
-        let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = shared.lock();
         let now = Instant::now();
         let provider_keys = state
             .active
@@ -135,7 +136,7 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.lock();
         for key in &self.keys {
             state.active.remove(&(*key, self.address));
         }

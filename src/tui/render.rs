@@ -325,11 +325,7 @@ impl Screen {
         let snapshot = self.snapshot.as_ref();
         let tab = self.tab;
         let scroll = &mut self.scroll;
-        let conditions = reporting
-            .conditions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let conditions = reporting.conditions.lock().clone();
         let mut attention: Vec<Line<'static>> = conditions
             .iter()
             .map(|(component, condition)| {
@@ -429,7 +425,6 @@ impl Screen {
             reporting
                 .events
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .map(|event| {
                     let color = match event.level {
@@ -459,9 +454,7 @@ impl Screen {
                 _ => pool_lines(config, snapshot),
             }
         } else {
-            vec![Line::raw(
-                *reporting.phase.read().unwrap_or_else(|e| e.into_inner()),
-            )]
+            vec![Line::raw(*reporting.phase.read())]
         };
         let pending = snapshot
             .and_then(|snapshot| snapshot.wallet.as_ref().ok())

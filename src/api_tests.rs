@@ -24,11 +24,12 @@ use grin_core::{
     },
     libtx::{build, tx_fee, ProofBuilder},
 };
+use grin_util::Mutex;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr, TcpListener},
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc},
     time::Duration,
 };
 use tokio::{
@@ -153,7 +154,7 @@ async fn http_contract_and_routes_without_node_lock() {
     let (locked, ready) = oneshot::channel();
     let (release, held) = mpsc::channel();
     let holder = std::thread::spawn(move || {
-        let _guard = node.lock().unwrap();
+        let _guard = node.lock();
         locked.send(()).unwrap();
         let _ = held.recv();
     });
@@ -428,7 +429,7 @@ async fn active_window_and_winning_share_report_consensus_payouts() {
 
     let payout_route = format!("/v1/block/{}/payouts", hex(&work_id).to_ascii_uppercase());
     server.get(&payout_route).await.assert_error(404);
-    node.lock().unwrap().store.stage_checked(&appends).unwrap();
+    node.lock().store.stage_checked(&appends).unwrap();
 
     let winner_hash = hex(winner.block.hash().as_bytes());
     let winning = server.get(&format!("/v1/share/{}", hex(&work_id))).await;

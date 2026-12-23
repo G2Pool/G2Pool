@@ -19,7 +19,7 @@ impl TestServer {
 
     fn start(node: Node, dir: tempfile::TempDir, ip: IpAddr) -> Self {
         let pool = node.profile.pool_id;
-        let bans = node.peers.read().unwrap().bans.clone();
+        let bans = node.peers.read().bans.clone();
         let connected = node.connected.clone();
         let mut network = super::super::test_support::TestNetwork::new();
         let address = network.start(Arc::new(Mutex::new(node)), ip);

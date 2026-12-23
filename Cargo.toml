@@ -7,11 +7,15 @@ edition = "2021"
 description = "P2Pool implementation for Grin"
 license = "Unlicense"
 
+[features]
+default = ["tui"]
+tui = ["dep:ratatui", "dep:crossterm"]
+
 [dependencies]
 blake2 = { package = "blake2-rfc", version = "0.2.18" }
 chrono = "0.4.45"
-crossterm = { version = "0.29.0", features = ["osc52"] }
-ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
+crossterm = { version = "0.29.0", features = ["osc52"], optional = true }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "unstable-rendered-line-info"], optional = true }
 log = { version = "0.4.34", features = ["std"] }
 clap = { version = "4.6.7", default-features = false, features = ["std", "help", "usage"] }
 directories = "6.0.0"
@@ -25,7 +29,7 @@ grin_keychain = "=5.5.2"
 grin_servers = "=5.5.2"
 grin_util = "=5.5.2"
 grin_pool = "=5.5.2"
-rand = "0.10.3"
+rand = "0.8.8"
 heed = "=0.22.1"
 thiserror = "2.0.21"
 serde = { version = "1.0.229", features = ["derive"] }

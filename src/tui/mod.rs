@@ -139,11 +139,7 @@ pub(crate) fn run(
                     dirty = true;
                 }
                 if Instant::now() >= next {
-                    let sources = reporting
-                        .sources
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
+                    let sources = reporting.sources.read().clone();
                     screen.snapshot = sources.map(|sources| Snapshot {
                         node: sources.node.snapshot().map_err(|error| error.to_string()),
                         wallet: sources.wallet.snapshot().map_err(|error| error.to_string()),
@@ -161,7 +157,7 @@ pub(crate) fn run(
                 }
                 if screen.tab == EVENTS_TAB {
                     let latest_event = {
-                        let events = reporting.events.lock().unwrap_or_else(|e| e.into_inner());
+                        let events = reporting.events.lock();
                         events.back().map(|event| (event.time, events.len()))
                     };
                     if latest_event != last_event {
@@ -196,11 +192,7 @@ pub(crate) fn run(
                             .as_ref()
                             .and_then(Snapshot::pending_withdrawal);
                         if let Some(action) = screen.withdrawal.event(&event, withdrawal) {
-                            let sources = reporting
-                                .sources
-                                .read()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone();
+                            let sources = reporting.sources.read().clone();
                             if let Some(sources) = sources {
                                 pending = Some(scope.spawn(move || sources.wallet.call(action)));
                                 screen.withdrawal.busy = true;

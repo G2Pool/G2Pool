@@ -6,13 +6,14 @@ use super::{
     Peer, Serving,
 };
 use crate::{codec::Id, node::Node, Error, Result};
+use grin_util::{Mutex, RwLock};
 use std::{
     collections::VecDeque,
     io,
     net::SocketAddr,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
-        Arc, Mutex, RwLock,
+        Arc,
     },
     time::Duration,
 };
@@ -182,22 +183,22 @@ impl Connection {
     }
 
     fn queue_notice(&self, heads: Vec<Id>) {
-        self.control.lock().unwrap().notice = Some(Message::Notice(heads));
+        self.control.lock().notice = Some(Message::Notice(heads));
         self.control_wake.notify_one();
     }
 
     fn queue_peer_addrs(&self, port: u16, addresses: Vec<SocketAddr>) {
-        self.control.lock().unwrap().peer_addrs = Some(Message::PeerAddrs { port, addresses });
+        self.control.lock().peer_addrs = Some(Message::PeerAddrs { port, addresses });
         self.control_wake.notify_one();
     }
 
     fn queue_ping(&self) {
-        self.control.lock().unwrap().ping = true;
+        self.control.lock().ping = true;
         self.control_wake.notify_one();
     }
 
     fn queue_pong(&self) {
-        self.control.lock().unwrap().pong = true;
+        self.control.lock().pong = true;
         self.control_wake.notify_one();
     }
 
@@ -206,7 +207,7 @@ impl Connection {
         let bulk = request.is_bulk();
         let (reply, receive) = oneshot::channel();
         {
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = self.pending.lock();
             if pending.is_some() {
                 return Err(Error::Invalid("concurrent peer request"));
             }
@@ -233,7 +234,7 @@ impl Connection {
     }
 
     fn reply_limits(&self, len: usize) -> Result<(usize, Duration)> {
-        let pending = self.pending.lock().unwrap();
+        let pending = self.pending.lock();
         let flight = pending
             .as_ref()
             .ok_or(Error::Invalid("unmatched pool response"))?;
@@ -245,7 +246,7 @@ impl Connection {
     }
 
     pub(super) fn notices(&self) -> Vec<Id> {
-        std::mem::take(&mut self.inbox.lock().unwrap().tips)
+        std::mem::take(&mut self.inbox.lock().tips)
     }
 }
 
@@ -263,17 +264,12 @@ pub(super) struct Server {
 
 impl Server {
     pub(super) fn new(node: Arc<Mutex<Node>>, listen_port: u16) -> Result<Self> {
-        let guard = super::lock(&node)?;
+        let guard = node.lock();
         let server = Self {
             node: node.clone(),
             node_id: rand::random(),
             peers: guard.peers.clone(),
-            bans: guard
-                .peers
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .bans
-                .clone(),
+            bans: guard.peers.read().bans.clone(),
             listen_port,
             data: Arc::new(Serving::new(&guard)),
             serving: Arc::new(Semaphore::new(4)),
@@ -327,7 +323,6 @@ impl Server {
                     let flight = peer
                         .pending
                         .lock()
-                        .unwrap()
                         .take()
                         .ok_or(Error::Invalid("unmatched pool response"))?;
                     message.validate_reply(&flight.request)?;
@@ -369,7 +364,7 @@ impl Server {
             }
             Message::Pong => return Ok(()),
             Message::PeerAddrs { port, addresses } => {
-                if let Ok(mut book) = self.peers.try_write() {
+                if let Some(mut book) = self.peers.try_write() {
                     if peer.inbound && port != 0 {
                         book.learn_from(SocketAddr::new(peer.address.ip(), port), peer.address);
                     }
@@ -381,7 +376,7 @@ impl Server {
             }
             _ => return Err(Error::Invalid("pool unsolicited message")),
         };
-        if peer.inbox.lock().unwrap().record(tips, Instant::now()) {
+        if peer.inbox.lock().record(tips, Instant::now()) {
             peer.notice.notify_one();
         }
         Ok(())
@@ -423,7 +418,7 @@ impl Server {
 
     async fn gossip(&self, peer: &Connection) -> Result<()> {
         loop {
-            let addresses = self.peers.try_read().ok().map(|book| book.addresses());
+            let addresses = self.peers.try_read().map(|book| book.addresses());
             let delay = if let Some(mut addresses) = addresses {
                 addresses.retain(|address| *address != peer.address);
                 peer.queue_peer_addrs(self.listen_port, addresses);
@@ -471,22 +466,18 @@ impl Server {
             .await;
             // Request failures must close the socket, including a queue failure
             // after the sole response slot was allocated.
-            if peer.pending.lock().unwrap().is_some() {
+            if peer.pending.lock().is_some() {
                 return outcome.map(|_| ());
             }
             if !peer.inbound && matches!(outcome, Ok((_, true))) {
                 self.peers
                     .write()
-                    .unwrap_or_else(|e| e.into_inner())
                     .outcome(peer.address, true, crate::unix_now_i64());
                 if feeler {
                     return Ok(());
                 }
                 if !verified {
-                    self.verified_outbound
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(peer.address);
+                    self.verified_outbound.write().push(peer.address);
                     verified = true;
                 }
             } else if verified
@@ -494,7 +485,6 @@ impl Server {
             {
                 self.verified_outbound
                     .write()
-                    .unwrap_or_else(|e| e.into_inner())
                     .retain(|&address| address != peer.address);
                 verified = false;
             }
@@ -656,7 +646,7 @@ async fn writer(
             write_frame(&mut write, frame.lane, &frame.message).await?;
             continue;
         }
-        let message = control.lock().unwrap().pop();
+        let message = control.lock().pop();
         if let Some(message) = message {
             write_frame(&mut write, ONE_WAY, &message).await?;
             continue;
@@ -664,7 +654,7 @@ async fn writer(
         let notified = control_wake.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let message = control.lock().unwrap().pop();
+        let message = control.lock().pop();
         if let Some(message) = message {
             write_frame(&mut write, ONE_WAY, &message).await?;
             continue;

@@ -7,13 +7,14 @@ use crate::{
     Error, Result,
 };
 use grin_core::{global::ChainTypes, pow::Proof};
+use grin_util::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     io,
     net::TcpListener,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -255,12 +256,6 @@ impl Telemetry {
         }
     }
 
-    fn totals(&self) -> std::sync::MutexGuard<'_, StratumTotals> {
-        self.totals
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    }
-
     fn accepted_for(
         &self,
         rig: Option<&str>,
@@ -270,7 +265,7 @@ impl Telemetry {
         reporting_difficulty: u64,
         proof_size: u64,
     ) {
-        let mut totals = self.totals();
+        let mut totals = self.totals.lock();
         let now = Instant::now();
         totals.shares.accept(
             pool_share,
@@ -294,7 +289,7 @@ impl Telemetry {
     }
 
     fn failed_for(&self, rig: Option<&str>, error: &Error) {
-        let mut totals = self.totals();
+        let mut totals = self.totals.lock();
         totals.shares.fail(error);
         if let Some(rig) = rig.and_then(|name| totals.rigs.get_mut(name)) {
             rig.shares.fail(error);
@@ -306,7 +301,7 @@ impl Telemetry {
     }
 
     fn snapshot_at(&self, now: Instant) -> StratumSnapshot {
-        let mut totals = self.totals();
+        let mut totals = self.totals.lock();
         totals.prune(now);
         let mut workers: Vec<_> = totals
             .rigs
@@ -429,7 +424,7 @@ struct AdvertisedJob {
 
 impl<'a> ConnectionState<'a> {
     pub(super) fn new(telemetry: &'a Telemetry) -> Self {
-        let mut totals = telemetry.totals();
+        let mut totals = telemetry.totals.lock();
         let id = totals.next_connection_id;
         totals.next_connection_id += 1;
         totals.connections += 1;
@@ -446,7 +441,7 @@ impl<'a> ConnectionState<'a> {
     }
 
     fn attach(&mut self, name: String, now: Instant) {
-        let mut totals = self.telemetry.totals();
+        let mut totals = self.telemetry.totals.lock();
         totals.prune(now);
         if self.rig.as_ref() == Some(&name) {
             return;
@@ -480,7 +475,7 @@ impl<'a> ConnectionState<'a> {
     }
 
     fn set_difficulty(&self, difficulty: u64) {
-        let mut totals = self.telemetry.totals();
+        let mut totals = self.telemetry.totals.lock();
         if let Some(rig) = self.rig.as_ref().and_then(|name| totals.rigs.get_mut(name)) {
             rig.reporting_difficulty = Some(difficulty);
         }
@@ -523,7 +518,7 @@ impl<'a> ConnectionState<'a> {
 
 impl Drop for ConnectionState<'_> {
     fn drop(&mut self) {
-        let mut totals = self.telemetry.totals();
+        let mut totals = self.telemetry.totals.lock();
         totals.connections -= 1;
         if let Some(name) = &self.rig {
             if totals.detach(name, Instant::now()) {
@@ -711,7 +706,7 @@ pub struct Mining {
     native_sync: Arc<grin_chain::SyncState>,
     native_connected_peers: Box<dyn Fn() -> usize + Send + Sync>,
     network: grin_core::global::ChainTypes,
-    published: Arc<std::sync::RwLock<crate::node::Published>>,
+    published: Arc<RwLock<crate::node::Published>>,
     node: Arc<Mutex<Node>>,
     jobs: Mutex<Jobs>,
     updates: watch::Sender<()>,
@@ -723,9 +718,7 @@ impl Mining {
         node: Arc<Mutex<Node>>,
         native_connected_peers: impl Fn() -> usize + Send + Sync + 'static,
     ) -> Result<Self> {
-        let guard = node
-            .lock()
-            .map_err(|_| Error::Invalid("node sequencer poisoned"))?;
+        let guard = node.lock();
         let native = guard.chain.clone();
         let native_sync = guard.native_sync.clone();
         let network = guard.profile.network;
@@ -772,10 +765,7 @@ impl Mining {
         Ok((difficulty, pool, weight))
     }
     pub fn publish(&self, template: Template) -> Result<u64> {
-        let mut jobs = self
-            .jobs
-            .lock()
-            .map_err(|_| Error::Invalid("job registry poisoned"))?;
+        let mut jobs = self.jobs.lock();
         let id = jobs.next;
         let next = id.checked_add(1).ok_or(Error::Capacity("job IDs"))?;
         let published_at = Instant::now();
@@ -796,10 +786,7 @@ impl Mining {
         Ok(id)
     }
     fn current_template(&self) -> Result<Option<CurrentTemplate>> {
-        let mut jobs = self
-            .jobs
-            .lock()
-            .map_err(|_| Error::Invalid("job registry poisoned"))?;
+        let mut jobs = self.jobs.lock();
         jobs.expire(Instant::now());
         Ok(jobs.current.map(|(id, published_at)| CurrentTemplate {
             id,
@@ -833,10 +820,7 @@ impl Mining {
             .template
             .ok_or(Error::Capacity("current mining job expired"))?;
         {
-            let snapshot = self
-                .published
-                .read()
-                .map_err(|_| Error::Invalid("publication snapshot poisoned"))?;
+            let snapshot = self.published.read();
             if !snapshot.selects(&template.revision) {
                 return Err(Error::View);
             }
@@ -894,10 +878,7 @@ impl Mining {
     }
 
     pub(crate) fn job_roots(&self) -> Result<BTreeSet<Key>> {
-        let mut jobs = self
-            .jobs
-            .lock()
-            .map_err(|_| Error::Invalid("job registry poisoned"))?;
+        let mut jobs = self.jobs.lock();
         jobs.expire(Instant::now());
         jobs.active.retain(|job| job.strong_count() > 0);
         // Include active submissions whose advertised lease has already expired.
@@ -928,10 +909,7 @@ impl Mining {
     ) -> Result<(AdmittedSubmission, u64)> {
         let Submission { job_id, nonce, .. } = submission;
         let advertised = state.advertised_job(job_id)?;
-        let mut jobs = self
-            .jobs
-            .lock()
-            .map_err(|_| Error::Invalid("job registry poisoned"))?;
+        let mut jobs = self.jobs.lock();
         jobs.expire(Instant::now());
         let lease = jobs.lease(advertised.template_id).ok_or(Error::Expired)?;
         let template = lease.template.clone();
@@ -962,12 +940,7 @@ impl Mining {
             let template = &submission.template;
             let (header, work_id) =
                 VerifiedProof::candidate(template, submission.nonce, submission.proof)?;
-            if submission
-                .seen
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .contains(&work_id)
-            {
+            if submission.seen.lock().contains(&work_id) {
                 return Err(Error::Invalid("duplicate share"));
             }
             let proof = VerifiedProof::verify(template, header, work_id)?;
@@ -978,12 +951,7 @@ impl Mining {
             if !consensus_share && proof.difficulty < difficulty.saturating_mul(weight) {
                 return Err(Error::Invalid("submitted difficulty"));
             }
-            if !submission
-                .seen
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert(work_id)
-            {
+            if !submission.seen.lock().insert(work_id) {
                 return Err(Error::Invalid("duplicate share"));
             }
             let mut submitted = Submitted {
@@ -1006,11 +974,7 @@ impl Mining {
                     });
                 (submitted, block_found) = result.inspect_err(|error| {
                     if !matches!(error, Error::Invalid("native solution rejected")) {
-                        submission
-                            .seen
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .remove(&work_id);
+                        submission.seen.lock().remove(&work_id);
                     }
                 })?;
             }

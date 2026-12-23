@@ -304,11 +304,11 @@ fn sparse_payout_fills_native_weight_and_pays_all_transaction_fees() {
     )
     .unwrap();
     let kernel = transaction.kernels()[0];
-    let node = std::sync::Arc::new(std::sync::Mutex::new(node));
+    let node = std::sync::Arc::new(Mutex::new(node));
     let prepared =
         Template::prepare_unpublished(&node, &signer, &payments, None, |_, limit, _, _, _| {
             assert!(
-                node.try_lock().is_ok(),
+                node.try_lock().is_some(),
                 "transaction selection must run off-lock"
             );
             transaction
@@ -323,7 +323,7 @@ fn sparse_payout_fills_native_weight_and_pays_all_transaction_fees() {
         })
         .unwrap()
         .unwrap();
-    let mut node = node.lock().unwrap();
+    let mut node = node.lock();
     let template = prepared.finish(&mut node).unwrap();
     assert_eq!(
         template.block.body.weight(),
@@ -346,7 +346,7 @@ fn prepared_template_is_fenced_by_native_view_advance() {
         })
         .unwrap()
         .unwrap();
-    let mut node = shared.into_inner().unwrap();
+    let mut node = shared.into_inner();
     let saved = node.store.wallet_catalogue().unwrap().unwrap();
     let head = node.chain.head_header().unwrap();
     let block = native_block(&node, &head, 200);

@@ -5,13 +5,14 @@ use crate::{
 };
 use grin_chain::SyncStatus;
 use grin_core::core::hash::Hashed;
+use grin_util::RwLock;
 use serde::{Deserialize, Serialize};
 use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, RwLock,
+        Arc,
     },
 };
 pub(crate) const RESERVE: u64 = 1024 * 1024 * 1024;
@@ -262,17 +263,9 @@ impl Status {
         Option<crate::storage::Revision>,
         Option<Arc<crate::consensus::PayoutRecord>>,
     )> {
-        let publication = self
-            .published
-            .read()
-            .map_err(|_| Error::Invalid("publication snapshot poisoned"))?
-            .clone();
+        let publication = self.published.read().clone();
         let pool_peer_count = self.pool_peer_count.load(Ordering::Acquire);
-        let verified_outbound = self
-            .verified_outbound
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let verified_outbound = self.verified_outbound.read().clone();
         let sync_status = self.sync.status();
         let syncing = sync_status != SyncStatus::NoSync;
         let head = self

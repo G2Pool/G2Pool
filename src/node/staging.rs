@@ -253,7 +253,7 @@ impl Node {
                 .filter(|task| task.deadline > Instant::now())
                 .ok_or(Error::Cancelled)?;
             let acquired = task.acquired.clone();
-            let mut acquired = acquired.lock().unwrap_or_else(|error| error.into_inner());
+            let mut acquired = acquired.lock();
             self.check_acquisition_keys(tip, &acquired, &keys)?;
             self.store.stage_checked(objects)?;
             acquired.extend(keys.iter().copied());

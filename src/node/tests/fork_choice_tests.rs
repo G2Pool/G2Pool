@@ -65,7 +65,7 @@ fn disconnected_incomplete_forks_prefer_higher_proven_work() {
     };
     let assert_incumbent = |node: &Node, incumbent, rival| {
         assert_eq!(node.parent().unwrap(), Parent::Receipt(incumbent));
-        let heads = &node.published.read().unwrap().heads;
+        let heads = &node.published.read().heads;
         assert_eq!(heads.len(), 2);
         assert!(heads.contains(&incumbent) && heads.contains(&rival));
     };
@@ -248,7 +248,7 @@ fn full_head_set_keeps_the_stronger_disconnected_alternatives() {
         retained(&receiver),
         BTreeSet::from([stronger, incumbent, winner])
     );
-    assert_eq!(receiver.published.read().unwrap().heads[0], winner);
+    assert_eq!(receiver.published.read().heads[0], winner);
 }
 
 #[test]

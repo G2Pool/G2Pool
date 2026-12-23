@@ -1,7 +1,8 @@
+use grin_util::Mutex;
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -38,14 +39,9 @@ impl IpBans {
     fn contains_at(&self, ip: IpAddr, now: Instant) -> bool {
         let ip = key(ip);
         !ip.is_loopback()
-            && self
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&ip)
-                .is_some_and(|entry| {
-                    entry.count >= PROTOCOL_VIOLATION_BAN_THRESHOLD && entry.expires > now
-                })
+            && self.0.lock().get(&ip).is_some_and(|entry| {
+                entry.count >= PROTOCOL_VIOLATION_BAN_THRESHOLD && entry.expires > now
+            })
     }
 
     pub(super) fn record_protocol_violation(&self, ip: IpAddr, reason: &str) -> bool {
@@ -63,7 +59,7 @@ impl IpBans {
         if ip.is_loopback() {
             return false;
         }
-        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.0.lock();
         entries.retain(|_, entry| entry.expires > now);
         if entries.len() == MAX_BANS && !entries.contains_key(&ip) {
             // Only evict sub-threshold warnings; never let new warnings or bans evict an active ban.

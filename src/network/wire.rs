@@ -1,6 +1,6 @@
 use crate::{
     codec::{decode, decode_with, Core, Field, Id, Parent, Reader},
-    objects::{Key, Kind},
+    objects::{Key, Kind, KEY_BYTES},
     storage::Object,
     Error, Result,
 };
@@ -12,7 +12,6 @@ use std::{
 pub(super) const FRAME: usize = 16 * 1024 * 1024;
 pub(super) const CONTROL: usize = 8 * 1024;
 pub(super) const REPLY_HEADER_BYTES: usize = 4;
-const KEY_BYTES: usize = 33;
 pub(super) const OBJECT_LENGTH_BYTES: usize = std::mem::size_of::<u32>();
 const OBJECT_HEADER_BYTES: usize = KEY_BYTES + OBJECT_LENGTH_BYTES;
 pub(crate) const REQUEST_KEYS: usize = 32;
@@ -68,13 +67,6 @@ pub enum Message {
     Busy,
     Ping,
     Pong,
-}
-
-fn key_bytes(key: Key) -> [u8; KEY_BYTES] {
-    let mut bytes = [0; KEY_BYTES];
-    bytes[0] = key.kind as u8;
-    bytes[1..].copy_from_slice(&key.id);
-    bytes
 }
 
 fn read_key(r: &mut Reader<'_>) -> Result<Key> {
@@ -161,7 +153,7 @@ impl Message {
                 check_request_keys(keys)?;
                 out.extend([2, keys.len() as u8]);
                 for key in keys {
-                    out.extend(key_bytes(*key));
+                    out.extend(key.to_bytes());
                 }
             }
             Self::GetLineage(id) => {
@@ -178,13 +170,13 @@ impl Message {
                     .map_err(|_| Error::Capacity("wire frame memory"))?;
                 out.extend([3, objects.len() as u8]);
                 for object in objects {
-                    out.extend(key_bytes(object.key));
+                    out.extend(object.key.to_bytes());
                     out.extend((object.bytes.len() as u32).to_be_bytes());
                     out.extend_from_slice(&object.bytes);
                 }
                 for keys in [missing, deferred] {
                     out.push(keys.len() as u8);
-                    out.extend(keys.iter().flat_map(|&key| key_bytes(key)));
+                    out.extend(keys.iter().flat_map(|&key| key.to_bytes()));
                 }
             }
             Self::Busy => out.push(10),

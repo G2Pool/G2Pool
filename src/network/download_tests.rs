@@ -2,7 +2,7 @@ use super::*;
 use crate::objects::Kind;
 
 fn stall_active_flights(state: &Arc<Mutex<Downloads>>) {
-    for started in state.lock().unwrap().active.values_mut() {
+    for started in state.lock().active.values_mut() {
         *started = Instant::now() - ALTERNATE_AFTER;
     }
 }
@@ -21,7 +21,7 @@ fn duplicate_requests_are_shared_and_cooldowns_stay_per_provider() {
     drop(lease);
     assert!(Downloads::reserve(&state, a, vec![key], &a_cooldowns).is_none());
     assert!(Downloads::reserve(&state, b, vec![key], &b_cooldowns).is_some());
-    assert!(state.lock().unwrap().active.is_empty());
+    assert!(state.lock().active.is_empty());
 
     let first = "192.0.2.1:3417".parse().unwrap();
     let mut cooldowns = Cooldowns::default();

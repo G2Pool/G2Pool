@@ -1,12 +1,14 @@
 use crate::{mining::stratum::Mining, status::runtime::Status, wallet::payments::PaymentWorker};
+use grin_util::{Mutex, RwLock};
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex, RwLock},
+    sync::Arc,
     time::Instant,
 };
 
 #[derive(Clone)]
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 pub(crate) struct Sources {
     pub node: Status,
     pub wallet: Arc<PaymentWorker>,
@@ -14,12 +16,14 @@ pub(crate) struct Sources {
 }
 
 #[derive(Clone)]
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 pub(crate) struct Condition {
     pub message: String,
     pub since: Instant,
 }
 
 #[derive(Clone)]
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 pub(crate) struct Event {
     pub time: chrono::DateTime<chrono::Local>,
     pub level: Level,
@@ -31,6 +35,7 @@ pub(crate) struct Reporting {
     pub phase: RwLock<&'static str>,
     pub sources: RwLock<Option<Sources>>,
     pub conditions: Mutex<BTreeMap<&'static str, Condition>>,
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
     pub events: Arc<Mutex<VecDeque<Event>>>,
 }
 
@@ -55,12 +60,12 @@ impl Reporting {
     }
 
     pub fn phase(&self, phase: &'static str) {
-        *self.phase.write().unwrap_or_else(|e| e.into_inner()) = phase;
+        *self.phase.write() = phase;
         log::info!("{phase}");
     }
 
     pub fn condition(&self, component: &'static str, message: Option<String>) -> bool {
-        let mut conditions = self.conditions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conditions = self.conditions.lock();
         match message {
             Some(message) => {
                 if conditions
@@ -83,7 +88,7 @@ impl Reporting {
     }
 
     pub fn conditions_snapshot(&self) -> Vec<crate::status::runtime::ConditionSnapshot> {
-        let conditions = self.conditions.lock().unwrap_or_else(|e| e.into_inner());
+        let conditions = self.conditions.lock();
         let now = Instant::now();
         conditions
             .iter()
@@ -171,7 +176,7 @@ impl Log for Logger {
                     .map(|c| if c.is_control() { ' ' } else { c })
                     .collect()
             };
-            let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+            let mut events = self.events.lock();
             if events.len() == 200 {
                 events.pop_front();
             }

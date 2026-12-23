@@ -17,10 +17,8 @@ use grin_core::{
 };
 use grin_pool::{Pool, PoolEntry, TxSource};
 use grin_servers::common::adapters::PoolToChainAdapter;
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, Mutex},
-};
+use grin_util::Mutex;
+use std::{collections::BTreeSet, sync::Arc};
 
 type TxPool = Pool<PoolToChainAdapter>;
 
@@ -581,7 +579,7 @@ fn transaction_selection_uses_the_body_maturity_cutoff_during_a_header_fork(
     )
     .unwrap()
     .unwrap();
-    let template = prepared.finish(&mut node.lock().unwrap()).unwrap();
+    let template = prepared.finish(&mut node.lock()).unwrap();
     assert_eq!(template.block.header.prev_hash, body_head.hash());
     assert!(template.block.kernels().contains(&tx.kernels()[0]));
 }

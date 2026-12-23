@@ -59,7 +59,7 @@ impl Task {
 
 #[derive(Default)]
 pub(crate) struct TurnCompletion {
-    done: Mutex<bool>,
+    done: std::sync::Mutex<bool>,
     wake: Condvar,
 }
 
@@ -136,10 +136,7 @@ impl Turn {
         };
         self.progressed = session.progress() != progress;
         let winner = session.take_native_winner();
-        let mut keys = self
-            .acquired
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut keys = self.acquired.lock();
         keys.extend(session.acquired());
         if let Ok(EvaluationProgress::Missing(key)) = &outcome {
             keys.insert(*key);
@@ -254,12 +251,7 @@ impl Node {
             .saturating_add(added.iter().filter(|key| !current.contains(key)).count());
         for (&id, task) in &self.tasks {
             if id != tip {
-                memberships = memberships.saturating_add(
-                    task.acquired
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .len(),
-                );
+                memberships = memberships.saturating_add(task.acquired.lock().len());
             }
         }
         if memberships > self.store.acquisition_key_limit() {
@@ -277,14 +269,7 @@ impl Node {
                 .ok_or(Error::Capacity("acquisition tasks"))?;
             self.tasks.remove(&victim);
         }
-        self.check_acquisition_keys(
-            tip,
-            &task
-                .acquired
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()),
-            &BTreeSet::new(),
-        )?;
+        self.check_acquisition_keys(tip, &task.acquired.lock(), &BTreeSet::new())?;
         self.tasks.insert(tip, task);
         Ok(())
     }
@@ -612,14 +597,7 @@ impl Node {
                 .get(&tip)
                 .filter(|task| task.deadline > now)
                 .ok_or(Error::Capacity("acquisition lifetime"))?;
-            self.check_acquisition_keys(
-                tip,
-                &task
-                    .acquired
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()),
-                &BTreeSet::new(),
-            )?;
+            self.check_acquisition_keys(tip, &task.acquired.lock(), &BTreeSet::new())?;
 
             if view.head != *validation_anchor || view.now < checked_at {
                 if let Some(task) = self.tasks.get_mut(&tip) {
@@ -710,10 +688,7 @@ impl Node {
                         let present = self.store.byte_length(key).is_ok();
                         if let Some(task) = self.tasks.get_mut(&tip) {
                             task.waiting = (!present).then_some(key);
-                            task.acquired
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .insert(key);
+                            task.acquired.lock().insert(key);
                         }
                         return Ok(if present {
                             EvaluationProgress::Pending
@@ -754,10 +729,7 @@ impl Node {
                         } else {
                             self.check_acquisition_keys(
                                 tip,
-                                &task
-                                    .acquired
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner()),
+                                &task.acquired.lock(),
                                 &BTreeSet::new(),
                             )
                         };

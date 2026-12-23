@@ -1,10 +1,11 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod api;
 mod secure_file;
 mod tcp;
+#[cfg(feature = "tui")]
 mod tui;
 
-pub mod api;
 pub mod cli;
 pub mod codec;
 pub mod consensus;

@@ -1,9 +1,10 @@
 use super::*;
 use crate::status::reporting::Event as LogEvent;
+use grin_util::{Mutex, RwLock};
 use ratatui::{backend::TestBackend, Terminal};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex, RwLock},
+    sync::Arc,
 };
 
 fn reporting() -> Reporting {
@@ -108,7 +109,7 @@ fn conditions_survive_repeated_retries_and_all_tabs_render_at_both_sizes() {
     let reporting = reporting();
     assert!(reporting.condition("Storage", Some("database capacity".into())));
     assert!(!reporting.condition("Storage", Some("database capacity".into())));
-    reporting.events.lock().unwrap().push_back(LogEvent {
+    reporting.events.lock().push_back(LogEvent {
         time: chrono::Local::now(),
         level: log::Level::Warn,
         source: "g2pool::storage".into(),
