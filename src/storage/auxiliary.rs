@@ -78,7 +78,7 @@ impl Store {
         registration: &crate::wallet::CataloguePlan,
     ) -> Result<()> {
         let mut tx = self.reader.env.write_txn()?;
-        self.stage_in(&mut tx, &registration.objects, false)?;
+        self.stage_in(&mut tx, &registration.objects, false, false)?;
         if self.reader.aux.get(&tx, WALLET_CATALOGUE)? != registration.previous.as_deref() {
             return Err(Error::View);
         }
@@ -154,7 +154,7 @@ impl Store {
         if count >= SOLUTION_RECORDS || journal_bytes > SOLUTION_RESERVE_BYTES {
             return Err(Error::Capacity("solution journal"));
         }
-        self.stage_in(&mut tx, objects, true)?;
+        self.stage_in(&mut tx, objects, true, false)?;
         self.check_closure(&mut tx, &required)?;
         // The journal and object pages in excess of the ordinary cap share the reserve.
         let object_bytes = page_bytes(self.reader.objects.stat(&tx)?);

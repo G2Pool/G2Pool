@@ -40,13 +40,7 @@ fn evicted_acquisition_cannot_stage_a_late_download_reply() {
     .unwrap();
     let key = object.key;
     assert!(matches!(
-        stage_download(
-            &node,
-            vec![object],
-            BTreeMap::new(),
-            ([1; 32], &lease),
-            &store_path
-        ),
+        stage_download(&node, vec![object], ([1; 32], &lease), &store_path),
         Err(Error::Cancelled)
     ));
     assert!(matches!(

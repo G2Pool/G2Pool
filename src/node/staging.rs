@@ -1,10 +1,8 @@
 use super::*;
-use crate::{
-    limits::Budget,
-    native::{IntrinsicWork, Work},
-    network::download::Lease,
-};
+use crate::{limits::Budget, native::Work, network::download::Lease};
 use std::time::Instant;
+
+const MAX_STAGED_WORK: usize = 256;
 
 #[derive(Clone, Copy)]
 pub(crate) enum StageOrigin<'a> {
@@ -31,6 +29,7 @@ pub(crate) struct VerifiedStage<'a> {
     origin: StageOrigin<'a>,
     probe: Option<(Id, Job, u64)>,
     core_view: Option<(Anchor, i64)>,
+    verified_cores: Vec<(Id, Arc<Work>, Id)>,
     objects: Vec<Object>,
 }
 
@@ -52,13 +51,6 @@ fn package_bytes(objects: &[Object]) -> Result<usize> {
 
 impl<'a> Stage<'a> {
     pub(crate) fn run(self) -> Result<VerifiedStage<'a>> {
-        self.run_with_intrinsic(BTreeMap::new())
-    }
-
-    pub(crate) fn run_with_intrinsic(
-        self,
-        mut checked: BTreeMap<Id, IntrinsicWork>,
-    ) -> Result<VerifiedStage<'a>> {
         let view = match self.core_stage {
             Some(CoreStage {
                 ref chain, profile, ..
@@ -66,14 +58,17 @@ impl<'a> Stage<'a> {
             None => None,
         };
         let budget = Budget::new(self.limits, self.cancel);
+        let mut verified_cores = Vec::new();
         for object in &self.objects {
             budget.check()?;
             if object.key.kind == Kind::Core {
                 let view = view.as_ref().expect("core view");
-                match checked.remove(&object.key.id) {
-                    Some(core) => core.verify(view)?,
-                    None => Work::verify_keyed(&object.bytes, object.key.id, view)?,
-                };
+                let work = Work::verify_keyed(&object.bytes, object.key.id, view)?;
+                verified_cores.push((
+                    object.key.id,
+                    Arc::new(work),
+                    crate::storage::physical_digest(&object.bytes),
+                ));
             } else {
                 Key::checked(object.key.kind, object.key.id, &object.bytes)?;
             }
@@ -89,12 +84,22 @@ impl<'a> Stage<'a> {
             origin: self.origin,
             probe: self.probe,
             core_view,
+            verified_cores,
             objects: self.objects,
         })
     }
 }
 
 impl Node {
+    fn cache_staged_work(&mut self, id: Id, work: Arc<Work>, digest: Id) {
+        if self.staged_work.len() >= MAX_STAGED_WORK && !self.staged_work.contains_key(&id) {
+            if let Some(first) = self.staged_work.keys().next().copied() {
+                self.staged_work.remove(&first);
+            }
+        }
+        self.staged_work.insert(id, (work, digest));
+    }
+
     pub(crate) fn prepare_staging<'a>(
         &self,
         objects: Vec<Object>,
@@ -124,7 +129,10 @@ impl Node {
                     .find(|object| object.key == Key::new(Kind::Core, tip))
             })
             .and_then(|object| {
-                Self::probe_info(&object.bytes).map(|(job, diff)| (object.key.id, job, diff))
+                (Core::encoded_work_id(&object.bytes).ok() == Some(object.key.id))
+                    .then(|| Self::probe_info(&object.bytes))
+                    .flatten()
+                    .map(|(job, diff)| (object.key.id, job, diff))
             });
         if let Some((tip, job, diff)) = &probe {
             if !self.allows_probe(*tip, job, *diff, &self.view()?) {
@@ -175,10 +183,11 @@ impl Node {
             self.ensure_view()?;
             let view = self.view()?;
             // The incumbent and ingress floor can change during verification.
-            if verified.probe.as_ref().is_some_and(|(tip, job, diff)| {
-                !self.tasks.contains_key(tip) && !self.allows_probe(*tip, job, *diff, &view)
-            }) {
-                return Ok(false);
+            if let Some((tip, job, diff)) = &verified.probe {
+                if !self.tasks.contains_key(tip) && !self.allows_probe(*tip, job, *diff, &view) {
+                    self.ignore_weak(*tip);
+                    return Ok(false);
+                }
             }
             if view.now < *checked_at || (view.head != *head && !view.extends(head)?) {
                 return Err(Error::View);
@@ -193,22 +202,40 @@ impl Node {
             }
             StageOrigin::Local => None,
         };
+        let mut committed_only = None;
         match self.commit_stage_objects(owner, &verified.objects) {
             Err(Error::Capacity(_)) if owner.is_some() => {
                 // Optional prefetch can outgrow the space available at arrival.
                 let StageOrigin::Download { lease, .. } = verified.origin else {
                     unreachable!("acquisition owner requires download")
                 };
+                let required_key = lease.required();
                 let Some(required) = verified
                     .objects
                     .iter()
-                    .find(|object| object.key == lease.required())
+                    .find(|object| object.key == required_key)
                 else {
                     return Ok(false);
                 };
                 self.commit_stage_objects(owner, std::slice::from_ref(required))?;
+                committed_only = Some(required_key);
             }
             result => result?,
+        }
+        let cores = verified.verified_cores.into_iter().filter(|(id, _, _)| {
+            committed_only.is_none_or(|only| only == Key::new(Kind::Core, *id))
+        });
+        if let Some(session) = owner
+            .and_then(|tip| self.tasks.get_mut(&tip))
+            .and_then(|task| task.session.as_mut())
+        {
+            for (id, work, digest) in cores {
+                session.seed_work(id, work, digest);
+            }
+        } else {
+            for (id, work, digest) in cores {
+                self.cache_staged_work(id, work, digest);
+            }
         }
         Ok(true)
     }

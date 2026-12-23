@@ -11,7 +11,7 @@ const LIFETIME: Duration = Duration::from_secs(ACQUISITION_LIFETIME);
 const MAX_IGNORED_WEAK: usize = 256;
 
 pub(super) struct Task {
-    session: Option<Session>,
+    pub(super) session: Option<Session>,
     pub(super) acquired: Arc<Mutex<BTreeSet<Key>>>,
     pub(super) in_flight: bool,
     turn_done: Option<Arc<TurnCompletion>>,
@@ -288,11 +288,24 @@ impl Node {
         self.tasks.insert(tip, task);
         Ok(())
     }
+    pub(super) fn ignore_weak(&mut self, tip: Id) {
+        if self.ignored_weak.contains(&tip) {
+            return;
+        }
+        if self.ignored_weak.len() == MAX_IGNORED_WEAK {
+            self.ignored_weak.pop_front();
+        }
+        self.ignored_weak.push_back(tip);
+    }
+
     fn prepare_acquisition(&mut self, tip: Id, anchor: &Anchor, critical: bool) -> Result<()> {
         if !self.tasks.contains_key(&tip) {
             let mut session = self
                 .seed_acquisition(tip, anchor)?
                 .unwrap_or_else(|| Session::new(tip, anchor.clone(), self.profile.pool_id));
+            if let Some((work, digest)) = self.staged_work.remove(&tip) {
+                session.seed_work(tip, work, digest);
+            }
             let mut keys = session.acquired();
             keys.insert(Key::new(Kind::Core, tip));
             self.admit_task(tip, Task::new(session, keys, critical))?;
@@ -649,10 +662,7 @@ impl Node {
                     if !choose && !uncle_eligible {
                         view.check_anchor_view()?;
                         self.tasks.remove(&tip);
-                        if self.ignored_weak.len() == MAX_IGNORED_WEAK {
-                            self.ignored_weak.pop_front();
-                        }
-                        self.ignored_weak.push_back(tip);
+                        self.ignore_weak(tip);
                         return Ok(EvaluationProgress::Known);
                     }
                     self.tasks.get_mut(&tip).expect("ranked task").rank_checked = true;

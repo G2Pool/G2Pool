@@ -66,17 +66,15 @@ impl IpBans {
         let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|_, entry| entry.expires > now);
         if entries.len() == MAX_BANS && !entries.contains_key(&ip) {
-            // Prefer to drop expiring warnings before any active ban.
-            let oldest = entries
+            // Only evict sub-threshold warnings; never let new warnings or bans evict an active ban.
+            let Some(oldest) = entries
                 .iter()
-                .min_by_key(|(_, entry)| {
-                    (
-                        entry.count >= PROTOCOL_VIOLATION_BAN_THRESHOLD,
-                        entry.expires,
-                    )
-                })
+                .filter(|(_, entry)| entry.count < PROTOCOL_VIOLATION_BAN_THRESHOLD)
+                .min_by_key(|(_, entry)| entry.expires)
                 .map(|(ip, _)| *ip)
-                .expect("full ban table");
+            else {
+                return false;
+            };
             entries.remove(&oldest);
         }
         let entry = entries.entry(ip).or_insert(Entry {

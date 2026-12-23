@@ -63,6 +63,10 @@ impl Session {
         }
     }
 
+    pub(crate) fn seed_work(&mut self, id: Id, work: Arc<Work>, digest: Id) {
+        self.state.facts.insert_work(id, work, digest);
+    }
+
     pub(crate) fn rebase(&mut self, view: &View<'_>) -> Result<()> {
         let rank = &mut self.ranking;
         if rank.anchor == view.head {

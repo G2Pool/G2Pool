@@ -31,7 +31,9 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const FEELER_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEPALIVE: Duration = Duration::from_secs(15);
 const IDLE: Duration = Duration::from_secs(90);
+const READ_PROGRESS_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_PROGRESS_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_CHUNK_BYTES: usize = 16 * 1024;
 const MAGIC: [u8; 4] = *b"G2P1";
 pub(super) const REQ: u8 = 0;
 pub(super) const RESP: u8 = 1;
@@ -98,6 +100,31 @@ impl NoticeInbox {
     }
 }
 
+#[derive(Default)]
+struct ControlQueue {
+    notice: Option<Message>,
+    peer_addrs: Option<Message>,
+    ping: bool,
+    pong: bool,
+}
+
+impl ControlQueue {
+    fn pop(&mut self) -> Option<Message> {
+        if self.pong {
+            self.pong = false;
+            return Some(Message::Pong);
+        }
+        if self.ping {
+            self.ping = false;
+            return Some(Message::Ping);
+        }
+        if let Some(message) = self.notice.take() {
+            return Some(message);
+        }
+        self.peer_addrs.take()
+    }
+}
+
 struct Frame {
     lane: u8,
     message: Message,
@@ -113,8 +140,10 @@ struct Flight {
 
 pub(super) struct Connection {
     address: SocketAddr,
-    inbound: bool,
+    pub(super) inbound: bool,
     send: mpsc::Sender<Frame>,
+    control: Arc<Mutex<ControlQueue>>,
+    control_wake: Arc<Notify>,
     bulk: Arc<Semaphore>,
     pending: Mutex<Option<Flight>>,
     inbox: Mutex<NoticeInbox>,
@@ -122,11 +151,19 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    fn new(address: SocketAddr, inbound: bool, send: mpsc::Sender<Frame>) -> Self {
+    fn new(
+        address: SocketAddr,
+        inbound: bool,
+        send: mpsc::Sender<Frame>,
+        control: Arc<Mutex<ControlQueue>>,
+        control_wake: Arc<Notify>,
+    ) -> Self {
         Self {
             address,
             inbound,
             send,
+            control,
+            control_wake,
             bulk: Arc::new(Semaphore::new(1)),
             pending: Mutex::default(),
             inbox: Mutex::default(),
@@ -142,6 +179,26 @@ impl Connection {
                 _bulk: None,
             })
             .map_err(|_| Error::Capacity("pool write queue"))
+    }
+
+    fn queue_notice(&self, heads: Vec<Id>) {
+        self.control.lock().unwrap().notice = Some(Message::Notice(heads));
+        self.control_wake.notify_one();
+    }
+
+    fn queue_peer_addrs(&self, port: u16, addresses: Vec<SocketAddr>) {
+        self.control.lock().unwrap().peer_addrs = Some(Message::PeerAddrs { port, addresses });
+        self.control_wake.notify_one();
+    }
+
+    fn queue_ping(&self) {
+        self.control.lock().unwrap().ping = true;
+        self.control_wake.notify_one();
+    }
+
+    fn queue_pong(&self) {
+        self.control.lock().unwrap().pong = true;
+        self.control_wake.notify_one();
     }
 
     pub(super) async fn request(&self, request: Message) -> Result<Message> {
@@ -198,7 +255,7 @@ pub(super) struct Server {
     pub(super) peers: peers::SharedBook,
     pub(super) bans: IpBans,
     listen_port: u16,
-    data: Arc<Serving>,
+    pub(super) data: Arc<Serving>,
     serving: Arc<Semaphore>,
     connected: Arc<AtomicUsize>,
     pub(super) verified_outbound: Arc<RwLock<Vec<SocketAddr>>>,
@@ -230,8 +287,9 @@ impl Server {
         &self,
         peer: &Connection,
         read: impl tokio::io::AsyncRead + Unpin,
+        req_tx: mpsc::Sender<Message>,
     ) -> Result<()> {
-        let result = self.read_loop(peer, read).await;
+        let result = self.read_loop(peer, read, req_tx).await;
         if let Err(Error::Invalid(reason)) = &result {
             // Record the IP ban before returning and letting select! drop the socket write half.
             self.bans
@@ -244,6 +302,7 @@ impl Server {
         &self,
         peer: &Connection,
         mut read: impl tokio::io::AsyncRead + Unpin,
+        req_tx: mpsc::Sender<Message>,
     ) -> Result<()> {
         loop {
             let mut header = [0; 5];
@@ -260,10 +319,7 @@ impl Server {
             if len == 0 || len > ceiling {
                 return Err(Error::Invalid("pool frame length"));
             }
-            let mut payload = vec![0; len];
-            timeout(duration, read.read_exact(&mut payload))
-                .await
-                .map_err(|_| Error::PoolRpcTimeout)??;
+            let payload = read_payload(&mut read, len, duration).await?;
             let message =
                 Message::decode(&payload).map_err(|_| Error::Invalid("pool message decode"))?;
             match lane {
@@ -279,11 +335,9 @@ impl Server {
                 }
                 REQ => {
                     message.validate_request()?;
-                    if message.is_bulk() {
-                        self.serve(peer, message).await?;
-                    } else {
-                        peer.queue(RESP, self.data.heads().map_or(Message::Busy, Message::Tips))?;
-                    }
+                    req_tx
+                        .try_send(message)
+                        .map_err(|_| Error::Invalid("pipelined pool requests"))?;
                 }
                 ONE_WAY => self.receive_notice(peer, message)?,
                 _ => return Err(Error::Invalid("pool request lane")),
@@ -291,10 +345,28 @@ impl Server {
         }
     }
 
+    async fn responder(
+        &self,
+        peer: &Connection,
+        mut requests: mpsc::Receiver<Message>,
+    ) -> Result<()> {
+        while let Some(request) = requests.recv().await {
+            if request.is_bulk() {
+                self.serve(peer, request).await?;
+            } else {
+                peer.queue(RESP, self.data.heads().map_or(Message::Busy, Message::Tips))?;
+            }
+        }
+        Ok(())
+    }
+
     fn receive_notice(&self, peer: &Connection, message: Message) -> Result<()> {
         let tips = match message {
             Message::Notice(tips) => tips,
-            Message::Ping => return peer.queue(ONE_WAY, Message::Pong),
+            Message::Ping => {
+                peer.queue_pong();
+                return Ok(());
+            }
             Message::Pong => return Ok(()),
             Message::PeerAddrs { port, addresses } => {
                 if let Ok(mut book) = self.peers.try_write() {
@@ -354,13 +426,7 @@ impl Server {
             let addresses = self.peers.try_read().ok().map(|book| book.addresses());
             let delay = if let Some(mut addresses) = addresses {
                 addresses.retain(|address| *address != peer.address);
-                peer.queue(
-                    ONE_WAY,
-                    Message::PeerAddrs {
-                        port: self.listen_port,
-                        addresses,
-                    },
-                )?;
+                peer.queue_peer_addrs(self.listen_port, addresses);
                 super::peer_interval()
             } else {
                 Duration::from_secs(3)
@@ -376,7 +442,7 @@ impl Server {
             tokio::pin!(published);
             published.as_mut().enable();
             if let Some(heads) = self.data.heads().filter(|heads| *heads != previous) {
-                peer.queue(ONE_WAY, Message::Notice(heads.clone()))?;
+                peer.queue_notice(heads.clone());
                 previous = heads;
             }
             published.await;
@@ -423,7 +489,9 @@ impl Server {
                         .push(peer.address);
                     verified = true;
                 }
-            } else if verified && session.observed_selection.is_none() {
+            } else if verified
+                && (session.observed_selection.is_none() || matches!(outcome, Ok((_, false))))
+            {
                 self.verified_outbound
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -510,42 +578,106 @@ pub(super) async fn run_peer(
         Connected(server.connected.clone())
     });
     let (send, receive) = mpsc::channel(16);
-    let peer = Connection::new(address, inbound, send);
+    let (req_tx, req_rx) = mpsc::channel(2);
+    let control = Arc::new(Mutex::new(ControlQueue::default()));
+    let control_wake = Arc::new(Notify::new());
+    let peer = Connection::new(
+        address,
+        inbound,
+        send,
+        control.clone(),
+        control_wake.clone(),
+    );
     let (read, write) = socket.split();
-    let session = async {
-        tokio::select! {
-            result = server.reader(&peer, read) => result,
-            result = writer(write, receive) => result,
-            result = server.gossip(&peer) => result,
-            result = server.broadcast(&peer) => result,
-            result = keepalive(&peer) => result,
-            result = server.synchronize(&peer, &stop, &last_useful, feeler) => result,
-        }
-    };
     if feeler {
+        let session = async {
+            tokio::select! {
+                result = server.reader(&peer, read, req_tx) => result,
+                result = server.responder(&peer, req_rx) => result,
+                result = writer(write, receive, control, control_wake) => result,
+                result = server.synchronize(&peer, &stop, &last_useful, true) => result,
+            }
+        };
         timeout(FEELER_TIMEOUT, session)
             .await
             .map_err(|_| Error::PoolRpcTimeout)?
     } else {
-        session.await
+        tokio::select! {
+            result = server.reader(&peer, read, req_tx) => result,
+            result = server.responder(&peer, req_rx) => result,
+            result = writer(write, receive, control, control_wake) => result,
+            result = server.gossip(&peer) => result,
+            result = server.broadcast(&peer) => result,
+            result = keepalive(&peer) => result,
+            result = server.synchronize(&peer, &stop, &last_useful, false) => result,
+        }
     }
+}
+
+async fn read_payload(
+    read: &mut (impl tokio::io::AsyncRead + Unpin),
+    len: usize,
+    duration: Duration,
+) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + duration;
+    let mut payload = Vec::with_capacity(len.min(READ_CHUNK_BYTES));
+    while payload.len() < len {
+        let start = payload.len();
+        let step = (len - start).min(READ_CHUNK_BYTES);
+        payload.resize(start + step, 0);
+        let step_deadline = deadline.min(Instant::now() + READ_PROGRESS_TIMEOUT);
+        let read_bytes =
+            tokio::time::timeout_at(step_deadline, read.read(&mut payload[start..start + step]))
+                .await
+                .map_err(|_| Error::PoolRpcTimeout)??;
+        if read_bytes == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        payload.truncate(start + read_bytes);
+    }
+    Ok(payload)
 }
 
 async fn keepalive(peer: &Connection) -> Result<()> {
     loop {
         sleep(KEEPALIVE).await;
-        peer.queue(ONE_WAY, Message::Ping)?;
+        peer.queue_ping();
     }
 }
 
 async fn writer(
     mut write: impl tokio::io::AsyncWrite + Unpin,
     mut receive: mpsc::Receiver<Frame>,
+    control: Arc<Mutex<ControlQueue>>,
+    control_wake: Arc<Notify>,
 ) -> Result<()> {
-    while let Some(frame) = receive.recv().await {
-        write_frame(&mut write, frame.lane, &frame.message).await?;
+    loop {
+        if let Ok(frame) = receive.try_recv() {
+            write_frame(&mut write, frame.lane, &frame.message).await?;
+            continue;
+        }
+        let message = control.lock().unwrap().pop();
+        if let Some(message) = message {
+            write_frame(&mut write, ONE_WAY, &message).await?;
+            continue;
+        }
+        let notified = control_wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let message = control.lock().unwrap().pop();
+        if let Some(message) = message {
+            write_frame(&mut write, ONE_WAY, &message).await?;
+            continue;
+        }
+        tokio::select! {
+            biased;
+            frame = receive.recv() => {
+                let Some(frame) = frame else { return Ok(()); };
+                write_frame(&mut write, frame.lane, &frame.message).await?;
+            }
+            _ = notified => {}
+        }
     }
-    Ok(())
 }
 
 pub(super) async fn write_frame(

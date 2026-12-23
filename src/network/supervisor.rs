@@ -194,6 +194,9 @@ impl Network {
                 peer.task.abort();
             }
         }
+        if self.server.data.native_sync.is_syncing() {
+            return;
+        }
         let slots = OUTBOUND_PEERS.saturating_sub(
             self.active
                 .values()
@@ -299,7 +302,10 @@ impl Network {
             Role::Outbound => !cancelled,
             Role::Feeler => matches!(&result, Ok((_, Err(_)))),
         };
-        if failed && !self.stop.load(Ordering::Acquire) {
+        if failed
+            && !self.stop.load(Ordering::Acquire)
+            && !self.server.data.native_sync.is_syncing()
+        {
             self.server
                 .peers
                 .write()

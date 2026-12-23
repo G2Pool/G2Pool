@@ -166,6 +166,11 @@ impl Facts {
     pub(crate) fn work(&self, id: Id) -> Option<&Work> {
         self.work.get(&id).map(|core| core.work.as_ref())
     }
+    pub(crate) fn insert_work(&mut self, id: Id, work: Arc<Work>, digest: Id) {
+        self.work
+            .entry(id)
+            .or_insert(AuthenticatedWork { work, digest });
+    }
     pub(crate) fn branch(&self) -> Option<&Arc<Ledger>> {
         self.topology.as_ref()
     }

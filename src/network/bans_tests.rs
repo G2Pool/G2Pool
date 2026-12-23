@@ -34,13 +34,25 @@ fn normalized_prefixes_expiry_extension_and_loopback() {
 }
 
 #[test]
-fn full_table_remains_bounded_and_accepts_new_bans() {
+fn full_table_protects_active_bans_and_evicts_warnings() {
     let bans = IpBans::default();
     let now = Instant::now();
     let ip = |n: u64| IpAddr::from([10, 0, (n / 256) as u8, n as u8]);
-    for n in 0..=MAX_BANS as u64 {
+    for n in 0..MAX_BANS as u64 {
         ban_at(&bans, ip(n), now + Duration::from_nanos(n));
     }
-    assert!(!bans.contains_at(ip(0), now));
-    assert!(bans.contains_at(ip(MAX_BANS as u64), now));
+    assert!(!bans.record_at(ip(MAX_BANS as u64), now + Duration::from_secs(1)));
+    assert!(bans.contains_at(ip(0), now));
+    assert!(!bans.contains_at(ip(MAX_BANS as u64), now));
+
+    // A sub-threshold warning is evicted to make room when the table is full.
+    let bans = IpBans::default();
+    for n in 0..(MAX_BANS - 1) as u64 {
+        ban_at(&bans, ip(n), now + Duration::from_nanos(n));
+    }
+    let warning = ip(MAX_BANS as u64);
+    assert!(!bans.record_at(warning, now));
+    ban_at(&bans, ip(MAX_BANS as u64 + 1), now + Duration::from_secs(1));
+    assert!(bans.contains_at(ip(0), now));
+    assert!(bans.contains_at(ip(MAX_BANS as u64 + 1), now));
 }

@@ -363,48 +363,47 @@ async fn maintain(
                 Err(error) => return Err(error),
             };
         }
-        if woke_acquisition || acquisition_retry.is_some_and(|retry| Instant::now() >= retry) {
-            while !stop.load(Ordering::Acquire) {
-                let result = (|| -> Result<bool> {
-                    let turn = node
-                        .lock()
-                        .map_err(|_| Error::Invalid("node poisoned"))?
-                        .prepare_acquisition_continuation()?;
-                    let Some(turn) = turn else {
-                        return Ok(false);
-                    };
-                    let (mut turn, outcome) = turn.run();
-                    let ready = turn.take_ready_block();
-                    let progressed = turn.progressed(&outcome);
-                    let result = node
-                        .lock()
-                        .map_err(|_| Error::Invalid("node poisoned"))?
-                        .finish_turn(turn, outcome)
-                        .map(|_| progressed);
-                    if let Some((chain, block)) = ready {
-                        crate::mining::submission::submit_journaled_winner(&chain, block);
-                    }
-                    result
-                })();
-                match result {
-                    Ok(true) => continue,
-                    Ok(false) => {
-                        acquisition_retry = node
-                            .lock()
-                            .map_err(|_| Error::Invalid("node poisoned"))?
-                            .next_acquisition_retry()
-                            .map(|retry| retry.max(Instant::now() + Duration::from_millis(200)));
-                    }
-                    Err(Error::Cancelled) if stop.load(Ordering::Acquire) => return Ok(None),
-                    Err(error @ Error::Invalid("node poisoned")) => return Err(error),
-                    Err(error) => {
-                        if !preparation_deferred(&error) {
-                            log::warn!("pool acquisition continuation: {error}");
-                        }
-                        acquisition_retry = Some(Instant::now() + Duration::from_secs(1));
-                    }
+        if (woke_acquisition || acquisition_retry.is_some_and(|retry| Instant::now() >= retry))
+            && !stop.load(Ordering::Acquire)
+        {
+            let result = (|| -> Result<bool> {
+                let turn = node
+                    .lock()
+                    .map_err(|_| Error::Invalid("node poisoned"))?
+                    .prepare_acquisition_continuation()?;
+                let Some(turn) = turn else {
+                    return Ok(false);
+                };
+                let (mut turn, outcome) = turn.run();
+                let ready = turn.take_ready_block();
+                let progressed = turn.progressed(&outcome);
+                let result = node
+                    .lock()
+                    .map_err(|_| Error::Invalid("node poisoned"))?
+                    .finish_turn(turn, outcome)
+                    .map(|_| progressed);
+                if let Some((chain, block)) = ready {
+                    crate::mining::submission::submit_journaled_winner(&chain, block);
                 }
-                break;
+                result
+            })();
+            match result {
+                Ok(true) => acquisition_retry = Some(Instant::now()),
+                Ok(false) => {
+                    acquisition_retry = node
+                        .lock()
+                        .map_err(|_| Error::Invalid("node poisoned"))?
+                        .next_acquisition_retry()
+                        .map(|retry| retry.max(Instant::now() + Duration::from_millis(200)));
+                }
+                Err(Error::Cancelled) if stop.load(Ordering::Acquire) => return Ok(None),
+                Err(error @ Error::Invalid("node poisoned")) => return Err(error),
+                Err(error) => {
+                    if !preparation_deferred(&error) {
+                        log::warn!("pool acquisition continuation: {error}");
+                    }
+                    acquisition_retry = Some(Instant::now() + Duration::from_secs(1));
+                }
             }
         }
         if stop.load(Ordering::Acquire) {
@@ -448,13 +447,27 @@ async fn maintain(
         }
         let now = Instant::now();
         if now >= next_collection {
-            let result = {
-                // Publication holds the node lock while it registers a job.
-                // Take the live job roots under that same lock.
-                let mut node = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
-                let job_roots = mining.job_roots()?;
-                node.collect_turn(crate::unix_now(), &job_roots)
-            };
+            let result = (|| -> Result<usize> {
+                let collect_now = crate::unix_now();
+                let (store, keep) = {
+                    // Publication holds the node lock while it registers a job.
+                    // Take the live job roots under that same lock.
+                    let mut guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+                    let job_roots = mining.job_roots()?;
+                    guard.prepare_collect(&job_roots)?
+                };
+                let plan = store.plan_collect(&keep, collect_now)?;
+                let removed = store.apply_collect(plan, collect_now, |commit| {
+                    let guard = node.lock().map_err(|_| Error::Invalid("node poisoned"))?;
+                    let job_roots = mining.job_roots()?;
+                    let roots = guard.live_collection_roots(&job_roots)?;
+                    commit(&roots)
+                })?;
+                node.lock()
+                    .map_err(|_| Error::Invalid("node poisoned"))?
+                    .finish_collect()?;
+                Ok(removed)
+            })();
             let finished = Instant::now();
             next_collection = match result {
                 Ok(_) => {
@@ -526,7 +539,14 @@ async fn maintain(
 }
 
 fn persist_peer_book(book: &SharedBook) -> Result<()> {
-    book.read().unwrap_or_else(|e| e.into_inner()).persist()
+    let snapshot = book
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot_for_persist()?;
+    if let Some((store, bytes)) = snapshot {
+        store.write_peers(&bytes)?;
+    }
+    Ok(())
 }
 
 fn service_runtime(network: ChainTypes) -> std::io::Result<TokioRuntime> {
@@ -990,6 +1010,8 @@ async fn run_services(
                 stop_rx.clone(),
                 dns_seeds,
                 verified_outbound,
+                native_sync.clone(),
+                heads_wake.clone(),
             )));
     }
     runtime.async_workers.push(handle.spawn(maintain(

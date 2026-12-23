@@ -80,28 +80,48 @@ impl Node {
         Ok(true)
     }
 
-    /// Reclaim unowned objects even when the native chain is syncing.
-    pub(crate) fn collect_turn(&mut self, now: u64, job_roots: &BTreeSet<Key>) -> Result<usize> {
+    pub(crate) fn prepare_collect(
+        &mut self,
+        job_roots: &BTreeSet<Key>,
+    ) -> Result<(Store, BTreeSet<Key>)> {
         if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
         self.release_abandoned();
-        let mut published = match self.expire_dormant_heads() {
+        let published = match self.expire_dormant_heads() {
             Ok(count) => count > 0,
             Err(error) => {
                 log::warn!("dormant head expiry deferred: {error}");
                 false
             }
         };
-        let mut keep = self.collection_keep()?;
-        keep.extend(job_roots.iter().copied());
-        let removed = self.store.collect(&keep, now)?;
-        if self.trim_oldest_head_if_full()? {
-            published = true;
-        }
         if published {
             self.publish_snapshot()?;
         }
+        let keep = self.live_collection_roots(job_roots)?;
+        Ok((self.store.clone(), keep))
+    }
+
+    pub(crate) fn live_collection_roots(&self, job_roots: &BTreeSet<Key>) -> Result<BTreeSet<Key>> {
+        let mut keep = self.collection_keep()?;
+        keep.extend(job_roots.iter().copied());
+        Ok(keep)
+    }
+
+    pub(crate) fn finish_collect(&mut self) -> Result<()> {
+        if self.trim_oldest_head_if_full()? {
+            self.publish_snapshot()?;
+        }
+        Ok(())
+    }
+
+    /// Reclaim unowned objects even when the native chain is syncing.
+    #[cfg(test)]
+    pub(crate) fn collect_turn(&mut self, now: u64, job_roots: &BTreeSet<Key>) -> Result<usize> {
+        let (store, keep) = self.prepare_collect(job_roots)?;
+        let plan = store.plan_collect(&keep, now)?;
+        let removed = store.apply_collect(plan, now, |commit| commit(&keep))?;
+        self.finish_collect()?;
         Ok(removed)
     }
 }

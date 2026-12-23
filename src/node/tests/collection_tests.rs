@@ -77,3 +77,72 @@ fn collection_protects_active_acquisitions_and_jobs_across_native_sync() {
         Err(Error::Unavailable(_))
     ));
 }
+
+#[test]
+fn dormant_head_expiry_and_oldest_head_trimming() {
+    let (mut node, _dir) = test_node_with_limits(
+        None,
+        StorageLimits {
+            objects: 6,
+            heads: 4,
+            ..Default::default()
+        },
+    );
+    let anchor0 = node.view().unwrap().head;
+    let oldest = [1; 32];
+    let dormant = [2; 32];
+    let selected = [3; 32];
+    let eval = |tip: Id, anchor: Anchor| Evaluation {
+        tip,
+        anchor,
+        primary: BTreeSet::from([tip]),
+        required: BTreeSet::new(),
+    };
+    let rev = node.store.revision().unwrap();
+    let rev = node
+        .store
+        .promote(rev.as_ref(), &eval(oldest, anchor0.clone()), true, &[], |_| {
+            Ok(())
+        })
+        .unwrap();
+    node.store
+        .promote(Some(&rev), &eval(dormant, anchor0), false, &[], |_| Ok(()))
+        .unwrap();
+
+    let steps = node.profile.lifetime().max(1);
+    for step in 0..steps {
+        let parent = node.chain.head_header().unwrap();
+        let block = native_block(&node, &parent, 700_000 + step as u32);
+        node.chain
+            .process_block(block, grin_chain::Options::MINE)
+            .unwrap();
+    }
+    let current = node.view().unwrap().head;
+    assert!(node.profile.finance_low(current.height) > 0);
+    node.store
+        .promote(Some(&rev), &eval(selected, current), true, &[], |_| Ok(()))
+        .unwrap();
+    node.best = Some(selected);
+
+    let fillers: Vec<_> = (0..5u8)
+        .map(|n| {
+            Object::content(&TxOnly {
+                native: Blob(vec![n]),
+            })
+            .unwrap()
+        })
+        .collect();
+    node.store.stage_checked(&fillers).unwrap();
+    let now = crate::unix_now();
+    node.native_sync.update(grin_chain::SyncStatus::Initial);
+    // While syncing, collect_turn trims the oldest head under pressure without expiring dormant heads.
+    node.collect_turn(now, &BTreeSet::new()).unwrap();
+    let tips: BTreeSet<_> = node.store.heads().unwrap().into_iter().map(|h| h.tip).collect();
+    assert_eq!(tips, BTreeSet::from([dormant, selected]));
+
+    node.native_sync.reset();
+    // Once synced, collect_turn expires the remaining dormant head.
+    node.collect_turn(now, &BTreeSet::new()).unwrap();
+    let tips: BTreeSet<_> = node.store.heads().unwrap().into_iter().map(|h| h.tip).collect();
+    assert_eq!(tips, BTreeSet::from([selected]));
+}
