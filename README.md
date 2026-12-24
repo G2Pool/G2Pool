@@ -1,42 +1,40 @@
 <div align="center">
-    <img src="g2pool.png" width="340" alt="G2Pool">
+  <img src="g2pool.png" width="340" alt="G2Pool">
 
   <a href="https://github.com/G2Pool/G2Pool">G2Pool: P2Pool implementation for Grin</a>
 </div>
 
 ## G2Pool
 
-G2Pool is a non-custodial, peer-to-peer mining pool for Grin, heavily inspired by [Monero P2Pool](https://github.com/SChernykh/p2pool).
+G2Pool is a non-custodial, peer-to-peer mining pool for Grin, inspired by [Monero P2Pool](https://github.com/SChernykh/p2pool).
 
-Unlike Monero P2Pool, Grin cannot pay contributors through a simple address list. Every G2Pool miner pre-signs payout coupons in advance so that when any miner finds a Grin block, the complete coinbase payout construction is already part of the block with no payout coordination after the win.
+Grin has no public addresses on-chain, so a pool cannot pay miners by listing addresses in a coinbase. Instead, every G2Pool miner pre-signs payout coupons in advance. When any miner finds a Grin block, the complete coinbase paying recent contributors is built directly into the block with no post-win coordination.
 
-Each G2Pool node embeds a Grin node and Grin wallet in one binary.
+Each `g2pool` binary embeds a Grin node, a Grin wallet, the sharechain engine, and a local Stratum server.
 
-## How to use
+## Quick start
 
-Install:
+Download a prebuilt binary from [GitHub Releases](https://github.com/G2Pool/G2Pool/releases), or build from source:
 
 ```sh
 cargo install --path . --locked
 ```
 
-Start on mainnet:
+Start a mainnet node (opens the terminal UI automatically in interactive terminals, or runs headless under `systemd` / `--no-tui`):
 
 ```sh
 g2pool
 ```
 
-Point your miners or LAN ASICs at the Stratum listener (no pool account or Grin address required; listens on `0.0.0.0:3420` mainnet and `0.0.0.0:13420` testnet by default):
+Point your miners or LAN ASICs at the local Stratum server (no pool account or Grin address needed):
 
 ```text
 <node-ip>:3420
 ```
 
-On a public server, bind to localhost (`--stratum-listen 127.0.0.1:3420`) or firewall port `3420` so only your own rigs can connect.
+Stratum binds to `0.0.0.0:3420` on mainnet (`13420` on testnet) by default. On a public server, bind to localhost (`--stratum-listen 127.0.0.1:3420`) or firewall port `3420` so only your own rigs can connect. Forward TCP `3417` (G2Pool P2P) and `3418` (embedded Grin P2P) if you want to accept inbound peers (`13417` and `13418` on testnet).
 
-G2Pool peers listen on `3417` for mainnet and `13417` for testnet by default (embedded Grin P2P uses `3418` / `13418`). Forward `3417` and `3418` if you want to accept inbound peers.
-
-Check status, back up your 24-word wallet recovery phrase, or withdraw mature rewards via Slatepack:
+Inspect status, back up your 24-word wallet recovery phrase, or withdraw mature rewards via Slatepack:
 
 ```sh
 g2pool status
@@ -46,5 +44,5 @@ g2pool wallet withdraw
 
 ## Documentation
 
-- [How G2Pool works](docs/architecture.md): an end-to-end walkthrough of sharechains, Mimblewimble payout coupons, binding kernels, compact losing-share verification, uncles, fair rounding, fork choice, and how a node runs.
-- [Operator and miner guide](docs/guide.md): installation, using the terminal UI, connecting miners and ASICs, understanding payouts, wallet backups and Slatepack withdrawals, networking, and custom pools.
+- [How G2Pool works](docs/architecture.md): sharechains, pre-signed Mimblewimble payout coupons, cancelling binding kernels, compact losing-share verification, uncles, fair rounding, fork choice, and node operation.
+- [Operator and miner guide](docs/guide.md): installation, terminal UI, connecting miners and ASICs, wallet backups and Slatepack withdrawals, networking, custom pools, and the read-only HTTP API.
