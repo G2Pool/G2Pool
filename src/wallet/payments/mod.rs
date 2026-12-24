@@ -11,7 +11,7 @@ use grin_core::{
 };
 use grin_keychain::{ExtKeychain, Identifier, Keychain, SwitchCommitmentType};
 use grin_util::{
-    secp::{key::SecretKey, pedersen::Commitment},
+    secp::pedersen::Commitment,
     ToHex, ZeroingString,
 };
 use grin_wallet_libwallet::api_impl::owner;
@@ -40,17 +40,18 @@ pub use worker::{PaymentWorker, WorkerAction};
 pub(crate) const MAX_SLATEPACK_BYTES: usize = 2_000_000;
 const MAX_INTENT_BYTES: u64 = (MAX_SLATEPACK_BYTES + 1024) as u64;
 const MAX_STORED_TX_BYTES: u64 = 2_000_000;
+const REBROADCAST_SAFE_DEPTH: u64 = 60;
 
 pub type DaemonPayments = Payments<crate::wallet::payments::DirectNodeClient>;
 pub struct Payments<C: NodeClient + 'static> {
     pub(crate) wallet: Wallet<C>,
-    pub mask: Option<SecretKey>,
     directory: PathBuf,
     pub(super) account: [u8; 33],
     child_indices_reconciled: AtomicBool,
     pub(super) finder: Mutex<Option<FinderReward>>,
     pub(crate) pending_catalogue: AtomicBool,
     pub(crate) restore_gap_applied: AtomicBool,
+    missing_since: Mutex<HashMap<u32, u64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,7 +162,7 @@ pub(crate) fn wallet_restore(
         Ok(())
     })();
     if result.is_err() {
-        fs::remove_dir_all(&directory)?;
+        let _ = fs::remove_dir_all(&directory);
     }
     result
 }
@@ -191,31 +192,29 @@ impl<C: NodeClient + 'static> Payments<C> {
             use std::os::unix::fs::PermissionsExt;
             fs::Permissions::from_mode(0o700)
         })?;
-        let (wallet, mask) = lifecycle::open(data, client, create, passphrase)?;
+        let wallet = lifecycle::open(data, client, create, passphrase)?;
         let mut lock = wallet.lock();
         let backend = lock.lc_provider()?.wallet_inst()?;
-        let signer = super::Signer::from_keychain(backend.keychain(mask.as_ref())?)?;
+        let signer = super::Signer::from_keychain(backend.keychain(None)?)?;
         let account = signer.account();
         let child_indices_reconciled = !Self::init_scan_pending(backend)?;
         if child_indices_reconciled {
-            Self::reconcile_child_indices(backend, mask.as_ref())?;
+            Self::reconcile_child_indices(backend)?;
         }
         drop(lock);
         Ok(Self {
             wallet,
-            mask,
             directory,
             account,
             child_indices_reconciled: AtomicBool::new(child_indices_reconciled),
             finder: Mutex::default(),
             pending_catalogue: AtomicBool::new(false),
             restore_gap_applied: AtomicBool::new(false),
+            missing_since: Mutex::default(),
         })
     }
     pub fn signer(&self) -> Result<super::Signer> {
-        self.with_backend(|backend| {
-            super::Signer::from_keychain(backend.keychain(self.mask.as_ref())?)
-        })
+        self.with_backend(|backend| super::Signer::from_keychain(backend.keychain(None)?))
     }
     fn init_scan_pending(backend: &mut WalletBackend<C, ExtKeychain>) -> Result<bool> {
         Ok(match backend.init_status()? {
@@ -227,7 +226,6 @@ impl<C: NodeClient + 'static> Payments<C> {
 
     fn reconcile_child_indices(
         backend: &mut WalletBackend<C, ExtKeychain>,
-        mask: Option<&SecretKey>,
     ) -> Result<HashMap<Identifier, u32>> {
         // The SDK commits recovered outputs before committing their child counters.
         // A resumed scan skips those rows, so recover the floors from every status.
@@ -247,7 +245,7 @@ impl<C: NodeClient + 'static> Payments<C> {
             }
         }
         if !updates.is_empty() {
-            let mut batch = backend.batch(mask)?;
+            let mut batch = backend.batch(None)?;
             for (parent, floor) in updates {
                 batch.save_child_index(parent, floor)?;
             }
@@ -283,7 +281,7 @@ impl<C: NodeClient + 'static> Payments<C> {
         Ok((parent, index))
     }
     pub(super) fn refresh(&self, chain: &grin_chain::Chain) -> Result<()> {
-        let (tip, incremental_start) = self.with_backend(|backend| {
+        let (tip, incremental_start, at_tip) = self.with_backend(|backend| {
             let tip = backend.w2n_client().get_chain_tip()?;
             let head = direct::wallet_head(chain)?;
             if tip.0 != head.height || tip.1 != head.last_block_h.to_hex() {
@@ -307,26 +305,27 @@ impl<C: NodeClient + 'static> Payments<C> {
                 self.reconcile_reorg(backend, &tip)?;
             }
             let advance = tip.0.saturating_sub(scanned.height);
-            let incremental = canonical
+            let ready = canonical
                 && matches!(backend.init_status()?, WalletInitStatus::InitComplete)
                 && backend.last_confirmed_height()? == scanned.height
-                && (1..=10_000).contains(&advance)
                 && !has_pending_transactions(backend)?;
+            let incremental = ready && (1..=10_000).contains(&advance);
+            let at_tip = ready && advance == 0;
             if incremental {
                 let parent = backend.parent_key_id();
                 grin_wallet_libwallet::refresh_outputs(
                     backend,
-                    self.mask.as_ref(),
+                    None,
                     &parent,
                     false,
                 )?;
             }
-            Ok((tip, incremental.then(|| scanned.height + 1)))
+            Ok((tip, incremental.then(|| scanned.height + 1), at_tip))
         })?;
         if let Some(start) = incremental_start {
             let (mut info, _) = grin_wallet_libwallet::scan(
                 self.wallet.clone(),
-                self.mask.as_ref(),
+                None,
                 false,
                 start,
                 tip.0,
@@ -340,15 +339,16 @@ impl<C: NodeClient + 'static> Payments<C> {
                 if backend.w2n_client().get_chain_tip()? != tip {
                     return Err(Error::Invalid("Grin head changed during wallet refresh"));
                 }
-                let mut batch = backend.batch(self.mask.as_ref())?;
+                self.reconcile_outputs(backend, &tip, false)?;
+                let mut batch = backend.batch(None)?;
                 batch.save_last_scanned_block(info)?;
                 batch.commit()?;
                 Ok(())
             })?;
-        } else {
+        } else if !at_tip {
             let (updated, _) = owner::retrieve_summary_info(
                 self.wallet.clone(),
-                self.mask.as_ref(),
+                None,
                 &None,
                 true,
                 1,
@@ -358,13 +358,17 @@ impl<C: NodeClient + 'static> Payments<C> {
                     "wallet refresh could not validate the native chain",
                 ));
             }
+            self.with_backend(|backend| {
+                Self::require_refreshed_tip(backend, &tip)?;
+                self.reconcile_outputs(backend, &tip, false)
+            })?;
         }
         if !self.child_indices_reconciled.load(Ordering::Acquire) {
             // Keep finder allocation and cache invalidation under the same lock.
             let mut finder = self.finder.lock().unwrap_or_else(|e| e.into_inner());
             self.with_backend(|backend| {
                 Self::require_refreshed_tip(backend, &tip)?;
-                let floors = Self::reconcile_child_indices(backend, self.mask.as_ref())?;
+                let floors = Self::reconcile_child_indices(backend)?;
                 Self::require_refreshed_tip(backend, &tip)?;
                 if finder.as_ref().is_some_and(|(_, _, reward)| {
                     floors
@@ -434,7 +438,7 @@ impl<C: NodeClient + 'static> Payments<C> {
         }
         if !confirmed.is_empty() {
             Self::require_refreshed_tip(backend, tip)?;
-            let mut batch = backend.batch(self.mask.as_ref())?;
+            let mut batch = backend.batch(None)?;
             for entry in confirmed {
                 let parent = entry.parent_key_id.clone();
                 batch.save_tx_log_entry(entry, &parent)?;
@@ -449,44 +453,58 @@ impl<C: NodeClient + 'static> Payments<C> {
         backend: &mut WalletBackend<C, ExtKeychain>,
         tip: &(u64, String),
     ) -> Result<()> {
+        self.reconcile_outputs(backend, tip, true)
+    }
+
+    fn reconcile_outputs(
+        &self,
+        backend: &mut WalletBackend<C, ExtKeychain>,
+        tip: &(u64, String),
+        reconcile_reorg: bool,
+    ) -> Result<()> {
         // Recheck all confirmed sends against the canonical kernels. A confirmed
         // send may have no surviving outputs (including its change).
         let mut client = backend.w2n_client().clone();
         let mut sent = HashSet::new();
         let mut pending = HashSet::new();
         let mut reverted = Vec::new();
-        for entry in backend.tx_log_iter()? {
-            let mut entry = entry.map_err(grin_wallet_libwallet::Error::from)?;
-            let key = (entry.parent_key_id.clone(), entry.id);
-            if entry.tx_type == TxLogEntryType::TxSent {
-                sent.insert(key.clone());
-            }
-            match entry.tx_type {
-                TxLogEntryType::TxSent if entry.confirmed => {
-                    let excess = entry
-                        .kernel_excess
-                        .ok_or(Error::Invalid("confirmed withdrawal has no kernel excess"))?;
-                    if client.get_kernel(&excess, None, None)?.is_some() {
-                        continue;
+        if reconcile_reorg {
+            for entry in backend.tx_log_iter()? {
+                let mut entry = entry.map_err(grin_wallet_libwallet::Error::from)?;
+                let key = (entry.parent_key_id.clone(), entry.id);
+                if entry.tx_type == TxLogEntryType::TxSent {
+                    sent.insert(key.clone());
+                }
+                match entry.tx_type {
+                    TxLogEntryType::TxSent if entry.confirmed => {
+                        let excess = entry
+                            .kernel_excess
+                            .ok_or(Error::Invalid("confirmed withdrawal has no kernel excess"))?;
+                        if client.get_kernel(&excess, None, None)?.is_some() {
+                            continue;
+                        }
+                        entry.confirmed = false;
+                        entry.confirmation_ts = None;
+                        // Plain kernels can reappear below their preparation height.
+                        entry.kernel_lookup_min_height = None;
+                        pending.insert(key);
+                        reverted.push(entry);
                     }
-                    entry.confirmed = false;
-                    entry.confirmation_ts = None;
-                    // Plain kernels can reappear below their preparation height.
-                    entry.kernel_lookup_min_height = None;
-                    pending.insert(key);
-                    reverted.push(entry);
+                    TxLogEntryType::TxSent | TxLogEntryType::TxReverted if !entry.confirmed => {
+                        pending.insert(key);
+                    }
+                    _ => {}
                 }
-                TxLogEntryType::TxSent | TxLogEntryType::TxReverted if !entry.confirmed => {
-                    pending.insert(key);
-                }
-                _ => {}
             }
         }
 
-        let keychain = backend.keychain(self.mask.as_ref())?;
+        let keychain = backend.keychain(None)?;
         let recorded = backend
             .iter()?
-            .filter(|output| output.status != OutputStatus::Unconfirmed)
+            .filter(|output| {
+                output.status != OutputStatus::Unconfirmed
+                    && (reconcile_reorg || output.status != OutputStatus::Spent)
+            })
             .map(|output| Ok((output_commitment(&keychain, &output)?, output)))
             .collect::<Result<Vec<_>>>()?;
         let canonical = client
@@ -502,14 +520,16 @@ impl<C: NodeClient + 'static> Payments<C> {
                 .map(|id| (output.root_key_id.clone(), id));
             let locked = tx_key.as_ref().is_some_and(|key| pending.contains(key));
             if let Some((_, height, position)) = canonical.get(&commitment) {
-                if output.status == OutputStatus::Spent {
-                    output.status = if locked {
-                        OutputStatus::Locked
-                    } else {
-                        OutputStatus::Unspent
-                    };
-                } else if output.is_coinbase {
-                    output.mark_unspent();
+                if reconcile_reorg {
+                    if output.status == OutputStatus::Spent {
+                        output.status = if locked {
+                            OutputStatus::Locked
+                        } else {
+                            OutputStatus::Unspent
+                        };
+                    } else if output.is_coinbase {
+                        output.mark_unspent();
+                    }
                 }
                 output.height = *height;
                 if output.is_coinbase {
@@ -518,7 +538,7 @@ impl<C: NodeClient + 'static> Payments<C> {
                     output.lock_height = output.lock_height.min(*height);
                 }
                 output.mmr_index = Some(*position);
-            } else if output.status == OutputStatus::Unspent {
+            } else if reconcile_reorg && output.status == OutputStatus::Unspent {
                 if output.is_coinbase {
                     output.mark_spent();
                 } else if locked {
@@ -550,7 +570,7 @@ impl<C: NodeClient + 'static> Payments<C> {
         let parent = backend.parent_key_id();
         let lower_height = backend.last_confirmed_height()? > tip.0;
         if !updates.is_empty() || !reverted.is_empty() || lower_height {
-            let mut batch = backend.batch(self.mask.as_ref())?;
+            let mut batch = backend.batch(None)?;
             for entry in reverted {
                 let parent = entry.parent_key_id.clone();
                 batch.save_tx_log_entry(entry, &parent)?;
@@ -600,7 +620,8 @@ impl<C: NodeClient + 'static> Payments<C> {
                 None
             }
         };
-        for entry in entries {
+        let mut active_intent_entry = false;
+        for mut entry in entries {
             if !matches!(
                 entry.tx_type,
                 TxLogEntryType::TxSent | TxLogEntryType::TxReverted
@@ -609,22 +630,120 @@ impl<C: NodeClient + 'static> Payments<C> {
             }
             let id = entry.id;
             let matches_intent = intent_id.is_some() && entry.tx_slate_id == intent_id;
+            if matches_intent && entry.tx_type == TxLogEntryType::TxSent {
+                active_intent_entry = true;
+            }
             let finalized = entry.tx_slate_state == Some(SlateState::Standard3);
             let result: Result<()> = (|| {
                 if matches_intent && (entry.confirmed || finalized) {
                     self.clear_intent()?;
                 }
                 if entry.confirmed {
+                    self.missing_since
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .remove(&id);
                     return Ok(());
                 }
-                if let Some(tx) = self.recover_signed_transaction(entry)? {
+                if let Some(tx) = self.recover_signed_transaction(&mut entry)? {
                     if matches_intent && !finalized {
                         self.clear_intent()?;
                     }
-                    let client = self.with_backend(|backend| Ok(backend.w2n_client().clone()))?;
-                    owner::post_tx(&client, &tx, false).inspect_err(|error| {
-                        retry |= matches!(error, grin_wallet_libwallet::Error::ClientCallback(_));
-                    })?;
+                    let mut client = self.with_backend(|backend| Ok(backend.w2n_client().clone()))?;
+                    if let Err(error) = owner::post_tx(&client, &tx, false) {
+                        if !matches!(error, grin_wallet_libwallet::Error::ClientCallback(_)) {
+                            return Err(error.into());
+                        }
+                        enum Check {
+                            Confirmed,
+                            Transient,
+                            MissingWait,
+                            Invalidated(HashMap<Commitment, (String, u64, u64)>),
+                        }
+                        let check = (|| -> Result<Check> {
+                            let tip_before = client.get_chain_tip()?;
+                            let excess = entry
+                                .kernel_excess
+                                .ok_or(Error::Invalid("signed withdrawal has no kernel excess"))?;
+                            if client.get_kernel(&excess, None, None)?.is_some() {
+                                return Ok(Check::Confirmed);
+                            }
+                            let inputs = tx.inputs_committed();
+                            let unspent = client.get_outputs_from_node(inputs.clone())?;
+                            if client.get_chain_tip()? != tip_before {
+                                return Ok(Check::Transient);
+                            }
+                            let missing_input =
+                                inputs.iter().any(|commit| !unspent.contains_key(commit));
+                            let expired = entry.ttl_cutoff_height.is_some_and(|cutoff| {
+                                tip_before.0 >= cutoff.saturating_add(REBROADCAST_SAFE_DEPTH)
+                            });
+                            if expired {
+                                return Ok(Check::Invalidated(unspent));
+                            }
+                            if !missing_input {
+                                self.missing_since
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .remove(&id);
+                                return Ok(Check::Transient);
+                            }
+                            let first_missing = {
+                                let mut map = self
+                                    .missing_since
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let since = map.entry(id).or_insert(tip_before.0);
+                                if tip_before.0 < *since {
+                                    *since = tip_before.0;
+                                }
+                                *since
+                            };
+                            if tip_before.0 >= first_missing.saturating_add(REBROADCAST_SAFE_DEPTH) {
+                                Ok(Check::Invalidated(unspent))
+                            } else {
+                                Ok(Check::MissingWait)
+                            }
+                        })();
+                        match check {
+                            Ok(Check::Confirmed) => {
+                                self.missing_since
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .remove(&id);
+                                return Ok(());
+                            }
+                            Ok(Check::Invalidated(unspent)) => {
+                                self.missing_since
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .remove(&id);
+                                log::warn!(
+                                    "withdrawal {id}: transaction is expired or its inputs were spent past safe depth; stopping rebroadcast"
+                                );
+                                self.cancel_invalidated_entry(&entry, &unspent)?;
+                                return Ok(());
+                            }
+                            Ok(Check::MissingWait) => {
+                                return Err(error.into());
+                            }
+                            Ok(Check::Transient) => {
+                                retry = true;
+                                return Err(error.into());
+                            }
+                            Err(check_error) => {
+                                log::warn!(
+                                    "withdrawal {id}: rebroadcast check failed: {check_error}"
+                                );
+                                retry = true;
+                                return Err(error.into());
+                            }
+                        }
+                    }
+                    self.missing_since
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .remove(&id);
                 }
                 Ok(())
             })();
@@ -633,6 +752,9 @@ impl<C: NodeClient + 'static> Payments<C> {
                     .get_or_insert_with(|| Error::Message(format!("withdrawal {id}: {error}")));
             }
         }
+        if intent_id.is_some() && !active_intent_entry {
+            let _ = self.clear_intent();
+        }
         match first_error {
             Some(error) => Err((error, retry)),
             None => Ok(()),
@@ -640,6 +762,14 @@ impl<C: NodeClient + 'static> Payments<C> {
     }
 
     fn matching_signed_transaction(&self, entry: &TxLogEntry) -> Result<Option<Transaction>> {
+        self.with_backend(|backend| self.matching_signed_transaction_in_backend(backend, entry))
+    }
+
+    fn matching_signed_transaction_in_backend(
+        &self,
+        backend: &mut WalletBackend<C, ExtKeychain>,
+        entry: &TxLogEntry,
+    ) -> Result<Option<Transaction>> {
         let Some(id) = entry.tx_slate_id else {
             return Ok(None);
         };
@@ -662,26 +792,24 @@ impl<C: NodeClient + 'static> Payments<C> {
         if entry.fee.map(|fee| fee.fee()) != Some(tx.fee()) {
             return Ok(None);
         }
-        let locked = self.with_backend(|backend| {
-            let keychain = backend.keychain(self.mask.as_ref())?;
-            backend
-                .iter()?
-                .filter(|output| {
-                    output.root_key_id == entry.parent_key_id
-                        && output.tx_log_entry == Some(entry.id)
-                        && output.status != OutputStatus::Unconfirmed
-                })
-                .map(|output| output_commitment(&keychain, &output))
-                .collect::<Result<BTreeSet<_>>>()
-        })?;
+        let keychain = backend.keychain(None)?;
+        let locked = backend
+            .iter()?
+            .filter(|output| {
+                output.root_key_id == entry.parent_key_id
+                    && output.tx_log_entry == Some(entry.id)
+                    && output.status != OutputStatus::Unconfirmed
+            })
+            .map(|output| output_commitment(&keychain, &output))
+            .collect::<Result<BTreeSet<_>>>()?;
         Ok(
             (!locked.is_empty() && locked == tx.inputs_committed().into_iter().collect())
                 .then_some(tx),
         )
     }
 
-    fn recover_signed_transaction(&self, mut entry: TxLogEntry) -> Result<Option<Transaction>> {
-        let tx = self.matching_signed_transaction(&entry)?;
+    fn recover_signed_transaction(&self, entry: &mut TxLogEntry) -> Result<Option<Transaction>> {
+        let tx = self.matching_signed_transaction(entry)?;
         if tx.is_none() && entry.tx_slate_state == Some(SlateState::Standard3) {
             return Err(Error::Invalid(
                 "stored signed transaction does not match its wallet log",
@@ -699,8 +827,8 @@ impl<C: NodeClient + 'static> Payments<C> {
             entry.kernel_lookup_min_height = None;
             let parent = entry.parent_key_id.clone();
             self.with_backend(|backend| {
-                let mut batch = backend.batch(self.mask.as_ref())?;
-                batch.save_tx_log_entry(entry, &parent)?;
+                let mut batch = backend.batch(None)?;
+                batch.save_tx_log_entry(entry.clone(), &parent)?;
                 batch.delete_private_context(id.as_bytes())?;
                 batch.commit()?;
                 Ok(())
@@ -737,23 +865,112 @@ impl<C: NodeClient + 'static> Payments<C> {
         Ok(())
     }
 
-    fn cancel_entry(&self, entry: &TxLogEntry) -> Result<()> {
-        owner::cancel_tx(
-            self.wallet.clone(),
-            self.mask.as_ref(),
-            &None,
-            Some(entry.id),
-            None,
-        )?;
-        if let Some(id) = entry.tx_slate_id {
-            self.with_backend(|backend| {
-                let mut batch = backend.batch(self.mask.as_ref())?;
-                batch.delete_private_context(id.as_bytes())?;
-                batch.commit()?;
-                Ok(())
-            })?;
+    fn cancel_entry_batch(
+        backend: &mut WalletBackend<C, ExtKeychain>,
+        mut entry: TxLogEntry,
+        unspent_filter: Option<&HashMap<Commitment, (String, u64, u64)>>,
+    ) -> Result<()> {
+        let parent = backend.parent_key_id();
+        let outputs = backend
+            .iter()?
+            .filter(|output| {
+                output.root_key_id == parent
+                    && output.tx_log_entry == Some(entry.id)
+                    && output.status != OutputStatus::Spent
+            })
+            .collect::<Vec<_>>();
+        let keychain = unspent_filter
+            .map(|_| backend.keychain(None))
+            .transpose()?;
+        entry.tx_type = TxLogEntryType::TxSentCancelled;
+        let mut batch = backend.batch(None)?;
+        for mut output in outputs {
+            if matches!(
+                output.status,
+                OutputStatus::Unconfirmed | OutputStatus::Reverted
+            ) {
+                batch.delete(&output.key_id, &output.mmr_index)?;
+            } else if output.status == OutputStatus::Locked {
+                let keep_unspent = match (unspent_filter, keychain.as_ref()) {
+                    (Some(unspent), Some(keychain)) => {
+                        unspent.contains_key(&output_commitment(keychain, &output)?)
+                    }
+                    _ => true,
+                };
+                output.status = if keep_unspent {
+                    OutputStatus::Unspent
+                } else {
+                    OutputStatus::Spent
+                };
+                batch.save(output)?;
+            }
         }
+        batch.save_tx_log_entry(entry.clone(), &parent)?;
+        if let Some(id) = entry.tx_slate_id {
+            batch.delete_private_context(id.as_bytes())?;
+        }
+        batch.commit()?;
         Ok(())
+    }
+
+    fn cancel_entry(&self, entry: &TxLogEntry) -> Result<()> {
+        self.with_backend(|backend| {
+            let parent = backend.parent_key_id();
+            let current = retrieve_txs(
+                backend,
+                Some(entry.id),
+                None,
+                None,
+                Some(&parent),
+                false,
+            )?
+            .into_iter()
+            .next()
+            .ok_or(Error::Invalid("cannot cancel a signed payment"))?;
+            if current.confirmed
+                || current.tx_type != TxLogEntryType::TxSent
+                || current.tx_slate_state == Some(SlateState::Standard3)
+                || self
+                    .matching_signed_transaction_in_backend(backend, &current)?
+                    .is_some()
+            {
+                return Err(Error::Invalid("cannot cancel a signed payment"));
+            }
+            Self::cancel_entry_batch(backend, current, None)
+        })
+    }
+
+    fn cancel_invalidated_entry(
+        &self,
+        entry: &TxLogEntry,
+        unspent: &HashMap<Commitment, (String, u64, u64)>,
+    ) -> Result<()> {
+        self.with_backend(|backend| {
+            let parent = backend.parent_key_id();
+            let Some(current) = retrieve_txs(
+                backend,
+                Some(entry.id),
+                None,
+                None,
+                Some(&parent),
+                false,
+            )?
+            .into_iter()
+            .next()
+            else {
+                return Ok(());
+            };
+            if current.confirmed
+                || !matches!(
+                    current.tx_type,
+                    TxLogEntryType::TxSent | TxLogEntryType::TxReverted
+                )
+                || current.tx_slate_state != Some(SlateState::Standard3)
+            {
+                return Ok(());
+            }
+            Self::cancel_entry_batch(backend, current, Some(unspent))
+        })
     }
     pub(super) fn status_snapshot(
         &self,
@@ -761,6 +978,11 @@ impl<C: NodeClient + 'static> Payments<C> {
         state: &str,
         error: Option<String>,
     ) -> Result<WalletSnapshot> {
+        let state = if state == "ready" && self.catalogue_recovery_pending() {
+            "recovering"
+        } else {
+            state
+        };
         let scanned = self.with_backend(|backend| Ok(backend.last_scanned_block()?))?;
         let head = if scanned.hash.is_empty() {
             None
@@ -769,12 +991,12 @@ impl<C: NodeClient + 'static> Payments<C> {
                 .map_err(|_| Error::Invalid("wallet native head hash"))?;
             Some((scanned.height, crate::native::hash_bytes(hash)))
         };
-        let balance = if state == "ready" {
+        let balance = if matches!(state, "ready" | "recovering") {
             Some(self.with_backend(|backend| {
                 let parent = backend.parent_key_id();
                 let info = retrieve_info(backend, &parent, 1)?;
                 let outputs =
-                    retrieve_outputs(backend, self.mask.as_ref(), false, None, Some(&parent))?;
+                    retrieve_outputs(backend, None, false, None, Some(&parent))?;
                 Ok((info, outputs.len()))
             })?)
         } else {
@@ -875,6 +1097,26 @@ impl<C: NodeClient + 'static> Payments<C> {
     }
     pub(super) fn resume(&self) -> Result<WithdrawalResult> {
         let intent = self.load_intent()?;
+        if let Some((_, original)) = &intent {
+            let stale = self.with_backend(|backend| {
+                let parent = backend.parent_key_id();
+                let entries = retrieve_txs(
+                    backend,
+                    None,
+                    Some(original.id),
+                    None,
+                    Some(&parent),
+                    false,
+                )?;
+                Ok(!entries
+                    .iter()
+                    .any(|entry| entry.tx_type == TxLogEntryType::TxSent))
+            })?;
+            if stale {
+                self.clear_intent()?;
+                return Ok(WithdrawalResult::Idle);
+            }
+        }
         self.cancel_orphaned(intent.as_ref().map(|(intent, _)| intent))?;
         if let Err((error, retry)) = self.rebroadcast() {
             if !retry {
@@ -909,7 +1151,7 @@ impl<C: NodeClient + 'static> Payments<C> {
             };
             check_amount(amount)?;
             let args = payment_args(amount, amount_includes_fee, true);
-            let slate = owner::init_send_tx(backend, self.mask.as_ref(), args, false)?;
+            let slate = owner::init_send_tx(backend, None, args, false)?;
             let fee = slate.fee_fields.fee();
             let amount = if amount_includes_fee {
                 amount
@@ -983,7 +1225,7 @@ impl<C: NodeClient + 'static> Payments<C> {
                 ));
             }
             let args = payment_args(amount, amount_includes_fee, false);
-            let slate = owner::init_send_tx(backend, self.mask.as_ref(), args, false)?;
+            let slate = owner::init_send_tx(backend, None, args, false)?;
             let checked = (|| {
                 check_withdrawal_tip(backend, &tip)?;
                 if expected_fee.is_some_and(|fee| slate.fee_fields.fee() != fee) {
@@ -992,7 +1234,7 @@ impl<C: NodeClient + 'static> Payments<C> {
                     ));
                 }
                 let context =
-                    backend.get_private_context(self.mask.as_ref(), slate.id.as_bytes())?;
+                    backend.get_private_context(None, slate.id.as_bytes())?;
                 if amount_includes_fee && !context.output_ids.is_empty() {
                     return Err(Error::Invalid(
                         "spendable balance changed. Preview the withdrawal again.",
@@ -1005,12 +1247,12 @@ impl<C: NodeClient + 'static> Payments<C> {
             })();
             if let Err(error) = checked {
                 // Input selection saved a context, but outputs are still unlocked.
-                let mut batch = backend.batch(self.mask.as_ref())?;
+                let mut batch = backend.batch(None)?;
                 batch.delete_private_context(slate.id.as_bytes())?;
                 batch.commit()?;
                 return Err(error);
             }
-            owner::tx_lock_outputs(backend, self.mask.as_ref(), &slate)?;
+            owner::tx_lock_outputs(backend, None, &slate)?;
             Ok(slate)
         })?;
         let packer = plaintext_packer();
@@ -1099,7 +1341,7 @@ impl<C: NodeClient + 'static> Payments<C> {
         let slate = self.decode_response(response, &intent, &original)?;
         Self::check_response(&slate, &original)?;
         let (tx, client) = self.with_backend(|backend| {
-            let finalized = owner::finalize_tx(backend, self.mask.as_ref(), &slate)?;
+            let finalized = owner::finalize_tx(backend, None, &slate)?;
             let tx = finalized
                 .tx
                 .ok_or(Error::Invalid("finalized SDK transaction missing"))?;
@@ -1125,32 +1367,32 @@ impl<C: NodeClient + 'static> Payments<C> {
         if expected_id.is_some_and(|expected| expected != intent.id) {
             return Ok(false);
         }
-        let entries = self.with_backend(|backend| {
+        self.with_backend(|backend| {
             let parent = backend.parent_key_id();
-            Ok(retrieve_txs(
+            let entry = retrieve_txs(
                 backend,
                 None,
                 Some(original.id),
                 None,
                 Some(&parent),
                 false,
-            )?)
-        })?;
-        let entry = entries
-            .iter()
+            )?
+            .into_iter()
             .find(|entry| entry.tx_type == TxLogEntryType::TxSent);
-        if let Some(entry) = entry {
+            let Some(entry) = entry else {
+                return Ok(());
+            };
             if entry.confirmed
                 || entry.tx_slate_state == Some(SlateState::Standard3)
-                || self.matching_signed_transaction(entry)?.is_some()
+                || self
+                    .matching_signed_transaction_in_backend(backend, &entry)?
+                    .is_some()
             {
                 return Err(Error::Invalid("cannot cancel a signed payment"));
             }
-        }
+            Self::cancel_entry_batch(backend, entry, None)
+        })?;
         self.clear_intent()?;
-        if let Some(entry) = entry {
-            self.cancel_entry(entry)?;
-        }
         Ok(true)
     }
 }

@@ -150,14 +150,18 @@ pub fn run(data: &std::path::Path) -> Result<String> {
             break;
         }
     }
-    match call(
+    let result = match call(
         data,
         Command::WithdrawalReply {
             slatepack: response,
         },
         &cancelled,
         Some(&id),
-    )? {
+    ) {
+        Err(Error::Cancelled) => return Ok("Withdrawal cancelled.".into()),
+        result => result?,
+    };
+    match result {
         WithdrawalResult::Completed => Ok(
             "Withdrawal finalized and saved. G2Pool will retry broadcast until confirmed.".into(),
         ),

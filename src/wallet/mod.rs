@@ -98,7 +98,7 @@ impl<C: NodeClient + 'static> payments::Payments<C> {
             let parent = WalletBackend::<C, ExtKeychain>::default_path();
             let next = backend.current_child_index(&parent)?;
             let invalidate_below = if next < floor {
-                let mut batch = backend.batch(self.mask.as_ref())?;
+                let mut batch = backend.batch(None)?;
                 batch.save_child_index(&parent, floor)?;
                 batch.commit()?;
                 Some(floor)
@@ -144,7 +144,7 @@ impl<C: NodeClient + 'static> payments::Payments<C> {
                 path.depth += 1;
                 // Use the same default allocator as Grin's change outputs.
                 // Commit every reservation before any proof can leave the wallet.
-                let mut batch = backend.batch(self.mask.as_ref())?;
+                let mut batch = backend.batch(None)?;
                 batch.save_child_index(&parent, end)?;
                 batch.commit()?;
                 Ok((path, child, start..end))
