@@ -109,6 +109,7 @@ pub fn publish_atomic(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
         let mut f = opts.open(&temp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        drop(f);
         if replace {
             fs::rename(&temp, path)?;
         } else {

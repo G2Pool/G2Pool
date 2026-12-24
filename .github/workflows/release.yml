@@ -40,7 +40,7 @@ jobs:
 
       - name: Install Linux build tools
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential pkg-config
 
       - uses: dtolnay/rust-toolchain@stable
         with:
