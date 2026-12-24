@@ -300,8 +300,6 @@ pub const MAX_NATIVE_KERNEL_BYTES: usize = {
 };
 // A plain kernel carries the fee field without the lock height.
 const MIN_HIDDEN_KERNEL_BYTES: usize = MAX_NATIVE_KERNEL_BYTES - size_of::<u64>();
-pub const MAX_HIDDEN_KERNELS_BYTES: usize =
-    size_of::<u16>() + MAX_APPENDED_KERNELS * MAX_NATIVE_KERNEL_BYTES;
 const REWARD_APPEND_FIXED_BYTES: usize = size_of::<Id>() + 3 * size_of::<u16>();
 pub(crate) const BINDING_KERNEL_COUNT: u64 = 2;
 // This envelope covers every stock-weight-valid Grin block with at least
@@ -317,6 +315,8 @@ pub(crate) const MAX_REWARD_APPEND_BYTES: usize = {
         + size_of::<u16>()
         + max_matched_pairs * (size_of::<[Id; 2]>() + MAX_NATIVE_KERNEL_BYTES)
 };
+pub const MAX_HIDDEN_KERNELS_BYTES: usize =
+    MAX_REWARD_APPEND_BYTES - REWARD_APPEND_FIXED_BYTES + size_of::<u16>();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RewardAppend {

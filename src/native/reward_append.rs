@@ -1,4 +1,4 @@
-use super::{appended_counts, hash_bytes, nrd_lookbacks, profile::NATIVE_CODEC, NrdLookback};
+use super::{appended_counts, hash_bytes, nrd_lookbacks, profile::NATIVE_CODEC};
 use crate::{codec::*, Error, Result};
 use grin_chain::types::{OutputRoots, TxHashSetRoots};
 use grin_core::{
@@ -20,7 +20,6 @@ pub(crate) struct ParentPeaks {
 
 pub(crate) struct VerifiedAppend<'a> {
     pub(crate) hidden_fees: u64,
-    pub(crate) nrd_lookbacks: Vec<NrdLookback>,
     reward_slots: &'a [u16],
     output_leaves: Vec<[Id; 2]>,
     kernel_leaves: Vec<(Hash, TxKernel)>,
@@ -391,7 +390,7 @@ impl RewardAppend {
             return Err(rejected());
         }
         let mut kernel_leaves = decode_kernels(&self.hidden_kernels.0)?;
-        let nrd_lookbacks = nrd_lookbacks(
+        nrd_lookbacks(
             kernel_leaves.iter().map(|(_, kernel)| kernel),
             child.version,
         )
@@ -432,7 +431,6 @@ impl RewardAppend {
         }
         Ok(VerifiedAppend {
             hidden_fees,
-            nrd_lookbacks,
             reward_slots: &self.output_slots.0,
             output_leaves,
             kernel_leaves,

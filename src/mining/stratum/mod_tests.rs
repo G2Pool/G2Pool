@@ -105,11 +105,10 @@ fn pool_target_submissions_are_kept_across_selection_and_native_advances() {
     let after_native_advance = result.submitted.work_id;
     let mut node = node.lock().unwrap();
     let next = prepare_template(&mut node, &signer, &payments, Transaction::empty()).unwrap();
-    // The three jobs contributed equal work on the same anchor. Arrival
-    // order does not decide which receipt becomes the next parent.
-    let mut receipts = [tip, late, after_native_advance];
-    receipts.sort_unstable();
-    let [expected_parent, uncles @ ..] = receipts;
+    // The three jobs contributed equal work on the same anchor. Local
+    // first-seen tie-breaking keeps the first admitted receipt as parent.
+    let expected_parent = tip;
+    let uncles = [late, after_native_advance];
     let crate::codec::Parent::Receipt(parent) = next.job.parent else {
         panic!("the next job should build on a submitted share");
     };

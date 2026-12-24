@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn disconnected_undecided_forks_converge_after_their_boundaries_age_out() {
+fn disconnected_incomplete_forks_prefer_higher_proven_work() {
     let (mut left, signer, payments, dir) =
         setup_with_limits(Some(1_024), StorageLimits::default());
     left.profile.extend_finance_fixture(4);
@@ -38,7 +38,8 @@ fn disconnected_undecided_forks_converge_after_their_boundaries_age_out() {
             .unwrap()
     };
 
-    // Both branches exhaust the cap at height 1. B has more work at height 2.
+    // A disjoint higher-work chain beats an incomplete low-difficulty spam
+    // fork immediately, without waiting for its capped boundary to age out.
     advance_grin(&left, 1);
     mine(&mut left, 5, 5);
     mine(&mut right, 10, 5);
@@ -71,10 +72,23 @@ fn disconnected_undecided_forks_converge_after_their_boundaries_age_out() {
 
     let low = left.profile.work_low(2);
     assert_eq!(low, 0);
-    assert_comparisons(&left, &right, false, false);
+    let height = left.view().unwrap().head.height;
+    for (node, tip) in [(&left, a), (&right, b)] {
+        let (_, facts) = node.evaluate_cached(tip).unwrap();
+        let score = ForkScore::new(
+            facts.branch().unwrap(),
+            &facts,
+            &node.profile,
+            height,
+            0,
+        )
+        .unwrap();
+        assert!(!score.at(low).unwrap().1);
+    }
+    assert_comparisons(&left, &right, false, true);
     acquire(&right, &mut left, b);
     acquire(&left, &mut right, a);
-    assert_incumbent(&left, a, b);
+    assert_incumbent(&left, b, a);
     assert_incumbent(&right, b, a);
 
     // The lower edge of the scoring window still includes height 1.
@@ -84,9 +98,9 @@ fn disconnected_undecided_forks_converge_after_their_boundaries_age_out() {
     recover(&mut right);
     let low = left.profile.work_low(left.view().unwrap().head.height);
     assert_eq!(low, 1);
-    assert_incumbent(&left, a, b);
+    assert_incumbent(&left, b, a);
     assert_incumbent(&right, b, a);
-    assert_comparisons(&left, &right, false, false);
+    assert_comparisons(&left, &right, false, true);
 
     advance_grin(&left, 5);
     recover(&mut left);
@@ -97,6 +111,70 @@ fn disconnected_undecided_forks_converge_after_their_boundaries_age_out() {
     for node in [&left, &right] {
         assert_eq!(node.parent().unwrap(), Parent::Receipt(b));
     }
+}
+
+#[test]
+fn child_extending_capped_parent_beats_parent_after_difficulty_drop() {
+    let (mut branch, signer, payments, _dir) =
+        setup_with_limits(Some(1_024), StorageLimits::default());
+    branch.profile.extend_finance_fixture(4);
+    branch.profile.set_receipt_windows(4);
+    branch.profile.overrides.score_receipts = Some(4);
+    branch.profile.overrides.share_divisor = Some(2);
+    let parent = branch.chain.head_header().unwrap();
+    let block = native_block(&branch, &parent, 1);
+    branch
+        .chain
+        .process_block(block, grin_chain::Options::MINE)
+        .unwrap();
+    let base = branch.chain.head_header().unwrap().timestamp.timestamp();
+    let mut parent_tip = [0; 32];
+    for timestamp in [10, 20, 30, 40, 5_000] {
+        parent_tip = share_at(&mut branch, &signer, &payments, Some(base + timestamp)).0;
+    }
+    let (_, parent_facts) = branch.evaluate_cached(parent_tip).unwrap();
+    let (child, _) = share_at(&mut branch, &signer, &payments, Some(base + 5_010));
+    let (_, child_facts) = branch.evaluate_cached(child).unwrap();
+    let height = branch.view().unwrap().head.height;
+    let low = branch.profile.work_low(height);
+    let parent_score = ForkScore::new(
+        parent_facts.branch().unwrap(),
+        &parent_facts,
+        &branch.profile,
+        height,
+        0,
+    )
+    .unwrap();
+    let child_score = ForkScore::new(
+        child_facts.branch().unwrap(),
+        &child_facts,
+        &branch.profile,
+        height,
+        0,
+    )
+    .unwrap();
+    let (parent_work, parent_complete) = parent_score.at(low).unwrap();
+    let (child_work, child_complete) = child_score.at(low).unwrap();
+    assert!(parent_complete && !child_complete);
+    assert!(child_work < parent_work);
+    assert!(compare_fork_scores(
+        &branch.profile,
+        height,
+        child,
+        &child_facts,
+        parent_tip,
+        &parent_facts
+    )
+    .unwrap());
+    assert!(!compare_fork_scores(
+        &branch.profile,
+        height,
+        parent_tip,
+        &parent_facts,
+        child,
+        &child_facts
+    )
+    .unwrap());
 }
 
 #[test]
@@ -185,7 +263,7 @@ fn mined_branch_recovers_after_six_native_blocks_without_a_share() {
     let (first, _) = share_at(&mut source, &signer, &wallet, Some(base + 10));
     let (second, _) = share_at(&mut source, &signer, &wallet, Some(base + 12));
     let (before, submitted) = share_at(&mut source, &signer, &wallet, Some(base + 22));
-    assert_eq!(submitted.job.difficulty, 76);
+    assert_eq!(submitted.job.difficulty, 66);
     for height in 1..=6 {
         let block = native_block(&source, &source.chain.head_header().unwrap(), 810 + height);
         source
@@ -206,7 +284,7 @@ fn mined_branch_recovers_after_six_native_blocks_without_a_share() {
                 validator
                     .share_difficulty(&Parent::Receipt(before), &view.head)
                     .unwrap(),
-                if height == 5 { 76 } else { 38 }
+                if height == 5 { 66 } else { 33 }
             );
             let mut required = BTreeSet::from([Key::new(Kind::Core, before)]);
             if height == 5 {
@@ -240,13 +318,13 @@ fn mined_branch_recovers_after_six_native_blocks_without_a_share() {
     let (resumed, job) = share_at(&mut source, &signer, &wallet, Some(anchor + 10));
     assert_eq!(job.job.parent, Parent::Receipt(before));
     assert_eq!(job.job.anchor.height, 6);
-    assert_eq!(job.job.difficulty, 38);
+    assert_eq!(job.job.difficulty, 33);
     let (next, job) = share_at(&mut source, &signer, &wallet, Some(anchor + 11));
     assert_eq!(job.job.parent, Parent::Receipt(resumed));
-    assert_eq!(job.job.difficulty, 38);
+    assert_eq!(job.job.difficulty, 33);
     let (tip, job) = share_at(&mut source, &signer, &wallet, Some(anchor + 30));
     assert_eq!(job.job.parent, Parent::Receipt(next));
-    assert_eq!(job.job.difficulty, 46);
+    assert_eq!(job.job.difficulty, 34);
 
     let store = Store::open(
         &dir.path().join("cold-restart-after-gap"),
@@ -276,7 +354,7 @@ fn mined_branch_recovers_after_six_native_blocks_without_a_share() {
             .collect::<Vec<_>>(),
         vec![tip, next, resumed, before, second, first]
     );
-    assert_eq!(record.difficulty, 39);
+    assert_eq!(record.difficulty, 33);
 }
 
 #[test]

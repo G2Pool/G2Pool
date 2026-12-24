@@ -92,15 +92,6 @@ impl<S: Source> Validator<'_, '_, S> {
         self.verify_finder(work.job.finder_reward, finder_value, &finder)?;
         self.state.budget().check()?;
         if !work.meets_native_target() {
-            if !append.nrd_lookbacks.is_empty()
-                && self.view.has_nrd_conflict(
-                    Some(&parent.header),
-                    &append.nrd_lookbacks,
-                    Some(self.state.budget()),
-                )?
-            {
-                return Err(Error::CandidateRejected("NRD kernel"));
-            }
             return Ok(None);
         }
 
@@ -109,6 +100,9 @@ impl<S: Source> Validator<'_, '_, S> {
         let tx: Transaction = TxOnly::payload(&tx_bytes)
             .and_then(native::parse)
             .map_err(native::candidate_data_error)?;
+        tx.body
+            .verify_features()
+            .map_err(|_| Error::CandidateRejected("transaction features"))?;
         let offset = native::cumulative_offset(
             &parent.header.total_kernel_offset,
             tx.offset.as_ref().try_into().unwrap(),
@@ -141,7 +135,14 @@ impl<S: Source> Validator<'_, '_, S> {
             return Ok(None);
         }
         self.view.candidate(&block)?;
-        Ok(Some(block))
+        let head_total_difficulty = self.view.anchor(&self.view.head)?.total_difficulty();
+        if work.header.height >= self.view.head.height
+            || work.header.total_difficulty() >= head_total_difficulty
+        {
+            Ok(Some(block))
+        } else {
+            Ok(None)
+        }
     }
 }
 

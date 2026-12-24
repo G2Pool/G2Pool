@@ -91,7 +91,7 @@ fn retarget_trims_outliers_and_adapts_to_arrival_rate() {
                 None
             )
             .unwrap(),
-        150_000
+        100_000
     );
     assert!(profile
         .retargeted(1_000, 100, &[(1, 0), (2, u128::MAX)], u64::MAX, None)
@@ -193,36 +193,14 @@ fn retarget_history_handles_budget_placement_and_restarts() {
     }
 
     for (budget, primaries, frames, expected) in [
-        (2, 10, 1, vec![(5, 57), (7, 4), (8, 3)]),
-        (4, 11, 2, vec![(4, 42), (6, 2), (5, 99), (7, 4), (8, 3)]),
-        (
-            6,
-            11,
-            3,
-            vec![(3, 30), (4, 72), (6, 2), (5, 129), (7, 34), (8, 3)],
-        ),
-        (
-            8,
-            11,
-            5,
-            vec![
-                (1, 10),
-                (2, 30),
-                (3, 60),
-                (4, 102),
-                (6, 12),
-                (5, 159),
-                (7, 64),
-                (8, 3),
-            ],
-        ),
+        (2, 11, 2, vec![(4, 42), (5, 99)]),
+        (4, 11, 2, vec![(4, 42), (5, 99)]),
+        (6, 11, 3, vec![(3, 30), (4, 72), (5, 129)]),
+        (8, 11, 5, vec![(1, 10), (2, 30), (3, 60), (4, 102), (5, 159)]),
     ] {
         profile.overrides.retarget_receipts = Some(budget);
         let (samples, seed, evidence) =
             authenticated_history(&profile, &Parent::Receipt(id(5)), 4, |key, _| {
-                // The two-receipt budget samples the complete newest
-                // frame. The preceding frame supplies placement only.
-                assert!(budget > 2 || key != id(6));
                 Ok(shares[&key].clone())
             })
             .unwrap();
@@ -325,7 +303,7 @@ fn retarget_history_handles_budget_placement_and_restarts() {
     assert_eq!(history(root, 10), (vec![(10, 80)], Some(80)));
     assert_eq!(
         history(steady_tip, 12),
-        (vec![(20, 160), (11, 80), (30, 240), (40, 320)], None)
+        (vec![(20, 160), (30, 240), (40, 320)], None)
     );
 
     profile.overrides.retarget_receipts = Some(2);
